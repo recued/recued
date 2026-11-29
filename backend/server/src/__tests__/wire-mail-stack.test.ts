@@ -398,11 +398,8 @@ describe('composeMailBoot', () => {
     expect(gateRegistry.register).toHaveBeenCalledTimes(1);
     expect(gateRegistry.register).toHaveBeenCalledWith(
       'collection:mail:work',
-      {
-        quota: 512 * 1024 * 1024,
-        reservePct: 10,
-        initialUsage: 0,
-      },
+      // D-403 (2026-11-27) — no quota of its own: the mailbox takes what the disk allows.
+      { limit: 'disk', initialUsage: 0 },
     );
     expect(gate).toBe(registeredGate);
   });

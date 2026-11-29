@@ -88,6 +88,7 @@ import {
   BRIDGE_NAVIGATE_OUTPUT_KEYS,
   BRIDGE_CLOSE_OUTPUT_KEYS,
   BRIDGE_HOVER_OUTPUT_KEYS,
+  BRIDGE_WHEEL_OUTPUT_KEYS,
   BRIDGE_DRAG_OUTPUT_KEYS,
   BRIDGE_SEEK_OUTPUT_KEYS,
   BROWSER_ACT_ASK_CHARS,
@@ -110,6 +111,8 @@ import {
   browserDestinationsMatch,
   parseBrowserActSteps,
   parseBridgeKey,
+  readBrowserClickPoint,
+  readBrowserClickModifiers,
   readBridgeActedOn,
   stripCorePrefix,
   BRIDGE_DESCRIBE_OUTPUT_KEYS,
@@ -177,7 +180,7 @@ import type {
   DispatchOutcome,
   DispatchRequest,
 } from './dispatcher.js';
-import { controlsSaid, findControl, PAGE_COVER_NOTE_START, PAGE_OUTLINE_LINE_CHARS, PAGE_PART_MAX_CHARS, pageCoveredByAd,
+import { controlsSaid, findControl, OUTLINE_WITH_READ_HINTS, outlineForPreview, PAGE_COVER_NOTE_START, PAGE_OUTLINE_LINE_CHARS, PAGE_PART_MAX_CHARS, pageCoveredByAd,
   pageReads as processPageReads, scopedSelectedText,
   type ControlPosition, type OutlineControl,
   type OutlineLine, type OutlinePart, type PageChanges, type PageForm, type PageReadStore, type PageReadSnapshot } from './page-outline.js';
@@ -353,6 +356,8 @@ const READ_ACTIONS: ReadonlySet<BridgeAction> = new Set(['read_dom', 'inspect', 
   'hover',
   // Slice AP — fetching a file the page links to changes nothing there.
   'download_file']);
+const mayRevealContent = (action: BridgeAction, answer: Record<string, unknown>) => action === 'hover' || action === 'scroll'
+  || action === 'wait_for_element' && answer.found === true && answer.failed !== true;
 
 const isCoreDomSlug = (slug: string): boolean =>
   slug === CORE_DOM_READ_SLUG || slug === CORE_DOM_WRITE_SLUG || slug === CORE_DOM_CLICK_SLUG;
@@ -578,10 +583,7 @@ const buildCoreDomCall = (
   // D-335 slice B — a write or click names its element by a selector, or by a
   // page handle with a ref (or a selector) on that page, which binds it there.
   const { element, label } = coreDomElement(input, slug);
-  if (element.ref === undefined && element.selector === undefined) {
-    throw new IngredientError('DOM_SELECTOR_MISSING',
-      `core.dom op '${slug}' needs the element: a 'selector', or a 'ref' with its 'page'`, { slug });
-  }
+  const targeted = element.ref !== undefined || element.selector !== undefined;
   const bound = element.page !== undefined;
   // D-335 slice U — with `key`, the element gets that key pressed instead of a click: the Bridge's
   // `press`, by page only, which a Bridge before 0.0.8 does not run (it would have clicked).
@@ -593,13 +595,18 @@ const buildCoreDomCall = (
     }
     if (!bound) {
       throw new IngredientError('DOM_SELECTOR_MISSING',
-        "core.dom.click presses a key only on a page named by its handle: give 'page' with the 'ref'", { slug });
+        "core.dom.click presses a key only on a page named by its handle: give 'page'", { slug });
     }
+    const pressTarget = targeted ? element : { ...element, selector: ':focus' };
     return {
       domain_allowlist: [target],
-      entries: [{ selector: label, marker: DOM_CLICK_MARKER, index: 1, action: 'press', element }],
-      input: { [CORE_DOM_KEY_FIELD]: press.name, __core_dom_target: target, __core_dom_element: element },
+      entries: [{ selector: targeted ? label : ':focus', marker: DOM_CLICK_MARKER, index: 1, action: 'press', element: pressTarget }],
+      input: { [CORE_DOM_KEY_FIELD]: press.name, __core_dom_target: target, __core_dom_element: pressTarget },
     };
+  }
+  if (!targeted) {
+    throw new IngredientError('DOM_SELECTOR_MISSING',
+      `core.dom op '${slug}' needs the element: a 'selector', or a 'ref' with its 'page'`, { slug });
   }
   if (slug === CORE_DOM_CLICK_SLUG) {
     return {
@@ -676,6 +683,16 @@ interface PerEntryOutcome {
   outputs: Record<string, unknown> | undefined;
   generated?: GeneratedDownloadResult;
 }
+
+const canGenerateDownload = (action: BridgeAction, key: unknown): boolean => {
+  if (action === 'click') return true;
+  if (action !== 'press') return false;
+  const pressed = parseBridgeKey(key)?.key;
+  return pressed === 'Enter' || pressed === ' ';
+};
+
+const downloadActionConfirmed = (action: BridgeAction, outputs: Record<string, unknown>): boolean =>
+  action === 'press' ? typeof outputs.pressed === 'string' : outputs.clicked === true;
 
 /** Pure request builder shared by actual dispatch and D-261 preparation. */
 export const describeBridgeDomCall = (
@@ -919,7 +936,7 @@ export const createBridgeDomAdapter = (
         //   and a page that had finished loading was still loading to the wait until it gave up.
         const idempotency_key = poll ? `${keyed}:poll:${randomUUID()}` : keyed;
         const scope = currentPreapprovalIo();
-        const capturesDownload = !scope && resolved.slug === CORE_DOM_CLICK_SLUG && action === 'click'
+        const capturesDownload = !scope && resolved.slug === CORE_DOM_CLICK_SLUG && canGenerateDownload(action, args.key)
           && typeof args.page === 'string' && options.files !== undefined;
         const request: DispatchRequest = {
           ...browserCallRouting(resolved.slug, resolved.input),
@@ -942,7 +959,7 @@ export const createBridgeDomAdapter = (
         const outcome = await dispatcher.dispatch(request, reviewed);
         const translated = translateDispatchOutcome(outcome, resolved.slug, entry, typeof args.ref === 'string' ? args.ref : undefined);
         const { [BRIDGE_GENERATED_DOWNLOAD_KEY]: download, [BRIDGE_GENERATED_DOWNLOADS_KEY]: downloads, ...visible } = translated ?? {};
-        const generated = capturesDownload && visible.clicked === true && (download !== undefined || downloads !== undefined)
+        const generated = capturesDownload && downloadActionConfirmed(action, visible) && (download !== undefined || downloads !== undefined)
           ? await keepGeneratedDownloads(download, downloads, (file, ordinal) => keepDownload(file, options.files, resolved.slug,
             resolved.stepMeta?.run_id, ordinal === undefined ? resolved.stepMeta?.step_id : `${step_id}#download.${ordinal}`))
           : undefined;
@@ -1168,8 +1185,16 @@ export const createBridgeDomAdapter = (
       }
       return runBrowserActSteps({ resolved, dispatcher, manifest, assertHandoff, flows, dataStore, dataScope: dataScope(resolved),
         observedUrl: page => pageReadStore.part(page, 1)?.url,
-        observePage: (output, action) => continuations.observe(continuationScope(resolved), output, undefined,
-          ['inspect', 'reread', 'read_dom', 'read_element', 'read_table'].includes(action)),
+        observePage: (output, action, before) => {
+          // A later step can search this document before the batch returns.
+          // A completed condition check can observe changes in the same document.
+          if ((!READ_ACTIONS.has(action) || mayRevealContent(action, output)) && currentPreapprovalIo() === undefined) {
+            if (before !== undefined) pageReadStore.markChanged(before);
+            if (typeof output.page === 'string' && output.page !== before) pageReadStore.markChanged(output.page);
+          }
+          continuations.observe(continuationScope(resolved), output, undefined,
+            ['inspect', 'reread', 'read_dom', 'read_element', 'read_table'].includes(action));
+        },
         uncertainPage: page => continuations.uncertain(continuationScope(resolved), page),
         retainTable: answer => retainTable(resolved, answer),
         ...(options.defaultTimeoutMs !== undefined ? { defaultTimeoutMs: options.defaultTimeoutMs } : {}),
@@ -1528,8 +1553,11 @@ export const createBridgeDomAdapter = (
     pageReadStore, readsKept(dispatchThrough(manifest, dispatcher, captureProviderHandoffFence()), base), rereads);
     const read = answer !== null && typeof answer === 'object' && !Array.isArray(answer) ? answer as Record<string, unknown> : {};
     const body = typeof read[form] === 'string' ? read[form] as string : '';
-    const content = captured && read.loading === true ? `${PAGE_LOADING_NOTE}\n${body}` : body;
+    const loadingPrefix = captured && read.loading === true ? `${PAGE_LOADING_NOTE}\n` : '';
+    const content = loadingPrefix + body;
     const cut = content.length > BROWSER_ACT_THEN_READ_CHARS;
+    const preview = form === 'outline' ? outlineForPreview(read) : undefined;
+    const previewText = preview !== undefined ? loadingPrefix + preview : content;
     return withBrowserReadState({ ...(typeof read.page === 'string' ? { page: read.page } : {}), ...(typeof read.url === 'string' ? { url: read.url } : {}),
       ...(typeof read.title === 'string' ? { title: read.title } : {}),
       ...(typeof read.loading === 'boolean' ? { loading: read.loading } : {}), ...(read.loading === true ? { note: PAGE_LOADING_NOTE } : {}),
@@ -1538,7 +1566,9 @@ export const createBridgeDomAdapter = (
       ...(read.loading !== true && read.field_evidence !== undefined ? { field_evidence: read.field_evidence } : {}),
       ...(read.loading !== true && read.control_evidence !== undefined ? { control_evidence: read.control_evidence } : {}),
       ...(read.interaction_targets !== undefined ? { interaction_targets: read.interaction_targets } : {}),
-      [form]: cut ? `${content.slice(0, BROWSER_ACT_THEN_READ_CHARS).trimEnd()}\n${THEN_READ_CUT_NOTE}` : content }, { selector, form });
+      ...(!cut && read.section_read_links !== undefined ? { section_read_links: read.section_read_links } : {}),
+      ...(!cut && previewText !== content ? { [OUTLINE_WITH_READ_HINTS]: previewText } : {}),
+      [form]: cut ? `${previewText.slice(0, BROWSER_ACT_THEN_READ_CHARS).trimEnd()}\n${THEN_READ_CUT_NOTE}` : content }, { selector, form });
   };
   /** D-335 slice AD — a batch's `ask` step: the page's text as Ask a web page reads it (40,000
    *  characters, `from` a line), with the question, to the AI adapter as Ask a web page's
@@ -1984,7 +2014,7 @@ export const PAGE_TEXT_END_NOTE = '(End of the page\'s main content; its menus a
 /** D-335 slice P — what a part ends with: where the next part starts; on its last part, a page
  *  the Bridge cut ends with {@link PAGE_OUTLINE_CUT_NOTE}, and any other says it ended (slice Q).
  *  The outline answers as `outline`, the page's text as `text`. */
-const partAnswer = (part: OutlinePart, form: PageForm, note?: string, region = false) => {
+const partAnswer = (part: OutlinePart, form: PageForm, page: string, note?: string, region = false) => {
   const end = part.more ? `(Lines ${String(part.from)} to ${String(part.to)} of ${String(part.total)}. `
     + (region ? 'Continue within this element using next_read or next_step.)'
       : `Read on with from ${String(part.to + 1)}${form === 'outline' ? ', or look for a text with find' : ''}.)`)
@@ -1993,8 +2023,17 @@ const partAnswer = (part: OutlinePart, form: PageForm, note?: string, region = f
     : part.truncated ? PAGE_OUTLINE_CUT_NOTE
       : form === 'text' && part.hasMain ? PAGE_TEXT_END_NOTE : PAGE_END_NOTE;
   const covered = pageCoveredByAd(part.url) ? PAGE_COVERED_BY_AD_NOTE : undefined;
-  const body = [covered, note, part.text, end].filter((piece) => piece !== undefined && piece !== '').join('\n');
-  return { ...(form === 'text' ? { text: body } : { outline: body }), truncated: part.truncated,
+  const body = (text: string) => [covered, note, text, end].filter((piece) => piece !== undefined && piece !== '').join('\n');
+  const linked = form === 'outline' && page && page.length <= 512 ? part.textWithSectionLinks : undefined;
+  const text = linked ?? part.text;
+  const preview = part.textWithReadHints ?? part.text;
+  return {
+    ...(linked !== undefined ? { section_read_links: {
+      note: 'For [label](read:#id), use the link’s #id as find in this call.',
+      tool: 'recued-core/act-on-web-page', args: { page, steps: [{ do: 'read', find: '#id' }] },
+    } } : {}),
+    ...(form === 'text' ? { text: body(text) } : { outline: body(text) }), truncated: part.truncated,
+    ...(preview !== text ? { [OUTLINE_WITH_READ_HINTS]: body(preview) } : {}),
     read_ranges: part.to >= part.from ? [{ from: part.from, to: part.to }] : [],
     ...(part.more ? { next: part.to + 1 } : {}) };
 };
@@ -2148,6 +2187,9 @@ const inspectAsOutlineInner = async (
   /** The whole page, read through the Bridge, as `keep` keeps it: what `find` and `from` answer from. */
   const readNow = async () => dispatchCall({ ...resolved, input: { target: resolved.input.target, page, form: 'outline' } });
   let changed: { previous?: OutlineLine[] } | undefined;
+  let refreshed = false;
+  const answerFromRead = (answer: Record<string, unknown>) => refreshed
+    ? withBrowserReadState(answer, resolved.input, store.loadingEvidence(page), 'bridge_read') : answer;
   const age = store.age(page);
   if (age === undefined) {
     if (reviewed) {
@@ -2155,13 +2197,16 @@ const inspectAsOutlineInner = async (
         `core.dom.inspect: in a run reviewed before it starts, ${what} a page already inspected: inspect it first`, { slug });
     }
     keep(store, await readNow(), page, true, 'outline');
+    refreshed = store.age(page) !== undefined;
   } else if (age > PAGE_READ_FRESH_MS && !reviewed) {
     // Slice Q — read again; calls made together wait for the same read.
     let pending = rereads.get(page);
     if (pending === undefined) {
       pending = readNow().then((answer) => {
         const outputs = (answer ?? {}) as Record<string, unknown>;
-        if (typeof outputs.html !== 'string') return { changed: false };
+        if (typeof outputs.html !== 'string') {
+          throw new IngredientError('DOM_SELECTOR_NOT_FOUND', 'core.dom.inspect: the page could not be read again', { slug });
+        }
         const result = store.refresh(page, { url: typeof outputs.url === 'string' ? outputs.url : '',
           title: typeof outputs.title === 'string' ? outputs.title : '', html: outputs.html, truncated: outputs.truncated === true,
           ...(typeof outputs.loading === 'boolean' ? { loading: outputs.loading } : {}),
@@ -2172,6 +2217,7 @@ const inspectAsOutlineInner = async (
       rereads.set(page, pending);
     }
     const outcome = await pending;
+    refreshed = true;
     if (outcome.changed) changed = outcome;
   }
   if (from !== undefined) {
@@ -2193,7 +2239,7 @@ const inspectAsOutlineInner = async (
         `core.dom.inspect: the outline of this page has ${String(part.total)} lines, so from ${String(from)} is past its end`
         + `${part.truncated ? `. The Browser Bridge read no further: ${READ_A_LATER_PART}` : ''}`, { slug, from });
     }
-    return { page, url: part.url, title: part.title, ...partAnswer(part, shape, note) };
+    return answerFromRead({ page, url: part.url, title: part.title, ...partAnswer(part, shape, page, note) });
   }
   if (element !== undefined && store.headingLine(page, element) === undefined) return readElement(element);
   if (shape === 'text') {
@@ -2207,10 +2253,10 @@ const inspectAsOutlineInner = async (
     const body = [changed ? PAGE_CHANGED_NOTE : undefined,
       sections.matches === 0 ? `(No line of the page holds “${find!}”.)` : sections.text, end]
       .filter((piece) => piece !== undefined && piece !== '').join('\n');
-    return { page, url: sections.url, title: sections.title, find, matches: sections.matches, sections: sections.sections,
+    return answerFromRead({ page, url: sections.url, title: sections.title, find, matches: sections.matches, sections: sections.sections,
       read_ranges: sections.read_ranges,
       text: body, truncated: sections.truncated, complete: sections.complete,
-      ...(sections.next !== undefined ? { next: sections.next } : {}) };
+      ...(sections.next !== undefined ? { next: sections.next } : {}) });
   }
   const found = store.find(page, find!);
   if (!found) {
@@ -2220,9 +2266,9 @@ const inspectAsOutlineInner = async (
     found.next !== undefined ? `(This search is incomplete: read on with from ${String(found.next)}, or read a shortened line by its block.)` : undefined,
     found.truncated ? PAGE_FIND_CUT_NOTE : undefined]
     .filter((piece) => piece !== undefined && piece !== '').join('\n');
-  return { page, url: found.url, title: found.title, find, matches: found.matches, lines, truncated: found.truncated,
+  return answerFromRead({ page, url: found.url, title: found.title, find, matches: found.matches, lines, truncated: found.truncated,
     read_ranges: found.read_ranges,
-    complete: found.complete, ...(found.next !== undefined ? { next: found.next } : {}) };
+    complete: found.complete, ...(found.next !== undefined ? { next: found.next } : {}) });
 };
 
 /** Keep a read and answer it in place of its HTML, as its outline or its text: the first part of
@@ -2244,9 +2290,11 @@ const inspectAsOutline = async (...args: Parameters<typeof inspectAsOutlineInner
       !scoped && typeof out.page === 'string' ? args[1].loadingEvidence(out.page) : undefined);
   }
   const { field_evidence: _fieldEvidence, control_evidence: _controlEvidence, ...loading } = out;
+  const preview = outlineForPreview(out);
   return withBrowserReadState({ ...loading, loading: true, note: PAGE_LOADING_NOTE,
     ...(out.interaction_targets && typeof out.interaction_targets === 'object' ? { interaction_targets: { ...out.interaction_targets, source_complete: false } } : {}),
     ...(typeof out.outline === 'string' ? { outline: `${PAGE_LOADING_NOTE}\n${out.outline}` } : {}),
+    ...(preview !== undefined && preview !== out.outline ? { [OUTLINE_WITH_READ_HINTS]: `${PAGE_LOADING_NOTE}\n${preview}` } : {}),
     ...(typeof out.text === 'string' ? { text: `${PAGE_LOADING_NOTE}\n${out.text}` } : {}) }, args[0].input);
 };
 
@@ -2276,7 +2324,7 @@ const keepRegion = (store: PageReadStore, answer: unknown, asked: string | undef
     ...(fields ? { field_evidence: fields } : {}), ...(controls ? { control_evidence: controls } : {}),
     interaction_targets: browserInteractionTargets(outputs.html, { whole: false, truncated, loading: outputs.loading === true }),
     extraction_targets: browserExtractionTargets(outputs.html, { url: read.url, whole: false, complete: !truncated && outputs.loading !== true, target: scope }),
-    ...partAnswer(result.part, form, undefined, true) }, { ...scope, form }, undefined, 'bridge_read');
+    ...partAnswer(result.part, form, page, undefined, true) }, { ...scope, form }, undefined, 'bridge_read');
 };
 
 const withFieldEvidence = (answer: unknown, whole: boolean): unknown => {
@@ -2287,7 +2335,7 @@ const withFieldEvidence = (answer: unknown, whole: boolean): unknown => {
   if (outputs.loading === true) return { ...outputs, interaction_targets: interactions };
   const fields = browserFieldEvidence(outputs.html, { whole, truncated: outputs.truncated === true });
   const controls = browserControlEvidence(outputs.html, { whole, truncated: outputs.truncated === true });
-  const selection = !whole && outputs.truncated !== true ? scopedSelectedText(outputs.html) : undefined;
+  const selection = outputs.truncated !== true ? scopedSelectedText(outputs.html) : undefined;
   const editable = !whole && outputs.truncated !== true && interactions.items.some(item => item.contenteditable !== undefined
     && item.actions.includes('type')) ? browserEditorTextTargets(outputs.html) : undefined;
   return { ...outputs, interaction_targets: interactions, ...(fields ? { field_evidence: fields } : {}), ...(controls ? { control_evidence: controls } : {}),
@@ -2320,12 +2368,15 @@ const keep = (store: PageReadStore, answer: unknown, asked: string | undefined, 
   const nothing = whole ? nothingReadNote(store.part(page, 1, 'outline', chars), outputs.loading === true) : undefined;
   // 2026-11-22 — and a whole page the model was last shown covered, no longer covered (`PAGE_COVER_GONE_NOTE`).
   const gone = whole && outputs.loading !== true ? coverGone(store, page, store.part(page, 1, 'outline', chars)) : undefined;
+  const selection = !truncated && outputs.loading !== true ? scopedSelectedText(outputs.html) : undefined;
   return withBrowserReadState({ page, url, title, ...(typeof outputs.loading === 'boolean' ? { loading: outputs.loading } : {}),
+    ...(selection !== undefined ? { selected_text: selection } : {}),
     ...(typeof outputs.settled === 'boolean' ? { settled: outputs.settled } : {}),
     ...(fields ? { field_evidence: fields } : {}), ...(controls ? { control_evidence: controls } : {}),
     interaction_targets: browserInteractionTargets(outputs.html, { whole, truncated, loading: outputs.loading === true }),
     extraction_targets: browserExtractionTargets(outputs.html, { url, whole, complete: !truncated && outputs.loading !== true, collection }),
-    ...(collection ? { collection_hint: collection } : {}), ...(facts ? { collection_facts: facts } : {}), ...partAnswer(store.part(page, start, form, chars)!, form, [gone, nothing].filter(Boolean).join('\n') || undefined) }, { form }, undefined, 'bridge_read');
+    ...(collection ? { collection_hint: collection } : {}), ...(facts ? { collection_facts: facts } : {}),
+    ...partAnswer(store.part(page, start, form, chars)!, form, page, [gone, nothing].filter(Boolean).join('\n') || undefined) }, { form }, undefined, 'bridge_read');
 };
 
 /** D-335 slice N — why a write that picks a suggestion cannot run in a reviewed run (D-261). */
@@ -2464,6 +2515,7 @@ interface BatchTab {
   freshRead?: Record<string, unknown>;
   postAction?: BrowserPostActionState;
   lastCheck?: { step: number; status: 'passed' | 'failed' | 'unknown' };
+  viewChangedAt?: number;
   pdfs?: Array<Record<string, unknown>>;
   /** The tab, from its first handle's tab id: a tab that loads a page keeps its id under a new handle. */
   /** Normalized when an old local handle gains its browser namespace. */
@@ -2596,7 +2648,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   dataStore: BrowserDataStore;
   dataScope: string;
   retainTable: (answer: unknown) => Record<string, unknown>;
-  observePage: (answer: unknown, action: BridgeAction) => void;
+  observePage: (answer: Record<string, unknown>, action: BridgeAction, before?: string) => void;
   uncertainPage: (page: string) => void;
   defaultTimeoutMs?: number;
   /** Slice X — a `read` step's answer: the page as Inspect a web page answers it. */
@@ -2736,6 +2788,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   const step_id = resolved.stepMeta?.step_id ?? slug;
   const done: string[] = [];
   const doneSteps: number[] = [];
+  const selections: Array<{ step: number; page: string; ref?: string; selected_text: string }> = [];
   const continuedTables = new Map<number, Record<string, unknown>>();
   const completedReads: CompletedBrowserRead[] = [];
   const completedData: BrowserCompletedData[] = [];
@@ -2829,7 +2882,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       : action === 'upload_file' ? { ...args, data: undefined }
         : action === 'upload_files' ? { ...args, files: undefined } : args;
     const commandStep = scope === undefined ? step_id : `${step_id}#${scope}`;
-    const capturesDownload = capturesDownloads && action === 'click' && on !== undefined;
+    const capturesDownload = capturesDownloads && on !== undefined && canGenerateDownload(action, args.key);
     const expectsOutputKeys = (action === 'upload_file' || action === 'upload_files') && args.delivery === 'drop'
       ? ['dropped', 'page', 'url', 'title']
       : action === 'fill' && args.delivery === 'paste' ? [...BRIDGE_PASTE_OUTPUT_KEYS] : expectsKeysForAction(action);
@@ -2874,7 +2927,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
         on.lastAction = { step: n, before_page: on.page, ...(beforeUrl ? { before_url: beforeUrl } : {}),
           ...(isBrowserActionTarget(targetReceipt) ? { target: targetReceipt } : {}),
           ...(typeof args.ref === 'string' ? { ref: args.ref } : {}), status: 'uncertain',
-          boundary: ['click', 'drag', 'press', 'seek_media', 'submit', 'navigate', 'go_back', 'reload_page'].includes(action) };
+          boundary: ['click', 'drag', 'press', 'wheel', 'seek_media', 'submit', 'navigate', 'go_back', 'reload_page'].includes(action) };
         const authored = steps[n - 1];
         if (authored && ('success_when' in authored && authored.success_when !== undefined
           || 'fail_when' in authored && authored.fail_when !== undefined)) on.lastCheck = { step: n, status: 'unknown' };
@@ -2896,12 +2949,13 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     // D-402 slice B1 — and where the step sat in its batch, so the compiler pairs the two.
     const outputs = keepActedOn(visible, action, kept,
       resolved.stepMeta?.run_id, flows, n) ?? {};
-    observePage(outputs, action);
+    observePage(outputs, action, on?.page);
     // Even an empty initial tab list selected a browser. Keep that choice for
     // a following open, rather than reselecting after a connection changes.
     batchBridge ??= typeof outputs.bridge_id === 'string' ? outputs.bridge_id : undefined;
     if (on !== undefined) {
-      if (capturesDownload && outputs.clicked === true
+      if (mayRevealContent(action, outputs)) on.viewChangedAt = n;
+      if (capturesDownload && downloadActionConfirmed(action, outputs)
         && (download !== undefined || downloads !== undefined || args.download_wait_ms !== undefined)) {
         const generated = download === undefined && downloads === undefined
           ? { files: [], problem: 'The click was confirmed but the Browser Bridge returned no download receipt.' }
@@ -3212,7 +3266,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     let navigation_guard: BrowserLinkTransition | undefined;
     const current = steps[n - 1];
     const recovery: BrowserLookupRecovery | undefined = current?.do === 'click' && current.count === undefined
-      && current.download_wait === undefined && on.url
+      && current.point === undefined && current.modifiers === undefined && current.download_wait === undefined && on.url
       ? { before_url: on.url,
       recovered: (guard: BrowserLinkTransition) => { navigation_guard = guard; } }
       : current?.do === 'type' ? { kind: 'field', ...(on.url ? { before_url: on.url } : {}) } : undefined;
@@ -3334,6 +3388,20 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to double-click at step ${doubleClickStep + 1}. Nothing was done.`,
       { slug, executed: false });
   }
+  const pointClickStep = steps.findIndex(step => step.do === 'click' && step.point !== undefined
+    && dispatcher.runs?.({ ingredient, action: 'click', args: { click_point: step.point },
+      ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false);
+  if (pointClickStep !== -1) {
+    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to click a position at step ${pointClickStep + 1}. Nothing was done.`,
+      { slug, executed: false });
+  }
+  const modifiedClickStep = steps.findIndex(step => step.do === 'click' && step.modifiers !== undefined
+    && dispatcher.runs?.({ ingredient, action: 'click', args: { click_modifiers: step.modifiers },
+      ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false);
+  if (modifiedClickStep !== -1) {
+    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to click with modifiers at step ${modifiedClickStep + 1}. Nothing was done.`,
+      { slug, executed: false });
+  }
   const dropStep = steps.findIndex(step => step.do === 'upload' && step.delivery === 'drop'
     && dispatcher.runs?.({ ingredient, action: step.files === undefined ? 'upload_file' : 'upload_files',
       args: { delivery: 'drop' }, ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false);
@@ -3351,6 +3419,12 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   if (seekStep !== -1 && dispatcher.runs?.({ ingredient, action: 'seek_media', args: {},
     ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false) {
     throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to seek media at step ${seekStep + 1}. Nothing was done.`,
+      { slug, executed: false });
+  }
+  const wheelStep = steps.findIndex(step => step.do === 'wheel');
+  if (wheelStep !== -1 && dispatcher.runs?.({ ingredient, action: 'wheel', args: {},
+    ...(batchBridge ? { bridge_id: batchBridge } : {}) }) === false) {
+    throw new IngredientError('ROLE_RESTRICTION', `Update the Browser Bridge to use the mouse wheel at step ${wheelStep + 1}. Nothing was done.`,
       { slug, executed: false });
   }
   try {
@@ -3637,7 +3711,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       if (out.failed === true) stop(n, failSaw(step.fail_when!, out.problem));
       checkFailUrl(n, on, step.fail_when);
       if (out.found !== true) stop(n, typeof out.problem === 'string' ? problemSaid(out.problem) : waitedFor(check, seconds));
-      did(n, on, placed(), `waited for “${step.selector}” to ${check.until === 'gone' ? 'go' : 'show'}`);
+      const expected = step.text !== undefined && step.selector === 'body' ? step.text : step.selector;
+      did(n, on, placed(), `waited for “${expected}” to ${check.until === 'gone' ? 'go' : 'show'}`);
       continue;
     }
 
@@ -3806,6 +3881,26 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       continue;
     }
 
+    if (step.do === 'wheel') {
+      refusesRef(n, on, step.ref);
+      const element = await elementOf(n, on, step);
+      const { direction, pixels } = step;
+      const movement = `${direction} ${pixels} CSS pixels`;
+      if (trialAsk !== undefined) {
+        await askTrial(n, on, { action: 'wheel', text: movement }, await describedOn(n, on, element));
+      }
+      on.seen = 'changed';
+      const out = await send(n, 0, 'wheel', { page: on.page, ...element, direction, pixels }, named(step), undefined, on)
+        .catch((error: unknown) => failed(n, error));
+      if (out.wheel_dispatched !== true || typeof out.wheel_prevented !== 'boolean') {
+        stop(n, 'the browser did not confirm the wheel gesture', 'ACTION_DELIVERY_UNCERTAIN');
+      }
+      on.wrote = true;
+      did(n, on, placed(), `used the wheel ${movement} over ${named(step)}${out.wheel_prevented ? ' (the page canceled default scrolling)' : ''}`);
+      await readAfter(n, on, step.then_read, step.then_read_form);
+      continue;
+    }
+
     if (step.do === 'hover') {
       refusesRef(n, on, step.ref);
       const element = await elementOf(n, on, step);
@@ -3851,6 +3946,12 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     }
 
     // Typing, a click, a key and a sent form, as slices J to U do them, on the step's tab.
+    const point = step.do === 'click' ? step.point : undefined;
+    const modifiers = step.do === 'click' ? step.modifiers : undefined;
+    if ((point !== undefined || modifiers !== undefined) && step.ref !== undefined && on.movedAt !== undefined) {
+      const gesture = point !== undefined ? 'clicking a position' : 'clicking with modifiers';
+      stop(n, `step ${on.movedAt} loaded a new page. Read that page before ${gesture} by ref.`, 'DOM_SELECTOR_NOT_FOUND');
+    }
     refusesRef(n, on, step.ref);
     let element = await elementOf(n, on, step);
     const what = named(step);
@@ -3887,6 +3988,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       ...(pastes ? { delivery: 'paste' as const } : {}),
       ...(downloadWait !== undefined ? { download_wait: downloadWait } : {}),
       ...(doubleClick ? { click_count: 2 as const } : {}),
+      ...(point !== undefined ? { click_point: point } : {}),
+      ...(modifiers !== undefined ? { click_modifiers: modifiers } : {}),
       ...(step.do === 'type' && sends ? { submits: true as const } : {}) }, seen);
     if (secretKind !== undefined && seen !== undefined) {
       secret = await secretFor({ page: on.page, ...(element.ref !== undefined ? { ref: element.ref } : {}), kind: secretKind,
@@ -3910,6 +4013,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       ...(pastes ? { delivery: 'paste' } : {}),
       ...(step.do === 'press' ? { key: step.key } : {}),
       ...(doubleClick ? { click_count: 2 } : {}),
+      ...(point !== undefined ? { click_point: point } : {}),
+      ...(modifiers !== undefined ? { click_modifiers: modifiers } : {}),
       ...(downloadWait !== undefined ? { download_wait_ms: downloadWait * 1000 } : {}),
       ...(picks ? { pick: step.pick, pick_ms: BROWSER_ACT_PICK_SECONDS * 1000 }
         : { ...(watch !== undefined ? { watch_ms: watch * 1000 } : {}),
@@ -3926,7 +4031,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       // asks nothing more than the click's own ask):
       // the link's address from the read the model was shown of that page, on the same site. Only a link; only a
       // tab the browser shows exactly once; never in a run reviewed before it starts.
-      const address = action === 'click' && !doubleClick && downloadWait === undefined && element.ref !== undefined
+      const address = action === 'click' && !doubleClick && point === undefined && modifiers === undefined
+        && downloadWait === undefined && element.ref !== undefined
         ? goneLink(on, element.ref, error) : undefined;
       if (address !== undefined) {
         const now = (await listTabs(n, 8).catch(() => [] as Array<{ page: string; url: string; title: string }>))
@@ -3969,6 +4075,8 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       out = { ...out, ...after };
     }
     const sent = (sends && !pickMoved) || out.sent === true;
+    const focusNote = action === 'press' && out.moved !== true && on.page === before && typeof out.focused === 'string'
+      ? `, focus is on “${out.focused}”` : '';
     if (pastes && out.pasted !== true) stop(n, 'the browser did not confirm delivery of the text paste', 'ACTION_DELIVERY_UNCERTAIN');
     did(n, on, placed(), pastes ? `delivered a text paste to ${what}` : step.do === 'type' && secretKind !== undefined
       ? `typed ${secretSaid} into ${what}${sends ? ' and sent its form' : ''}`
@@ -3978,13 +4086,21 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
       : step.do === 'click' && followed !== undefined
         ? `followed ${what} to ${followed}, since the page it was read on had left the tab`
       : step.do === 'click' ? `${doubleClick ? 'double-clicked' : 'clicked'} ${what}${out.sent === true ? ', which sent its form' : ''}`
-        : step.do === 'press' ? `pressed ${step.key} in ${what}${out.sent === true ? ', which sent its form' : ''}`
+        : step.do === 'press' ? `pressed ${step.key} in ${what}${out.sent === true ? ', which sent its form' : ''}${focusNote}`
           : `sent the form ${what} is in`);
     if (action === 'click' && typeof out.download_problem === 'string') {
       stop(n, trimmed(out.download_problem), 'INGREDIENT_ADAPTER_ALL_FAILED');
     }
     if (on.page !== before) on.movedAt = n;
     const moved = out.moved === true || on.page !== before;
+    if (action === 'press' && !moved && typeof out.selected_text === 'string') {
+      const selection = { step: n, page: before, ...(element.ref ? { ref: element.ref } : {}), selected_text: out.selected_text };
+      const size = JSON.stringify(selection).length;
+      if (readChars + size <= BATCH_READS_MAX_CHARS) {
+        selections.push(selection);
+        readChars += size;
+      }
+    }
     if (out.moved === true && typeof out.page !== 'string') {
       on.unanswered = true;
       on.movedAt = n;
@@ -4051,6 +4167,7 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
   const last = current!;
   for (const tab of tabs) tab.postAction = await observeAfterAction(tab);
   const answer: Record<string, unknown> = { done: done.length, of: steps.length, steps: done,
+    ...(selections.length ? { selections } : {}),
     ...(last.postAction ? { post_action: last.postAction } : {}),
     ...(unattachedData.length ? { data: unattachedData } : {}),
     ...(last.unanswered || last.closed !== undefined ? {} : { page: last.page,
@@ -4093,14 +4210,18 @@ const runBrowserActSteps = async ({ resolved, dispatcher, manifest, assertHandof
     if (!(error instanceof IngredientError) || !failure?.details.batch_progress || !current || signal?.aborted) throw error;
     if (!current.lastAction) {
       const progress = failure.details.batch_progress;
-      if ((!failure.details.check_failure && !failure.details.ready_failure) || progress.current_page !== current.page || current.closed !== undefined || current.unanswered
+      const readMissAfterViewChange = current.viewChangedAt !== undefined && current.viewChangedAt < progress.failed_step
+        && (current.movedAt === undefined || current.movedAt <= current.viewChangedAt)
+        && steps[progress.failed_step - 1]?.do === 'read' && error.code === 'DOM_SELECTOR_NOT_FOUND';
+      if ((!failure.details.check_failure && !failure.details.ready_failure && !readMissAfterViewChange)
+        || progress.current_page !== current.page || current.closed !== undefined || current.unanswered
         || currentPreapprovalIo() !== undefined || progress.effects.some(effect => effect.attempted !== effect.acknowledged)) throw error;
       let read: Record<string, unknown> | undefined;
       try {
         assertHandoff(); signal?.throwIfAborted();
         read = await readPage(current.page, { do: 'read', form: 'outline', chars: 2_800 }, progress.failed_step, true);
         assertHandoff(); signal?.throwIfAborted();
-      } catch { /* Preserve the original failed condition and its accounting. */ }
+      } catch { /* Preserve the original failure and its accounting. */ }
       if (signal?.aborted) read = undefined;
       const failure_observation = browserFailureObservation(progress.failed_step, current.page, read, signal?.aborted ? 'cancelled' : 'read_failed');
       throw browserFailure(error, slug, { ...failure.details, batch_progress: { ...progress,
@@ -4753,6 +4874,8 @@ const expectsKeysForAction = (action: BridgeAction): string[] => {
       return [...BRIDGE_CLOSE_OUTPUT_KEYS];
     case 'hover':
       return [...BRIDGE_HOVER_OUTPUT_KEYS];
+    case 'wheel':
+      return [...BRIDGE_WHEEL_OUTPUT_KEYS];
     case 'drag':
       return [...BRIDGE_DRAG_OUTPUT_KEYS];
     case 'seek_media':
@@ -4987,6 +5110,8 @@ const keepActedOn = (outputs: Record<string, unknown> | undefined, action: Bridg
     || action === 'click' || action === 'press' ? action : undefined;
   if (acted !== undefined && kind !== undefined && run_id !== undefined) {
     const typed = typeof args.value === 'string' ? args.value : undefined;
+    const point = kind === 'click' ? readBrowserClickPoint(args.click_point) : undefined;
+    const modifiers = kind === 'click' ? readBrowserClickModifiers(args.click_modifiers) : undefined;
     // D-402 slice A1 — the kind the step named, kept so a recipe types it by its kind; a word that
     // names no kind is still a secret, recorded without one.
     const named = typeof args.secret === 'string' ? args.secret.trim().toLowerCase() : undefined;
@@ -5004,6 +5129,8 @@ const keepActedOn = (outputs: Record<string, unknown> | undefined, action: Bridg
       ...(typeof args.pick === 'string' ? { pick: args.pick } : {}),
       ...(kind === 'type' && args.delivery === 'paste' ? { delivery: 'paste' as const } : {}),
       ...(kind === 'click' && args.click_count === 2 ? { count: 2 as const } : {}),
+      ...(point !== undefined ? { point } : {}),
+      ...(modifiers !== undefined ? { modifiers } : {}),
       ...(kind === 'seek' && typeof args.at_seconds === 'number' ? { at_seconds: args.at_seconds } : {}),
       ...(typeof args.key === 'string' ? { key: args.key } : {}) }, position);
   }
@@ -5250,6 +5377,14 @@ const keepGeneratedDownloads = async (
   return { files };
 };
 
+const generatedDownloadOutput = (generated: PerEntryOutcome['generated']): Record<string, unknown> => {
+  const file = generated?.files.length === 1 && !generated.problem ? generated.files[0] : undefined;
+  return {
+    ...(file ? { ...file, record_id: file.file_ref } : generated?.files.length ? { files: generated.files } : {}),
+    ...(generated?.problem ? { download_problem: generated.problem } : {}),
+  };
+};
+
 /** Aggregate per-entry outcomes into the `executeDOM`-shaped step output:
  *
  *    - reads only           → `Record<string, string | null>`
@@ -5272,7 +5407,7 @@ const assembleStepOutput = (
   // D-335 slice U — a key pressed: the key, and the page its tab shows, as a click answers it.
   if (outcomes.length === 1 && outcomes[0]!.action === 'press') {
     const { pressed, ...rest } = outcomes[0]!.outputs ?? {};
-    return { pressed, ...rest };
+    return { pressed, ...rest, ...generatedDownloadOutput(outcomes[0]!.generated) };
   }
   // D-335 slice N — a write that picked a suggestion: what it typed and picked, and the page its tab
   // shows, as a click answers it (a suggestion can be a link).
@@ -5340,11 +5475,7 @@ const assembleStepOutput = (
     // page does: a new handle when the click loaded a page.
     const landed = outcomes.length === 1 ? outcomes[0]!.outputs : undefined;
     const generated = outcomes.length === 1 ? outcomes[0]!.generated : undefined;
-    const file = generated?.files.length === 1 && !generated.problem ? generated.files[0] : undefined;
-    const artifact = {
-      ...(file ? { ...file, record_id: file.file_ref } : generated?.files.length ? { files: generated.files } : {}),
-      ...(generated?.problem ? { download_problem: generated.problem } : {}),
-    };
+    const artifact = generatedDownloadOutput(generated);
     return landed !== undefined && typeof landed.page === 'string' && typeof landed.url === 'string'
       && typeof landed.title === 'string'
       ? { clicked: clickCount, page: landed.page, url: landed.url, title: landed.title, ...challenged, ...artifact }

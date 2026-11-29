@@ -113,8 +113,8 @@ export const createReminderTriage = (deps: Deps) => {
     })();
   };
   const readyCount = (r: Review) => r.request.items.length;
-  const render = (compact = false): string => {
-    if (!available()) return '';
+  const render = ({ compact = false, reviewScrollAttr }: { compact?: boolean; reviewScrollAttr?: string } = {}): string => {
+    if (!available() || (reviewScrollAttr && !review)) return '';
     const loaded = deps.rows().filter(personal), count = selected.size;
     if (!loaded.length && !count && !review) return '';
     const successes = [...(review?.outcomes.values() ?? [])].filter(i => i.status === 'applied').length;
@@ -122,14 +122,41 @@ export const createReminderTriage = (deps: Deps) => {
     const status = writing ? 'Applying reminder changes…' : reading ? 'Checking selected reminders…'
       : review?.attempted ? `${successes} applied. ${count} remaining selected.` : `${count} selected.`;
     const compactIdle = compact && !count && !review && !error && !reading && !writing;
-    return `<section class="reminders-triage${compactIdle ? ' reminders-triage--compact' : ''}" aria-label="Bulk reminder actions">
-      <div class="reminders-buttons">
+    const selectionButtons = `<div class="reminders-buttons">
         <button type="button" class="data-button" ${attr('select-loaded')} ${writing || reading || !loaded.length ? 'disabled' : ''}>Select loaded personal reminders${loaded.length > REMINDER_TRIAGE_MAX ? ` (up to ${REMINDER_TRIAGE_MAX})` : ''}</button>
         ${count || review ? `<button type="button" class="data-button" ${attr('clear')} ${writing ? 'disabled' : ''}>Clear selection</button>` : ''}
-      </div>
+      </div>`;
+    const statusText = `<p role="status" aria-live="polite" tabindex="-1" ${focus('status')}>${e(status)}</p>`;
+    const errorText = error ? `<p role="alert" class="reminders-error">${e(error)}</p>` : '';
+    const renderReview = (current: Review): string => {
+      const summary = `<h3 tabindex="-1" ${focus('review')}>${current.attempted ? 'Reminder results' : current.preview.action.kind === 'move' ? 'Review reminder move' : 'Review reminder cancellation'}</h3>
+        ${current.preview.action.kind === 'move' ? `<p>Chosen time: ${e(formatReminderTimePreview(current.preview.action.at, current.preview.action.time_zone))} (${e(current.preview.action.time_zone)}).</p>` : ''}`;
+      const items = `<ul${reviewScrollAttr ? '' : ' aria-label="Selected reminder results"'}>${current.preview.items.map(item => {
+          const outcome = current.outcomes.get(item.reminder_id), r = item.reminder ?? selected.get(item.reminder_id);
+          return `<li data-reminder-triage-result="${e(item.reminder_id)}" data-outcome="${outcome?.status ?? (item.review_token ? 'ready' : 'needs_review')}">
+            <strong>${e(r?.text ?? 'Unavailable reminder')}</strong>
+            ${r ? `<p class="reminders-subtle">Previously scheduled: ${e(r.when)} (${e(r.time_zone ?? 'UTC')}).</p>` : ''}
+            <p>${e(outcome?.message ?? item.message)}</p></li>`;
+        }).join('')}</ul>`;
+      const ready = current.attempted ? 0 : readyCount(current);
+      const actions = [
+        ready ? `<button type="button" class="data-button ${current.preview.action.kind === 'cancel' ? 'reminders-danger' : 'data-button--primary'}" ${attr('confirm')} ${writing ? 'disabled' : ''}>${current.preview.action.kind === 'move' ? 'Move' : 'Cancel'} ${ready} reminder${ready === 1 ? '' : 's'}</button>` : '',
+        current.attempted && retryable ? `<button type="button" class="data-button" ${attr('retry')} ${writing ? 'disabled' : ''}>Retry failed (${retryable})</button>` : '',
+        count ? `<button type="button" class="data-button" ${attr('back')} ${writing ? 'disabled' : ''}>Back to selection</button>` : '',
+      ].join('');
+      return `<div class="reminders-triage-review">${reviewScrollAttr ? `
+        <header class="reminders-triage-review-header">${summary}${statusText}${errorText}${selectionButtons}</header>
+        <div class="reminders-triage-review-list" role="region" aria-label="Selected reminder results" tabindex="0"
+          ${reviewScrollAttr}="${e(current.request.request_id)}" ${focus('results')}>${items}</div>
+        ${actions ? `<footer class="reminders-buttons reminders-triage-review-footer">${actions}</footer>` : ''}
+      ` : `${summary}${items}<div class="reminders-buttons">${actions}</div>`}</div>`;
+    };
+    if (reviewScrollAttr && review) return `<section class="reminders-triage reminders-triage--pane" aria-label="Bulk reminder actions">${renderReview(review)}</section>`;
+    return `<section class="reminders-triage${compactIdle ? ' reminders-triage--compact' : ''}" aria-label="Bulk reminder actions">
+      ${selectionButtons}
       ${compactIdle ? '' : `<p class="reminders-subtle">Selection covers loaded results only. Yours reminders and finished reminders cannot be selected.</p>
-        <p role="status" aria-live="polite" tabindex="-1" ${focus('status')}>${e(status)}</p>`}
-      ${error ? `<p role="alert" class="reminders-error">${e(error)}</p>` : ''}
+        ${statusText}`}
+      ${errorText}
       ${count && !review && !reading ? `<div class="reminders-buttons">
         <button type="button" class="data-button" ${attr('tomorrow')}>Move to tomorrow</button>
         <button type="button" class="data-button" ${attr('choose')}>Choose a time</button>
@@ -140,22 +167,7 @@ export const createReminderTriage = (deps: Deps) => {
         <p class="reminders-subtle">Time uses ${e(form.zone)}. All selected reminders move to the same instant.</p>
         <button type="button" class="data-button" ${attr('review-time')}>Review move</button>
       </div>` : ''}
-      ${review ? `<div class="reminders-triage-review">
-        <h3 tabindex="-1" ${focus('review')}>${review.attempted ? 'Reminder results' : review.preview.action.kind === 'move' ? 'Review reminder move' : 'Review reminder cancellation'}</h3>
-        ${review.preview.action.kind === 'move' ? `<p>Chosen time: ${e(formatReminderTimePreview(review.preview.action.at, review.preview.action.time_zone))} (${e(review.preview.action.time_zone)}).</p>` : ''}
-        <ul aria-label="Selected reminder results">${review.preview.items.map(item => {
-          const outcome = review!.outcomes.get(item.reminder_id), r = item.reminder ?? selected.get(item.reminder_id);
-          return `<li data-reminder-triage-result="${e(item.reminder_id)}" data-outcome="${outcome?.status ?? (item.review_token ? 'ready' : 'needs_review')}">
-            <strong>${e(r?.text ?? 'Unavailable reminder')}</strong>
-            ${r ? `<p class="reminders-subtle">Previously scheduled: ${e(r.when)} (${e(r.time_zone ?? 'UTC')}).</p>` : ''}
-            <p>${e(outcome?.message ?? item.message)}</p></li>`;
-        }).join('')}</ul>
-        <div class="reminders-buttons">
-          ${!review.attempted && readyCount(review) ? `<button type="button" class="data-button ${review.preview.action.kind === 'cancel' ? 'reminders-danger' : 'data-button--primary'}" ${attr('confirm')} ${writing ? 'disabled' : ''}>${review.preview.action.kind === 'move' ? 'Move' : 'Cancel'} ${readyCount(review)} reminder${readyCount(review) === 1 ? '' : 's'}</button>` : ''}
-          ${review.attempted && retryable ? `<button type="button" class="data-button" ${attr('retry')} ${writing ? 'disabled' : ''}>Retry failed (${retryable})</button>` : ''}
-          ${count ? `<button type="button" class="data-button" ${attr('back')} ${writing ? 'disabled' : ''}>Back to selection</button>` : ''}
-        </div>
-      </div>` : ''}
+      ${review ? renderReview(review) : ''}
     </section>`;
   };
   return {

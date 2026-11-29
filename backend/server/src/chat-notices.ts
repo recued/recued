@@ -114,7 +114,9 @@ export interface ChatNoticeDeps {
 /** A notice row in a conversation: its text, and its title and where it went encrypted beside it,
  *  shown in an open app at once. The messenger's notices and the app's own (D-343) are written so. */
 const appendNotice = async (deps: Pick<ChatNoticeDeps, 'chatStore' | 'signature' | 'broadcast'>, session_id: string,
-  vendor: string, message: { text: string; title?: string; link_url?: string }, ts: number,
+  vendor: string,
+  message: { text: string; title?: string; link_url?: string; mail_ref?: { readonly slug: string; readonly record_id: string } },
+  ts: number,
   identity?: { message_id: string; assert_active: () => void }): Promise<ChatMessage> => {
   const id = identity?.message_id ?? `notice:${randomUUID()}`;
   const written = await deps.chatStore.appendMessage({
@@ -130,6 +132,8 @@ const appendNotice = async (deps: Pick<ChatNoticeDeps, 'chatStore' | 'signature'
       ...(message.title !== undefined && message.title.trim() ? { title: message.title.trim() } : {}),
       ...(message.link_url !== undefined ? { link_url: message.link_url } : {}),
     },
+    // D-408 slice 7b — the email a notice is about, by its ids, so the owner's reply to the notice reads it.
+    ...(message.mail_ref ? { mail_refs: [{ slug: message.mail_ref.slug, record_id: message.mail_ref.record_id }] } : {}),
     ts,
     ...(identity ? { assert_active: identity.assert_active } : {}),
   });

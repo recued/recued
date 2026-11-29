@@ -201,6 +201,15 @@ export type ReceptionRouteConn = Conn<
     | 'reception.inbox.list'
     | 'reception.inbox.approve'
     | 'reception.inbox.reject'
+    // D-173 D10 (2026-11-28) — keep a turned-away request, export them, and when to clear them.
+    | 'reception.inbox.keep'
+    | 'reception.inbox.export'
+    | 'server.getConfigSchema'
+    | 'server.setConfigField'
+    // 2026-11-28 — remove a turned-away request, and with it, when the owner chooses, a drop's file.
+    | 'reception.inbox.remove'
+    | 'data.file.usage'
+    | 'data.file.mutate'
     // D-210 §4c — the Records section. Added here rather than plumbed as
     // callers from `webclient-bootstrap.ts`: the host already injects a full
     // `Conn<ServerRpcRegistry>`, which satisfies the wider Pick by

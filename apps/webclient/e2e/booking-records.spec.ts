@@ -99,11 +99,14 @@ test('an open follow-up email stays protected when Chat about this is requested'
   const f = await boot(page);
   try {
     await reader(page).getByRole('button', { name: 'Draft email', exact: true }).click();
-    const mail = page.getByRole('dialog', { name: 'New mail', exact: true }); await mail.locator('[data-form-field="body"]').fill('Keep this unfinished email.');
+    const body = page.getByRole('dialog', { name: 'New mail', exact: true }).locator('[data-form-field="body"]');
+    await body.fill('Keep this unfinished email.');
+    await expect(body).toBeFocused();
     const before = f.reads.length;
     await reader(page).getByRole('button', { name: 'Chat about this', exact: true }).evaluate(node => (node as HTMLButtonElement).click());
-    await expect(mail.getByRole('textbox', { name: 'What should this email say?', exact: true })).toBeFocused();
-    await expect(mail.locator('[data-form-field="body"]')).toHaveValue('Keep this unfinished email.'); expect(f.reads).toHaveLength(before);
+    await expect(body).toBeFocused();
+    await expect(body).toHaveValue('Keep this unfinished email.');
+    expect(f.reads).toHaveLength(before);
     await expect(page).toHaveURL(/#data\/booking\/booking-one$/); expect(f.sends).toEqual([]); expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });
@@ -266,8 +269,15 @@ test('an older server reports booking search as unavailable while keeping the ot
   const f = await boot(page, '#data/search', f => f.fixtureCaller((method) => method === 'work_entity.search' ? { result: { groups: ['task', 'note', 'project', 'commitment'].map(kind => ({ kind, matches: kind === 'task' ? [{ id: 'task-one', title: 'Consultation task', excerpt: '', source_id: 'recued.task', source_label: 'Recued', updated_at: 100, stale: false, pending_write: false }] : [], more: false, offset: 0 })) } } : undefined));
   try {
     await page.getByRole('searchbox', { name: 'Search everything', exact: true }).fill('consultation');
-    const group = page.locator('[data-work-search-group="booking"]'); await expect(group.getByRole('alert')).toContainText('Update your Recued server');
-    await expect(page.getByRole('combobox', { name: 'Result type', exact: true }).locator('option[value="booking"]')).toContainText('Unavailable');
-    await expect(page.locator('[data-work-search-group="task"]')).toBeVisible(); expect(f.writes).toEqual([]);
+    const type = page.getByRole('combobox', { name: 'Result type', exact: true });
+    await expect(type.locator('option[value="booking"]')).toContainText('Unavailable');
+    const task = page.locator('[data-work-search-group="task"]').getByRole('button', { name: /^Consultation task/ });
+    await expect(task).toBeVisible();
+    await type.selectOption('booking');
+    const group = page.locator('[data-work-search-group="booking"]');
+    await expect(group.getByRole('alert')).toContainText('Update your Recued server');
+    await type.selectOption('all');
+    await expect(task).toBeVisible();
+    expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });

@@ -18,6 +18,7 @@ import {
   recoverStartupTaskWithTriage,
   type MountedStartupFailureTriage,
 } from './startup-failure-triage.js';
+import { STOPPED_MAC_SERVER_STEP } from './stopped-mac-server.js';
 
 interface FakeTriageDom {
   readonly document: Document;
@@ -267,6 +268,22 @@ describe('buildStartupDiagnosticSummary', () => {
 });
 
 describe('mountStartupFailureTriage', () => {
+  it('names the Mac server a restart stopped, and the way back, only when the server cannot be reached', () => {
+    const mount = (failure: Error): string => {
+      const dom = fakeTriageDom();
+      mountStartupFailureTriage({
+        document: dom.document, initialFailure: failure, savedAccessVerified: true, draftPreserved: false,
+        repeated: false, online: () => true, onRetry: async () => undefined, onReload: vi.fn(),
+      });
+      return dom.getHtml();
+    };
+    const unreachable = mount(Object.assign(new Error('offline'), { code: 'server_offline' }));
+    expect(unreachable).toContain('Recued can’t reach your server');
+    expect(unreachable).toContain(STOPPED_MAC_SERVER_STEP);
+    // Another failure is not this server's: the step stays off it.
+    expect(mount(new Error('unrecognised'))).not.toContain(STOPPED_MAC_SERVER_STEP);
+  });
+
   it('explains a server failure without exposing internals or changing access', () => {
     const dom = fakeTriageDom();
     const reload = vi.fn();

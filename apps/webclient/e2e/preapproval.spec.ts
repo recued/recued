@@ -1,5 +1,6 @@
 import { HARNESS_ORIGIN } from './helpers/harness-origin.js';
 import { expect, test } from '@playwright/test';
+import { openMailOptions } from './helpers/mail-compose.js';
 
 const BASE = `${HARNESS_ORIGIN}/full-app-harness.html?preapproval=1`;
 const PARENT = 'pap_11111111-1111-4111-8111-111111111111';
@@ -159,6 +160,7 @@ test('a saved mail draft reopens, updates and schedules through the same owner r
   await page.getByRole('button', { name: 'Saved <img src=x> report', exact: true }).click();
   await expect(dialog.locator('[data-form-field="body"]')).toHaveValue('The complete reviewed message.');
   await dialog.locator('[data-form-field="body"]').fill('The revised message.');
+  await openMailOptions(dialog);
   await dialog.getByRole('button', { name: 'Schedule…', exact: true }).click();
   await dialog.locator('[data-mail-draft-time]').fill('2030-01-02T09:30');
   await dialog.getByRole('button', { name: 'Review scheduled send', exact: true }).click();

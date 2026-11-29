@@ -32,6 +32,9 @@ export interface McpPackStatusView {
   added: number;
   removed: number;
   last_probed_at?: number;
+  /** D-225 amendment (2026-11-27) — the installed packs serving this connection
+   *  instead of a generated pack. */
+  covered_by?: string[];
 }
 
 /** What the connection detail shows for its generated pack. */
@@ -71,6 +74,16 @@ export interface McpPackBadge {
  *  claiming more than it knows would be the UI inventing certainty the server
  *  refused to. */
 export const mcpPackBadge = (status: McpPackStatusView): McpPackBadge => {
+  // D-225 amendment — an installed pack serves this server's tools, so it has no
+  // generated pack by design. Offering to generate one would bring back the
+  // duplicate the owner asked to remove.
+  if ((status.covered_by ?? []).length > 0) {
+    return {
+      tone: 'ok',
+      label: 'Served by a pack',
+      detail: 'An installed pack provides this server’s actions, so Recued makes no separate pack for it.',
+    };
+  }
   switch (status.status) {
     case 'no_pack':
       return {

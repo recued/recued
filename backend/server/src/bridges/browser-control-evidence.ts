@@ -24,6 +24,9 @@ export const browserControlEvidence = (html: string, input: { whole: boolean; tr
   const finish = () => {
     result.complete = incomplete.size === 0;
     if (incomplete.size) result.incomplete = [...incomplete];
+    if (result.items.some(item => item.options?.some(option => option.ref))) {
+      result.note += ' A native option ref names the rendered row for mouse actions.';
+    }
     return result.items.length || incomplete.size ? result : undefined;
   };
   if (html.length > BRIDGE_INSPECT_CEILING_CHARS) { incomplete.add('source_limit'); return finish(); }
@@ -77,15 +80,18 @@ export const browserControlEvidence = (html: string, input: { whole: boolean; tr
     if (kind === 'select') {
       item.options = []; item.options_complete = !input.truncated;
       for (const option of scope.nodes.filter(child => child.tag === 'option' && scope.inside(child, node))) {
-        const label = text(option), value = attr(option, 'value') ?? label;
+        const body = text(option);
+        const label = attr(option, 'label') || body;
+        const value = attr(option, 'value') ?? body;
         const parent = scope.parents.get(option);
         const group = parent?.tag === 'optgroup' ? attr(parent, 'label')?.replace(/\s+/g, ' ').trim() : undefined;
         if (item.options.length === 12) { incomplete.add('option_limit'); item.options_complete = false; break; }
         if (label.length > 160 || value.length > 160 || (group?.length ?? 0) > 160) {
           incomplete.add('value_limit'); item.options_complete = false; continue;
         }
+        const optionRef = ref(option);
         item.options.push({ label, value, selected: Object.hasOwn(option.attrs, 'selected'), disabled: disabled(option),
-          ...(group ? { group } : {}) });
+          ...(group ? { group } : {}), ...(optionRef ? { ref: optionRef } : {}) });
       }
     }
     if (kind === 'option') {

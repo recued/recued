@@ -25,6 +25,7 @@ export const createProjectCommunication = (deps: {
   get?: DataWorkEntityGetCaller; contact?: DataContactGetCaller;
   summary?: () => Promise<WorkEntityProjectAttentionRpcResponse>;
   openMail: ReturnType<typeof createMailMessageSurface>['openCreate'];
+  desktopRecipientDialog?(): boolean;
   openChat?: (record: PreparedRecordLink) => void;
   href(): string; changed(): void; focus(key: string): void; focused(key: string): boolean;
 }) => {
@@ -32,6 +33,7 @@ export const createProjectCommunication = (deps: {
   const owner = projectAttentionIdentity(deps.project());
   let disposed = false, sequence = 0, chooser = false, phase: 'idle' | 'loading' | 'ready' | 'opening' = 'idle';
   let choices: Choice[] = [], selected = '', error: string | undefined, notice: string | undefined;
+  let mailPresented = false;
   let chatProject = deps.project();
   const current = () => !disposed && deps.active() && projectAttentionIdentity(deps.project()) === owner;
   const paint = () => { if (current()) deps.changed(); };
@@ -52,7 +54,8 @@ export const createProjectCommunication = (deps: {
     busy,
     view(): ProjectCommunicationView {
       const state = chat.view(chatProject);
-      return { mail_available: !!deps.summary && !!deps.contact && !!deps.get, chat: state, busy: busy() || deps.blocked(), chooser, phase,
+      return { mail_available: !!deps.summary && !!deps.contact && !!deps.get, chat: state, busy: busy() || deps.blocked(),
+        chooser: chooser && !(mailPresented && deps.desktopRecipientDialog?.()), phase,
         choices: choices.map(({ key, email, label, reason, merged }) => ({ key, email, label, reason, merged })), selected, error, notice };
     },
     async prepareMail(): Promise<void> {
@@ -88,6 +91,7 @@ export const createProjectCommunication = (deps: {
       const chosen = choices.find(row => row.key === selected && row.email && row.contact); if (!chosen?.contact || !chosen.email) return;
       const ticket = ++sequence, owns = () => current() && ticket === sequence;
       phase = 'opening'; error = notice = undefined; paint();
+      let opened = false;
       try {
         const [reply, resolved] = await Promise.all([summary(), readContactReference(deps.contact, chosen.key, owns)]);
         if (!owns()) return;
@@ -98,14 +102,30 @@ export const createProjectCommunication = (deps: {
         const brief = projectStatusEmailBrief(reply, contact);
         if (deps.blocked() || !deps.beforeLeave() || !owns()) return;
         const result = await deps.openMail({ to: [contact.email], contactContext: selectedContactContext(contact)!, brief, focusAi: true, isCurrent: owns,
+          beforePresent() {
+            mailPresented = true;
+            if (deps.desktopRecipientDialog?.()) {
+              chooser = false;
+              paint();
+            }
+          },
           onClosed(outcome) {
             if (!owns()) return;
+            mailPresented = false;
+            if (deps.desktopRecipientDialog?.()) chooser = false;
             notice = outcome === 'held' ? 'Project update is waiting for approval.' : outcome === 'sent' ? 'Project update sent.' : undefined;
             paint(); deps.focus('project-mail');
           } });
-        if (owns() && !result.opened) error = result.error ?? 'The email could not be opened. Try again.';
+        opened = result.opened;
+        if (owns() && !opened) error = result.error ?? 'The email could not be opened. Try again.';
       } catch (failure) { if (owns()) error = humanizeRpcError(failure); }
-      finally { if (owns()) { phase = 'ready'; paint(); } }
+      finally {
+        if (owns()) {
+          if (!opened) { mailPresented = false; chooser = true; }
+          phase = chooser ? 'ready' : 'idle';
+          paint();
+        }
+      }
     },
     async ask(): Promise<void> {
       if (!allowed()) return;

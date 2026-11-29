@@ -1,12 +1,12 @@
 /** D-402 slice F4d (§7.9, rulings 4 and 12) — "what runs without asking" on the owner's pages
- *  (`contracts/caller-preapproval-panel.ts`): one card per caller and recipe, by name; **End it** asks
+ *  (`contracts/caller-preapproval-panel.ts`): one card per caller and recipe, by name; **Stop allowing** asks
  *  once more, ends everything that caller may do with that recipe (`stopAllowing`), and says what it
  *  ended; an AI app's page ends them all at once. A recipe's page and an app's page list only their own.
  *  Nothing to list, or a server from before it: the section is hidden. The route mounts (Contracts, a
  *  recipe's page, an AI app's contract page) are checked in a real browser. */
 
 import { describe, expect, it, vi } from 'vitest';
-import type { CallerPreapprovalView, PreapprovalCaller, StopAllowingResult } from '@recued/contracts';
+import type { CallerPreapprovalView, PreapprovalCaller, StopAllowingResult, TriggerPreapprovalView } from '@recued/contracts';
 
 import {
   CALLER_PREAPPROVAL_LIVE_REFRESH_MS,
@@ -17,6 +17,7 @@ import {
   CALLER_PREAPPROVAL_PANEL_ERROR_ATTR,
   CALLER_PREAPPROVAL_PANEL_NOTE_ATTR,
   CALLER_PREAPPROVAL_PANEL_ROW_ATTR,
+  CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR,
   mountCallerPreapprovalPanel,
 } from '../contracts/caller-preapproval-panel.js';
 import { WEBCLIENT_DEFAULT_SUBSCRIPTIONS } from '../realtime/subscriber.js';
@@ -143,10 +144,10 @@ describe('D-402 slice F4d — what runs without asking, and ending it', () => {
     expect(cards.map((card) => card.getAttribute(CALLER_PREAPPROVAL_PANEL_ROW_ATTR))).toEqual(
       ['owner_chat|file-bill', 'owner_chat|add-note', 'ai_app:k-claude|file-bill', 'ai_app:k-claude|add-note']);
     expect(cards.map(text)).toEqual([
-      'File the water bill Your chats run it without asking Every time, until you end it · used 2 times End it',
-      'Add a note Your chats run it without asking This run only: it ends with the run End it',
-      'File the water bill Claude Desktop runs it without asking Every time, until you end it · used 5 times End it',
-      'Add a note Claude Desktop runs it without asking Every time, until you end it End it',
+      'File the water bill Your chats run it without asking Every time, until you stop allowing it · used 2 times Stop allowing',
+      'Add a note Your chats run it without asking This run only: it ends with the run Stop allowing',
+      'File the water bill Claude Desktop runs it without asking Every time, until you stop allowing it · used 5 times Stop allowing',
+      'Add a note Claude Desktop runs it without asking Every time, until you stop allowing it Stop allowing',
     ]);
     expect(text(m.host)).not.toContain('Gone');
     // Only an earlier version left: it says so.
@@ -155,7 +156,7 @@ describe('D-402 slice F4d — what runs without asking, and ending it', () => {
     expect(text(one(old.host, CALLER_PREAPPROVAL_PANEL_ROW_ATTR))).toContain('Not in use: the recipe changed since, so it asks again');
   });
 
-  it('"End it" asks once more, then ends everything that caller may do with the recipe, and says what it ended', async () => {
+  it('"Stop allowing" asks once more, then ends everything that caller may do with the recipe, and says what it ended', async () => {
     const m = mount();
     await m.panel.whenLoaded();
     one(m.host, CALLER_PREAPPROVAL_PANEL_END_ATTR, 'owner_chat|file-bill').click();
@@ -174,20 +175,20 @@ describe('D-402 slice F4d — what runs without asking, and ending it', () => {
       .toEqual(['owner_chat|add-note', 'ai_app:k-claude|file-bill', 'ai_app:k-claude|add-note']);
   });
 
-  it('a recipe\'s page lists who runs it; an app\'s page lists its recipes, and "End all" ends each', async () => {
+  it('a recipe\'s page lists who runs it; an app\'s page lists its recipes, and "Stop allowing all" ends each', async () => {
     const recipe = mount({ only: { recipe_id: 'file-bill' } });
     await recipe.panel.whenLoaded();
     expect(all(recipe.host, CALLER_PREAPPROVAL_PANEL_ROW_ATTR).map(text)).toEqual([
-      'Your chats Every time, until you end it · used 2 times End it',
-      'Claude Desktop Every time, until you end it · used 5 times End it',
+      'Your chats Every time, until you stop allowing it · used 2 times Stop allowing',
+      'Claude Desktop Every time, until you stop allowing it · used 5 times Stop allowing',
     ]);
     expect(all(recipe.host, CALLER_PREAPPROVAL_PANEL_END_ALL_ATTR)).toEqual([]);
 
     const app = mount({ only: { contract_id: 'k-claude' }, endAll: true });
     await app.panel.whenLoaded();
     expect(all(app.host, CALLER_PREAPPROVAL_PANEL_ROW_ATTR).map(text)).toEqual([
-      'File the water bill Every time, until you end it · used 5 times End it',
-      'Add a note Every time, until you end it End it',
+      'File the water bill Every time, until you stop allowing it · used 5 times Stop allowing',
+      'Add a note Every time, until you stop allowing it Stop allowing',
     ]);
     one(app.host, CALLER_PREAPPROVAL_PANEL_END_ALL_ATTR).click();
     expect(app.stopAllowing).not.toHaveBeenCalled();
@@ -260,5 +261,137 @@ describe('D-402 slice F4d — what runs without asking, and ending it', () => {
 
   it('F5 — the kinds it reads again on are ones the web client names (one it does not name never arrives)', () => {
     for (const kind of CALLER_PREAPPROVAL_PANEL_BROADCAST_KINDS) expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain(kind);
+  });
+});
+
+describe('D-409 ruling 12 — a recipe\'s page lists its automations\' "Always allow" too', () => {
+  const trigger = (over: Partial<TriggerPreapprovalView>): TriggerPreapprovalView => ({
+    id: 'tp1', trigger: { kind: 'schedule', schedule_id: 'sch_1' }, recipe_id: 'file-bill', recipe_sha256: 'a'.repeat(64),
+    writes: ['save-bill'], max_per_run: 1, uses: 4, created_at: 1, state: 'live', ai_steps: [],
+    recipe_name: 'File the water bill', write_labels: ['Save the bill'], description: 'unused here',
+    ...over,
+  });
+  /** Its schedule's (used 4 times), its auto-run's (its AI writes), its webhook's for an earlier version, an
+   *  ended one, and another recipe's. */
+  const TRIGGERS: TriggerPreapprovalView[] = [
+    trigger({}),
+    trigger({ id: 'tp2', trigger: { kind: 'auto_run', dish_id: 'dish_1' }, ai_steps: ['draft'], uses: 0 }),
+    trigger({ id: 'tp3', trigger: { kind: 'webhook', ingress_id: 'whi_1' }, state: 'outdated' }),
+    trigger({ id: 'tp4', state: 'revoked', revoked_at: 2 }),
+    trigger({ id: 'tp5', recipe_id: 'add-note', recipe_name: 'Add a note' }),
+  ];
+  const mountWith = (options: { only?: { recipe_id?: string; contract_id?: string }; rows?: CallerPreapprovalView[];
+    listTriggers?: () => Promise<{ preapprovals: TriggerPreapprovalView[] }>;
+    revokeTrigger?: (args: { id: string }) => Promise<{ preapproval: TriggerPreapprovalView }>;
+    subscribe?: (kind: string, listener: (event: { holder: string }) => void) => () => void } = {}) => {
+    const doc = fakeDocument();
+    const host = doc.createElement('section');
+    doc.body.appendChild(host);
+    let triggers = TRIGGERS;
+    const list = vi.fn(async () => ({ preapprovals: options.rows ?? ROWS }));
+    const stopAllowing = vi.fn(async () => ({ ended: NONE }));
+    const listTriggers = vi.fn(options.listTriggers ?? (async () => ({ preapprovals: triggers })));
+    // As the server does: ended, it lists as revoked.
+    const revokeTrigger = vi.fn(options.revokeTrigger ?? (async ({ id }: { id: string }) => {
+      triggers = triggers.map((one) => (one.id === id ? { ...one, state: 'revoked' as const, revoked_at: 3 } : one));
+      return { preapproval: triggers.find((one) => one.id === id)! };
+    }));
+    const panel = mountCallerPreapprovalPanel({
+      host: host as unknown as HTMLElement, document: doc as unknown as Document,
+      callers: { list, stopAllowing, listTriggers, revokeTrigger },
+      intro: 'Who or what may run this recipe without asking you.',
+      ...(options.only !== undefined ? { only: options.only } : {}),
+      ...(options.subscribe !== undefined ? { subscribe: options.subscribe as never } : {}),
+    });
+    return { doc, host, panel, list, listTriggers, revokeTrigger };
+  };
+  const ids = (root: FakeEl, attr: string): Array<string | null> => all(root, attr).map((card) => card.getAttribute(attr));
+
+  it('lists each automation that runs it without asking, before your chats and AI apps: when, what, what is left', async () => {
+    const m = mountWith({ only: { recipe_id: 'file-bill' } });
+    await m.panel.whenLoaded();
+    expect(ids(m.host, CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR)).toEqual(['tp1', 'tp2', 'tp3']);
+    expect(all(m.host, CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR).map(text)).toEqual([
+      'When its schedule runs it Without asking: Save the bill Once a run · used 4 times · until you turn it off Turn off Always allow',
+      'When it runs on its own Without asking: Save the bill Its AI decides what it writes. Once a run · not used yet · '
+        + 'until you turn it off Turn off Always allow',
+      'When its webhook runs it Without asking: Save the bill Not in use: the recipe changed since, or is gone. Turn off Always allow',
+    ]);
+    expect(ids(m.host, CALLER_PREAPPROVAL_PANEL_ROW_ATTR)).toEqual(['owner_chat|file-bill', 'ai_app:k-claude|file-bill']);
+    const order = (card: FakeEl): number => m.host.children[0]!.children.indexOf(card);
+    expect(order(all(m.host, CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR)[2]!))
+      .toBeLessThan(order(all(m.host, CALLER_PREAPPROVAL_PANEL_ROW_ATTR)[0]!));
+  });
+
+  it('D-409 slice 4 — an automation\'s card says whom its writes reach, before its AI', async () => {
+    const m = mountWith({ only: { recipe_id: 'file-bill' }, listTriggers: async () => ({ preapprovals: [
+      trigger({ id: 'tp2', trigger: { kind: 'auto_run', dish_id: 'dish_1' }, ai_steps: ['draft'], uses: 0, write_labels: ['Send an email'],
+        reach: [{ label: 'Send an email', recipients: { sources: ['found', 'settings'], fixed: [] } }] }),
+    ] }) });
+    await m.panel.whenLoaded();
+    expect(text(one(m.host, CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR, 'tp2'))).toContain('Without asking: Send an email '
+      + 'Who it reaches: the people it looks up and the people in its settings. Its AI decides what it writes.');
+  });
+
+  it('"Turn off Always allow" asks once more, saying what it does, then turns that one off, says so, and its card is gone', async () => {
+    const m = mountWith({ only: { recipe_id: 'file-bill' } });
+    await m.panel.whenLoaded();
+    one(m.host, CALLER_PREAPPROVAL_PANEL_END_ATTR, 'trigger:tp1').click();
+    expect(m.revokeTrigger).not.toHaveBeenCalled();
+    expect(text(one(m.host, CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR, 'tp1')))
+      .toContain('Its schedule keeps running it. From now on it asks you before these changes. Turn off Always allow Cancel');
+    const confirm = one(m.host, CALLER_PREAPPROVAL_PANEL_CONFIRM_ATTR, 'trigger:tp1');
+    expect(m.doc.activeElement).toBe(confirm);
+    confirm.click();
+    await tick();
+    expect(m.revokeTrigger).toHaveBeenCalledTimes(1);
+    expect(m.revokeTrigger).toHaveBeenCalledWith({ id: 'tp1' });
+    expect(text(one(m.host, CALLER_PREAPPROVAL_PANEL_NOTE_ATTR)))
+      .toBe('Always allow is off. Its schedule keeps running it, and asks you before these changes.');
+    expect(ids(m.host, CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR)).toEqual(['tp2', 'tp3']);
+  });
+
+  it('a refused end says why; Contracts and an AI app\'s page list none; a server from before them lists the rest', async () => {
+    const refused = mountWith({ only: { recipe_id: 'file-bill' },
+      revokeTrigger: async () => { throw new Error('collection.contract.revokeTriggerPreapproval: the store is busy'); } });
+    await refused.panel.whenLoaded();
+    one(refused.host, CALLER_PREAPPROVAL_PANEL_END_ATTR, 'trigger:tp1').click();
+    one(refused.host, CALLER_PREAPPROVAL_PANEL_CONFIRM_ATTR, 'trigger:tp1').click();
+    await tick();
+    expect(text(one(refused.host, CALLER_PREAPPROVAL_PANEL_ERROR_ATTR))).toBe('Recued could not end it: the store is busy');
+    expect(refused.doc.activeElement).toBe(one(refused.host, CALLER_PREAPPROVAL_PANEL_CONFIRM_ATTR, 'trigger:tp1'));
+
+    for (const only of [undefined, { contract_id: 'k-claude' }]) {
+      const elsewhere = mountWith(only === undefined ? {} : { only });
+      await elsewhere.panel.whenLoaded();
+      expect(elsewhere.listTriggers).not.toHaveBeenCalled();
+      expect(all(elsewhere.host, CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR)).toEqual([]);
+    }
+
+    const old = mountWith({ only: { recipe_id: 'file-bill' }, listTriggers: async () => {
+      throw Object.assign(new Error('collection.contract.listTriggerPreapprovals: unknown method'), { code: 'unknown_method' });
+    } });
+    await old.panel.whenLoaded();
+    expect(old.host.hidden).toBe(false);
+    expect(all(old.host, CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR)).toEqual([]);
+    expect(ids(old.host, CALLER_PREAPPROVAL_PANEL_ROW_ATTR)).toEqual(['owner_chat|file-bill', 'ai_app:k-claude|file-bill']);
+  });
+
+  it('with only its automations the section shows; a change to a trigger\'s reads again on a recipe\'s page', async () => {
+    vi.useFakeTimers();
+    try {
+      let listener: ((event: { holder: string }) => void) | undefined;
+      const subscribe = vi.fn((_kind: string, fn: (event: { holder: string }) => void) => { listener = fn; return () => undefined; });
+      const m = mountWith({ only: { recipe_id: 'file-bill' }, rows: [], subscribe });
+      await m.panel.whenLoaded();
+      expect(m.host.hidden).toBe(false);
+      expect(text(m.host)).toContain('Who or what may run this recipe without asking you.');
+      expect(m.listTriggers).toHaveBeenCalledTimes(1);
+      listener!({ holder: 'trigger' });
+      await vi.advanceTimersByTimeAsync(CALLER_PREAPPROVAL_LIVE_REFRESH_MS);
+      expect(m.listTriggers).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

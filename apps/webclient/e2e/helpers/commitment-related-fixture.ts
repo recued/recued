@@ -66,6 +66,7 @@ export const installCommitmentRelatedFixture = async (page: Page) => {
     } });
   });
   return { person, original, reads, writes, saved: () => store.readCommitment('promise-one'),
+    seedContact: async (email: string, name: string) => (await handleContactUpsert(contactDeps, { email, name })).contact,
     seedProject: (id: string) => store.writeProject({ id, source_id: 'recued.project', title: 'Another project' }, now),
     patch: (patch: Partial<Commitment>) => store.writeCommitment({ ...store.readCommitment('promise-one')!, ...patch }, now + 2000),
     fail: (method: string, id: string, value = true) => { if (value) failed.add(`${method}:${id}`); else failed.delete(`${method}:${id}`); },

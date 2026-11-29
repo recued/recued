@@ -13,6 +13,7 @@ class FixtureElement {
   assignedSlot: FixtureElement | null = null;
   rootHost: FixtureElement | null = null;
   cssVisible = true;
+  children: FixtureElement[] = [];
   rows: FixtureElement[] = [];
   cells: FixtureElement[] = [];
   childNodes: Array<FixtureElement | { nodeType: number; nodeValue: string }> = [];
@@ -21,6 +22,8 @@ class FixtureElement {
   }
   getAttribute(name: string) { return this.attrs[name] ?? null; }
   checkVisibility() { return this.cssVisible; }
+  // This fixture has no modal, popover, or fullscreen elements.
+  matches() { return false; }
   getRootNode() { return { host: this.rootHost }; }
   querySelectorAll(selector: string) {
     return selector === '[role="row"]' ? this.rows : selector.startsWith('[role="cell"]') ? this.cells : [];

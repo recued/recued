@@ -130,7 +130,9 @@ describe('D-348 Q4 — an undo of what a request did resets what it taught', () 
     await held.resume();
     const receipt = (await s.f.execution.gatedActionStore!.get(held.action.action_ref))!.local_receipt!.receipt_id;
     expect(await s.undo(receipt)).toMatchObject({ status: 'completed' });
-    expect(s.rows('chain_undos')).toEqual([]);
+    // D-409 slice 3 — the owner's own run learns under its recipe, so its undo is kept there, never on a request of
+    // the owner's chats (a `turn-…` row).
+    expect(s.rows('chain_undos').map((row) => row.request_id)).toEqual([expect.stringMatching(/^run:/)]);
     // The request's two days still count: a third suggests it.
     s.f.contracts.put('owner_operation', ['calendar-update', 'calendar-update'], { approval: 'ask', op_hash: 'fixture-review' });
     s.chatRecipe();

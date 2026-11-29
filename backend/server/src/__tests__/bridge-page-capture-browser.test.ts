@@ -92,6 +92,14 @@ body { margin:0 }
   <div id="pan-content"><button id="column">First column</button></div>
 </div></body></html>`;
 
+const REVERSE_PANEL = `<!doctype html><html><head><title>Dispatch history</title><style>
+body { margin:0 }
+.history { display:flex; flex-direction:column-reverse; height:160px; width:320px; overflow:auto }
+.history > div { flex:0 0 100px }
+</style></head><body><section class="history" id="history" role="log" aria-label="History">
+${Array.from({ length: 8 }, (_, n) => '<div>Message ' + String(8 - n) + '</div>').join('')}
+</section></body></html>`;
+
 /** D-335 slice U — a feed that loads twenty more items each time it is scrolled to its end, up to sixty. */
 const FEED_MORE = `<!doctype html><html><head><title>Feed</title></head><body style="margin:0"><div id="items">${
   Array.from({ length: 20 }, (_, i) => `<div style="height:100px">Item ${String(i + 1)}</div>`).join('')}</div>
@@ -132,7 +140,8 @@ beforeAll(async () => {
     response.writeHead(200, { 'content-type': 'text/html' });
     const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
     const pages: Record<string, string> = { '/picture': PICTURE, '/framed': FRAMED(other), '/inner': INNER, '/tall': TALL,
-      '/panel': PANEL, '/boxes': BOXES, '/feed-more': FEED_MORE, '/nested-scroll': NESTED_SCROLL, '/wide-panel': WIDE_PANEL };
+      '/panel': PANEL, '/boxes': BOXES, '/feed-more': FEED_MORE, '/nested-scroll': NESTED_SCROLL, '/wide-panel': WIDE_PANEL,
+      '/reverse-panel': REVERSE_PANEL };
     response.end(pages[path] ?? OWNER);
   });
   base = await listen(server);
@@ -450,6 +459,35 @@ describe('D-335 slice U — a page scrolled a screen at a time, and left there, 
     expect(await behind.evaluate(() => [scrollY, document.querySelector('#list')!.scrollTop]))
       .toEqual([0, Math.floor(shown! * 0.875)]);
   }, 180_000);
+
+  it('counts screens from the visual top in a reverse-column panel', async () => {
+    const { behind, scroll } = await opened('/reverse-panel');
+    const panel = behind.locator('#history');
+    const offset = () => panel.evaluate(port => port.scrollTop);
+    const { range, pace } = await panel.evaluate(port => ({
+      range: port.scrollHeight - port.clientHeight, pace: Math.floor(port.clientHeight * 0.875),
+    }));
+    const screens = Math.ceil(range / pace) + 1;
+    expect(await offset()).toBe(0);
+    expect(await scroll({ selector: '#history', to: 'top' })).toEqual({ screen: 1, screens });
+    expect(await offset()).toBe(-range);
+    expect(await scroll({ selector: '#history', to: 'next' })).toEqual({ screen: 2, screens });
+    expect(await offset()).toBe(-range + pace);
+    expect(await scroll({ selector: '#history', to: 'bottom' })).toEqual({ screen: screens, screens });
+    expect(await offset()).toBe(0);
+    expect(await scroll({ to: 'top' })).toEqual({ screen: 1, screens });
+    expect(await offset()).toBe(-range);
+
+    await panel.evaluate(port => {
+      const other = port.cloneNode(true) as HTMLElement;
+      other.id = 'second-history';
+      port.after(other);
+      port.scrollTop = 0;
+    });
+    expect(await scroll({ to: 'top' })).toEqual({ screen: 1, screens: 1 });
+    expect(await offset()).toBe(0);
+    expect(await behind.locator('#second-history').evaluate(port => port.scrollTop)).toBe(0);
+  }, 120_000);
 
   it('reveals an inspected anchor inside the inner scroll panel and advances from there', async () => {
     const { behind, scroll, read } = await opened('/nested-scroll');

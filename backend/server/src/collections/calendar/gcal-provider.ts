@@ -426,6 +426,16 @@ const toAdapterError = (
 const calendarIdKeySuffix = (calendarId: string): string =>
   createHash('sha1').update(calendarId).digest('hex').slice(0, 16);
 
+/** Google's copy of an invitation from outside Google: an organizer on Outlook, iCloud or another calendar, whose
+ *  invitation came by email. Google keeps it as a private copy (`privateCopy`), which shares nothing with the
+ *  organizer's event: an answer reaches the organizer only as the reply Google emails, which it sends when asked
+ *  (`sendUpdates=all`). Live on the mail realm 2026-11-26, an Outlook organizer: Accept, Maybe and Decline sent
+ *  that way each reached it within a minute and a half, as the guest's status and as a reply email; deleting the
+ *  copy with `sendUpdates=none` cancelled it, and 11 minutes later the organizer's event still showed the guest as
+ *  not responded and no reply had come. A Google organizer's invitation shares its event with the organizer; what a
+ *  guest's delete shows there is not verified, so it is not declined this way. */
+const isOutsideInvitation = (event: GcalEvent): boolean => event.privateCopy === true && event.organizer?.self !== true;
+
 export const createGcalProvider = (
   opts: CreateGcalProviderOptions,
 ): CalendarProvider => {
@@ -1170,7 +1180,8 @@ export const createGcalProvider = (
         notify_attendees,
         edit_notice: current.privateCopy ? 'Changes are saved to this private event copy.'
           : 'Changes are saved to this Google calendar.' + (notify_attendees ? ' Google is asked to notify existing guests.' : ''),
-        notification_supported: Boolean(accountEmail) && writable && current.privateCopy !== true && current.organizer?.self !== true };
+        notification_supported: Boolean(accountEmail) && writable && current.organizer?.self !== true,
+        decline_without_reply: Boolean(accountEmail) && writable && isOutsideInvitation(current) };
     },
 
     async readInvitation(calendar_id, source_id) {
@@ -1178,10 +1189,11 @@ export const createGcalProvider = (
       const calendar = calendars.find(cal => cal.id === calendar_id || calendar_id === 'primary' && cal.primary);
       const primary = calendars.find(cal => cal.primary)?.id;
       const current = await fetchEvent(calendar_id, source_id);
+      const answerable = Boolean(primary?.includes('@'))
+        && (calendar?.accessRole === 'owner' || calendar?.accessRole === 'writer');
       return { payload: await payloadOf(current, calendar_id),
-        notification_supported: Boolean(primary?.includes('@'))
-          && (calendar?.accessRole === 'owner' || calendar?.accessRole === 'writer')
-          && current.privateCopy !== true && current.organizer?.self !== true };
+        notification_supported: answerable && current.organizer?.self !== true,
+        decline_without_reply: answerable && isOutsideInvitation(current) };
     },
 
     async rsvpEvent(input) {
@@ -1210,15 +1222,29 @@ export const createGcalProvider = (
       if (input.expected_etag && current.etag !== input.expected_etag) {
         throw new CalendarAdapterError('version_conflict', 'The invitation changed before responding.');
       }
-      if (input.before_send && (current.privateCopy === true || current.organizer?.self === true)) {
+      // `send_reply: false` (a decline only), for an invitation from outside Google
+      // (`isOutsideInvitation`): its private copy is deleted, and Google is told to
+      // notify nobody (`sendUpdates=none`).
+      if (input.send_reply === false) {
+        if (input.response !== 'declined' || !isOutsideInvitation(current)) {
+          throw new CalendarAdapterError('permission_denied', 'Only an invitation from outside Google can be declined without a reply.');
+        }
+        await gcalMutate<void>(eventUrl(input.calendar_id, eventId) + '?sendUpdates=none', 'DELETE', undefined, 'events.delete',
+          current.etag, input.before_send);
+        return { removed: true, source_id: input.source_id, response_status: 'declined' };
+      }
+      if (input.before_send && current.organizer?.self === true) {
         throw new CalendarAdapterError('permission_denied', 'This copy cannot notify the organizer.');
       }
-      // Google propagates the attendee response to the organizer. Update only
-      // our entry; a full attendee array could overwrite another guest's RSVP.
+      // A Google organizer's event shares the attendee response with the
+      // organizer. An invitation from outside Google reaches its organizer only
+      // as the reply Google emails, sent when asked (`isOutsideInvitation`).
+      // Update only our entry; a full attendee array could overwrite another
+      // guest's RSVP.
       const nextAttendees = [{ ...attendees[selfIdx], responseStatus: gcalResponse,
         ...(input.comment ? { comment: input.comment } : {}) }];
       const data = await gcalMutate<GcalEvent>(
-        eventUrl(input.calendar_id, eventId),
+        eventUrl(input.calendar_id, eventId) + (isOutsideInvitation(current) ? '?sendUpdates=all' : ''),
         'PATCH',
         { attendees: nextAttendees, attendeesOmitted: true },
         'events.rsvp',

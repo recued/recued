@@ -20,12 +20,18 @@
  */
 
 import { resolvePackInput } from './resolve-pack-input.js';
+import { PACK_REVIEW_MEDIA } from './pack-detail-styles.js';
 import {
   DISCOVER_PANEL_ACTION_ATTR,
   DISCOVER_PANEL_CARD_ATTR,
+  DISCOVER_PANEL_GRID_ATTR,
+  DISCOVER_PANEL_PAGER_ATTR,
+  DISCOVER_PANEL_SEARCH_ATTR,
+  DISCOVER_PANEL_STATUS_ATTR,
   type DiscoverPanelMount,
 } from '../discover/discover-panel.js';
 import {
+  LIST_PREVIEW_ATTR,
   LIST_PREVIEW_STYLES,
   mountListPreview,
   readListContinuity,
@@ -35,6 +41,7 @@ import {
   type ListPreviewContent,
 } from '../shell/list-preview-continuity.js';
 import { PACK_BROWSE_CONTINUITY_KEY } from '../discover/pack-discovery.js';
+import type { PackRepairPlacement } from '../settings/pack-repair-panel.js';
 
 export const PACKS_SURFACE_HOST_ATTR = 'data-recued-packs-surface';
 export const PACKS_SURFACE_LIST_ATTR = 'data-recued-packs-surface-list';
@@ -76,8 +83,8 @@ export interface MountPacksSurfaceOptions {
     dispose: () => void;
     /** Browse controls that can share a toolbar with the source toggle. */
     panel?: Pick<DiscoverPanelMount, 'controls'>;
-    /** Optional readiness seam used to restore list state after a route remount. */
-    whenLoaded?: () => Promise<void>;
+    /** Wait for the list, restoring its query focus while the handoff still owns it. */
+    whenLoaded?: (ownsRestore: () => boolean) => Promise<void>;
     /** Switch the list between the marketplace corpus and the installed roster.
      *  Optional so a host that mounts a plain list (tests, a private mirror)
      *  still satisfies the contract — the toggle simply does not render. */
@@ -98,6 +105,7 @@ export interface MountPacksSurfaceOptions {
   mountDetail: (
     host: HTMLElement,
     onSelectSlug: (slug: string | null) => void,
+    repairPlacement: PackRepairPlacement,
   ) => PacksSurfaceDetailHandle;
   /** Deep-link segment — open this pack's detail on mount (else the list). */
   initialSlug?: string;
@@ -130,6 +138,35 @@ export interface PacksSurfaceMount {
 const ADD_URL_DEFERRED =
   'Recued cannot take a web address yet. Paste a Marketplace name instead.';
 const ADD_EMPTY = 'Type a Pack name.';
+
+type CatalogueAnchor = { top: number; gridWidth: number };
+
+// A hovered card translates visually without moving its catalogue row.
+const catalogueLayoutTop = (element: HTMLElement): number => {
+  let top = 0;
+  for (let node: HTMLElement | null = element; node !== null; node = node.offsetParent as HTMLElement | null) {
+    top += node.offsetTop;
+  }
+  return top;
+};
+
+const mountCatalogueWorkspace = (
+  doc: Document, catalogue: HTMLElement, preview: HTMLElement,
+): HTMLElement | null => {
+  const status = catalogue.querySelector<HTMLElement>(`[${DISCOVER_PANEL_STATUS_ATTR}]`);
+  const grid = catalogue.querySelector<HTMLElement>(`[${DISCOVER_PANEL_GRID_ATTR}]`);
+  const pager = catalogue.querySelector<HTMLElement>(`[${DISCOVER_PANEL_PAGER_ATTR}]`);
+  if (status === null || grid === null || pager === null) return null;
+
+  const workspace = doc.createElement('div');
+  workspace.className = 'packs-catalogue-workspace';
+  const results = doc.createElement('div');
+  results.className = 'packs-catalogue-results';
+  catalogue.insertBefore(workspace, status);
+  results.append(status, grid, pager);
+  workspace.append(results, preview);
+  return grid;
+};
 
 export const mountPacksSurface = (
   opts: MountPacksSurfaceOptions,
@@ -220,7 +257,10 @@ export const mountPacksSurface = (
   installedToggleError.setAttribute('role', 'alert');
   installedToggleError.className = 'packs-surface-installed-error';
   installedToggleError.hidden = true;
-  listView.appendChild(installedToggle);
+  const catalogueActions = doc.createElement('div');
+  catalogueActions.className = 'packs-catalogue-actions';
+  catalogueActions.appendChild(installedToggle);
+  listView.appendChild(catalogueActions);
   listView.appendChild(installedToggleError);
   listView.appendChild(listHost);
 
@@ -248,6 +288,8 @@ export const mountPacksSurface = (
   const scrollRoot = opts.scrollRoot ?? opts.root;
   let listScrollPosition = rememberedList?.scroll ?? { top: 0, left: 0 };
   let focusGeneration = 0;
+  let catalogueGrid: HTMLElement | null = null;
+  let previewAnchor: CatalogueAnchor | undefined;
 
   const containsNode = (
     host: HTMLElement,
@@ -322,6 +364,9 @@ export const mountPacksSurface = (
     );
   };
 
+  const currentListReturnTarget = (): HTMLElement | null =>
+    containsNode(listView, listReturnTarget) ? listReturnTarget : restoredSelectionTarget();
+
   const focusElement = (element: HTMLElement | null): void => {
     if (element === null || element.hasAttribute?.('disabled')) return;
     try {
@@ -335,11 +380,51 @@ export const mountPacksSurface = (
   const restoreScrollPosition = (position: { top: number; left: number }): void =>
     restoreListScroll(scrollRoot, position);
 
+  const catalogueAnchor = (target: HTMLElement | null): CatalogueAnchor | undefined => {
+    if (catalogueGrid === null || target === null) return undefined;
+    return { top: catalogueLayoutTop(target) - readScrollPosition().top, gridWidth: catalogueGrid.clientWidth };
+  };
+
+  // Opening or closing the dock changes the number of cards in each row.
+  // Translate the scroll to the selected card's visible position in that layout.
+  const alignCatalogueAnchor = (target: HTMLElement | null, anchor?: CatalogueAnchor): boolean => {
+    if (target === null || anchor === undefined || catalogueGrid?.clientWidth === anchor.gridWidth) return false;
+    restoreScrollPosition({
+      top: catalogueLayoutTop(target) - anchor.top,
+      left: listScrollPosition.left,
+    });
+    return true;
+  };
+
+  const restorePreviewPosition = (): HTMLElement | null => {
+    const target = currentListReturnTarget();
+    if (target !== null && !alignCatalogueAnchor(target, previewAnchor)) {
+      restoreScrollPosition(listScrollPosition);
+    }
+    previewAnchor = undefined;
+    listScrollPosition = readScrollPosition();
+    return target;
+  };
+
   const preview = mountListPreview({
     host: root,
     document: doc,
     scrollRoot,
-    onOpen: (slug) => goToDetail(slug),
+    onOpen: (slug) => goToDetail(slug, true),
+    restoreOnClose: () => {
+      const target = restorePreviewPosition();
+      if (target !== null) {
+        updateListContinuity(continuityDocument, PACK_BROWSE_CONTINUITY_KEY, {
+          scroll: listScrollPosition,
+        });
+        focusElement(target);
+        return;
+      }
+      // A query or refresh may have removed the preview's opener.
+      const focused = doc.activeElement as HTMLElement | null;
+      if (containsNode(listView, focused) && !containsNode(preview.element, focused)) return;
+      focusElement(listHost.querySelector?.<HTMLElement>(`[${DISCOVER_PANEL_SEARCH_ATTR}]`) ?? listView);
+    },
   });
 
   // Mount both children ONCE — neither is torn down on the toggle, so the list's
@@ -348,20 +433,26 @@ export const mountPacksSurface = (
     listHost,
     (slug) => goToDetail(slug),
     (content, opener) => {
+      ++focusGeneration;
       listReturnTarget = opener;
       listReturnIdentity = {
         id: content.id,
         action: opener.hasAttribute?.(DISCOVER_PANEL_ACTION_ATTR) === true,
       };
       listScrollPosition = readScrollPosition();
+      previewAnchor = catalogueAnchor(opener);
       updateListContinuity(continuityDocument, PACK_BROWSE_CONTINUITY_KEY, {
         focusedId: content.id,
         focusKind: listReturnIdentity.action ? 'action' : 'card',
         scroll: listScrollPosition,
       });
       preview.open(content, opener);
+      alignCatalogueAnchor(opener, previewAnchor);
     },
   );
+  const catalogue = listMount.panel?.controls.parentElement;
+  if (catalogue != null) catalogueGrid = mountCatalogueWorkspace(doc, catalogue, preview.element);
+  let catalogueToolbar: HTMLElement | null = null;
   const setInstalledOnly = listMount.setInstalledOnly;
   if (setInstalledOnly === undefined) {
     installedToggle.remove();
@@ -369,12 +460,12 @@ export const mountPacksSurface = (
   } else {
     const controls = listMount.panel?.controls;
     if (controls?.parentElement != null) {
-      const toolbar = doc.createElement('div');
-      toolbar.className = 'packs-catalogue-toolbar';
-      controls.parentElement.insertBefore(toolbar, controls);
-      toolbar.appendChild(installedToggle);
-      toolbar.appendChild(installedToggleError);
-      toolbar.appendChild(controls);
+      catalogueToolbar = doc.createElement('div');
+      catalogueToolbar.className = 'packs-catalogue-toolbar';
+      controls.parentElement.insertBefore(catalogueToolbar, controls);
+      catalogueToolbar.appendChild(catalogueActions);
+      catalogueToolbar.appendChild(installedToggleError);
+      catalogueToolbar.appendChild(controls);
     }
     // The list turns this on for itself when the roster shows anything installed
     // (see `applyInstalledFirstDefault`). Mirror it onto the control, which is
@@ -422,7 +513,18 @@ export const mountPacksSurface = (
         });
     });
   }
-  const detailMount = opts.mountDetail(detailHost, (slug) => handleSelection(slug));
+  const detailMount = opts.mountDetail(detailHost, handleSelection, {
+    mount(opener, panel) {
+      opener.addEventListener('click', () => { ++focusGeneration; });
+      catalogueActions.appendChild(opener);
+      if (catalogueToolbar?.parentElement != null) {
+        catalogueToolbar.parentElement.insertBefore(panel, catalogueToolbar.nextSibling);
+      } else {
+        listView.insertBefore(panel, listHost);
+      }
+    },
+    openPack: goToDetail,
+  });
 
   const paint = (): void => {
     const onDetail = active !== null;
@@ -439,12 +541,8 @@ export const mountPacksSurface = (
     if (slug === null) {
       // D-321 — back on the list: its program badges may be out of date.
       listMount.refreshPrograms?.();
-      const exactTarget = containsNode(listView, listReturnTarget)
-        ? listReturnTarget
-        : null;
       focusElement(
-        exactTarget
-          ?? restoredSelectionTarget()
+        currentListReturnTarget()
           ?? firstFocusable(listView)
           ?? listView,
       );
@@ -471,16 +569,17 @@ export const mountPacksSurface = (
     opts.onNavigate?.(slug);
   }
 
-  function goToDetail(slug: string): void {
+  function goToDetail(slug: string, fromPreview = false): void {
     setAddError(null);
-    // A background explicit action can enter detail while the non-modal sheet
-    // is open. Retire that sheet first so two navigation layers never stack.
-    preview.close();
-    if (active === null) {
+    if (fromPreview) {
+      // The preview has just hidden. Restore in full-width catalogue coordinates.
+      restorePreviewPosition();
+    } else if (active === null) {
       const focused = (
         doc as unknown as { activeElement?: HTMLElement | null }
       ).activeElement ?? null;
-      const focusedInList = containsNode(listView, focused) ? focused : null;
+      const focusedInList = containsNode(listView, focused) && !containsNode(preview.element, focused)
+        ? focused : null;
       if (focusedInList !== null) {
         listReturnTarget = focusedInList;
         const focusedId = listReturnTarget.getAttribute?.('data-id') ?? null;
@@ -495,9 +594,20 @@ export const mountPacksSurface = (
           : null;
       } else if (listReturnIdentity?.id !== slug) {
         listReturnTarget = null;
-        listReturnIdentity = null;
+        listReturnIdentity = preview.activeId() === null ? null : { id: slug, action: false };
+      }
+      if (preview.activeId() !== null) {
+        // An explicit action from the list owns this navigation.
+        const target = currentListReturnTarget();
+        const anchor = catalogueAnchor(target);
+        listScrollPosition = readScrollPosition();
+        preview.close(false);
+        previewAnchor = undefined;
+        alignCatalogueAnchor(target, anchor);
       }
       listScrollPosition = readScrollPosition();
+    }
+    if (active === null) {
       updateListContinuity(continuityDocument, PACK_BROWSE_CONTINUITY_KEY, {
         focusedId: slug,
         focusKind: listReturnIdentity?.action === true ? 'action' : 'card',
@@ -519,8 +629,10 @@ export const mountPacksSurface = (
   paint();
   if (active === null && rememberedList !== null) {
     const generation = ++focusGeneration;
+    const ownsRestore = (): boolean =>
+      !disposed && active === null && focusGeneration === generation;
     const restoreInitialList = (): void => {
-      if (disposed || active !== null || focusGeneration !== generation) return;
+      if (!ownsRestore()) return;
       restoreScrollPosition(listScrollPosition);
       const rememberedTarget = rememberedList.focusKind === 'installed-toggle'
         ? installedToggle
@@ -532,7 +644,7 @@ export const mountPacksSurface = (
       // overwrite that handoff with an arbitrary first control here.
       focusElement(rememberedTarget);
     };
-    const listLoaded = listMount.whenLoaded?.();
+    const listLoaded = listMount.whenLoaded?.(ownsRestore);
     if (listLoaded === undefined) void Promise.resolve().then(restoreInitialList);
     else void listLoaded.then(restoreInitialList, () => {});
   } else if (active !== null) {
@@ -598,6 +710,9 @@ const ensureStyles = (doc: Document): void => {
   doc.head?.appendChild?.(style);
 };
 
+const catalogueWorkspace = `[${PACKS_SURFACE_HOST_ATTR}] .packs-catalogue-workspace`;
+const dockedCatalogue = `${catalogueWorkspace}:has(> [${LIST_PREVIEW_ATTR}]:not([hidden]))`;
+
 export const PACKS_SURFACE_STYLES = `
 [${PACKS_SURFACE_HOST_ATTR}] {
   box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; color: var(--fg);
@@ -609,6 +724,24 @@ export const PACKS_SURFACE_STYLES = `
   min-width: 0; max-width: 100%;
 }
 [${PACKS_SURFACE_LIST_ATTR}][hidden], [${PACKS_SURFACE_DETAIL_ATTR}][hidden] { display: none; }
+${catalogueWorkspace}, ${catalogueWorkspace} > .packs-catalogue-results { display: contents; }
+@media ${PACK_REVIEW_MEDIA} {
+  ${dockedCatalogue} {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 340px);
+    align-items: start;
+    gap: 20px;
+  }
+  ${dockedCatalogue} > .packs-catalogue-results {
+    display: grid; align-content: start; min-width: 0; gap: 16px;
+  }
+  ${dockedCatalogue} > [${LIST_PREVIEW_ATTR}] {
+    position: sticky; align-self: start; z-index: auto; inset: 16px auto auto;
+    width: 100%; max-height: calc(100dvh - var(--wc-header-height, 56px) - 32px);
+    border: 1px solid var(--border); border-radius: var(--wc-radius-lg, 12px);
+    box-shadow: none;
+  }
+}
 [${PACKS_SURFACE_HOST_ATTR}] .packs-surface-add {
   display: flex; gap: 8px; align-items: center; margin-bottom: 14px;
   max-width: 620px; padding: 10px; border: 1px solid var(--border);
@@ -627,8 +760,13 @@ export const PACKS_SURFACE_STYLES = `
 [${PACKS_SURFACE_ADD_ERROR_ATTR}] {
   margin: 0 0 8px; font-size: 12px; color: var(--danger);
 }
+[${PACKS_SURFACE_HOST_ATTR}] .packs-catalogue-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-bottom: 10px;
+}
+[${PACKS_SURFACE_HOST_ATTR}] .packs-catalogue-actions:empty { display: none; }
 [${PACKS_SURFACE_HOST_ATTR}] .packs-surface-installed-toggle {
-  min-height: 36px; margin: 0 0 10px; padding: 6px 12px;
+  min-height: 36px; margin: 0; padding: 6px 12px;
   border: 1px solid var(--border); border-radius: 999px;
   background: var(--surface); color: var(--fg-muted); cursor: pointer;
   font: inherit; font-size: 12px;

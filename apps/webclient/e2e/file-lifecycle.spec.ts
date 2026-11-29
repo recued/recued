@@ -49,7 +49,7 @@ const setup = async (browser: Browser, fullApp = false, libraryCount = 0, savedL
   if (fullApp) {
     await data.addInitScript(() => {
       Object.assign(window, { __connectionsFixture: async (method: string, args: unknown) => {
-        if (['collection.listInstances', 'collection.list', 'collection.get', 'data.file.usage', 'data.file.mutate', 'data.file.rename', 'data.file.read', 'data.file.attachments.list', 'data.file.attachments.preview', 'upload.create', 'upload.finalize'].includes(method)) {
+        if (['collection.listInstances', 'collection.list', 'collection.get', 'data.file.usage', 'data.file.mutate', 'data.file.rename', 'data.file.versions.restore', 'data.file.read', 'data.file.attachments.list', 'data.file.attachments.preview', 'upload.create', 'upload.probe', 'upload.finalize', 'upload.delete'].includes(method)) {
           const response = await fetch('/file-lifecycle-rpc', { method: 'POST', body: JSON.stringify({ method, args }) });
           const envelope = await response.json();
           return envelope.error ? { error: typeof envelope.error === 'string' ? { code: 'bad_request', message: envelope.error } : envelope.error } : envelope;
@@ -127,7 +127,9 @@ test('reviews selected saved files, reports a changed review without retrying wr
     expect(f.calls.filter(method => method === 'data.file.mutate')).toHaveLength(3);
     expect(f.fixture.files!.get(changed)?.hot_fields.archived).toBe(0);
     await f.data.setViewportSize({ width: 1280, height: 900 });
-    await results.scrollIntoViewIfNeeded();
+    // The wide layout draws the page again, these results with it; a scroll that reaches the old
+    // region as it goes fails "not attached" (4 of 5 runs once the browser was warm), so it retries.
+    await expect(async () => { await results.scrollIntoViewIfNeeded({ timeout: 2_000 }); }).toPass();
     await f.data.screenshot({ path: testInfo.outputPath('file-batch-desktop-results.png'), fullPage: true });
     await results.getByRole('button', { name: 'Start another selection' }).click();
     await choose('Invoice 001.txt').check();
@@ -454,6 +456,75 @@ test('archive preserves the downloadable attachment and a lost deletion acknowle
   } finally { await f.close(); }
 });
 
+test('updates saved files on a phone with optional history, restores versions and reviews exact deletion scopes', async ({ browser }) => {
+  const f = await setup(browser, true);
+  const id = f.fixture.fileId;
+  const panel = f.data.getByRole('region', { name: 'File management' });
+  const history = panel.getByRole('region', { name: 'Version history' });
+  const older = (filename: string) => history.locator('details').filter({ hasText: filename });
+  const read = async (record_id = id) => {
+    const response = await f.fixture.rpc('data.file.read', { record_id }) as { bytes_b64: string };
+    return Buffer.from(response.bytes_b64, 'base64').toString();
+  };
+  const upload = async (action: 'Add new version' | 'Replace current', filename: string, bytes: string) => {
+    await panel.getByRole('button', { name: 'Update file', exact: true }).click();
+    await panel.getByRole('button', { name: action, exact: true }).click();
+    await panel.getByLabel('Choose file to upload').setInputFiles({ name: filename, mimeType: 'text/plain', buffer: Buffer.from(bytes) });
+    await expect(f.data.locator('[data-file-lifecycle-notice]')).toHaveText(action === 'Add new version' ? 'New file version saved.' : 'Current file replaced.');
+    expect(await read()).toBe(bytes);
+  };
+  try {
+    await f.data.setViewportSize({ width: 390, height: 820 });
+    await f.data.routeWebSocket(/\/ws\/upload$/, socket => {
+      socket.onMessage(async message => {
+        if (typeof message === 'string') throw new Error('Expected a binary chunk frame.');
+        socket.send(JSON.stringify(await f.fixture.uploadFrame(message)));
+      });
+    });
+    await f.data.reload();
+    await openUsage(f.data);
+    const originalAddress = f.data.url();
+    const chatFile = (await f.fixture.messages())[0]!.attachments![0]!.file_id;
+    await upload('Add new version', 'Second.txt', 'second');
+    await panel.getByRole('button', { name: 'Version history', exact: true }).click();
+    await expect(history).toContainText('Current · Second.txt');
+    await expect(older('Attachment.pdf')).toBeVisible();
+    expect(await read(chatFile)).toBe('%PDF-original-file');
+
+    await upload('Replace current', 'Replacement.txt', 'replacement');
+    await expect(history).toContainText('Current · Replacement.txt');
+    await expect(older('Second.txt')).toHaveCount(0);
+    await older('Attachment.pdf').locator('summary').click();
+    await older('Attachment.pdf').getByRole('button', { name: 'Restore this version' }).click();
+    await expect(history).toContainText('Current · Attachment.pdf');
+    expect(await read()).toBe('%PDF-original-file');
+    expect(f.data.url()).toBe(originalAddress);
+
+    await older('Replacement.txt').locator('summary').click();
+    await older('Replacement.txt').getByRole('button', { name: 'Preview', exact: true }).click();
+    const preview = f.data.getByRole('dialog', { name: 'File preview' });
+    await expect(preview.getByLabel('File text')).toHaveText('replacement');
+    await preview.getByRole('button', { name: 'Close preview' }).click();
+    await older('Replacement.txt').getByRole('button', { name: 'Delete this version' }).click();
+    await expect(panel).toContainText('0 messages in 0 conversations');
+    await panel.getByRole('button', { name: 'Permanently delete selected versions' }).click();
+    await expect(history).toContainText('No older versions.');
+    expect(await read(chatFile)).toBe('%PDF-original-file');
+
+    await upload('Add new version', 'Final.txt', 'final');
+    await panel.getByRole('button', { name: 'Permanently delete', exact: true }).click();
+    await panel.getByRole('button', { name: 'Review deleting all older versions' }).click();
+    await expect(panel).toContainText('1 message in 1 conversation');
+    await panel.getByRole('button', { name: 'Permanently delete selected versions' }).click();
+    await expect(f.chat.locator('[data-chat-attachments]')).toContainText('Attachment.pdf · File deleted');
+    expect(await read()).toBe('final');
+    await panel.getByRole('button', { name: 'Permanently delete', exact: true }).click();
+    await panel.getByRole('button', { name: 'Yes, delete it for good' }).click();
+    await expect(f.data.locator('[data-file-lifecycle-notice]')).toContainText('File deleted for good');
+    expect(f.fixture.files!.get(id)).toBeNull();
+  } finally { await f.close(); }
+});
+
 test('an active turn blocks permanent deletion while allowing the file to be archived', async ({ browser }) => {
   const f = await setup(browser);
   try {
@@ -554,7 +625,8 @@ test('saved-file rename updates discovery, preview and download while preserving
     for (const [width, theme] of [[1280, 'light'], [390, 'dark']] as const) {
       await f.data.setViewportSize({ width, height: 900 });
       await f.data.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
-      await f.data.locator('[data-file-rename]').scrollIntoViewIfNeeded();
+      // A width across the wide layout's edge draws the page again, as for the batch results above.
+      await expect(async () => { await f.data.locator('[data-file-rename]').scrollIntoViewIfNeeded({ timeout: 2_000 }); }).toPass();
       await f.data.screenshot({ path: testInfo.outputPath(`file-rename-${width}-${theme}.png`), fullPage: true, animations: 'disabled' });
     }
     await f.data.getByRole('button', { name: 'Save name', exact: true }).click();

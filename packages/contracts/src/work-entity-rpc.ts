@@ -242,6 +242,8 @@ export interface WorkEntityListRpcResponse {
 export interface WorkEntityGetRpcRequest {
   kind: WorkEntityKind;
   id: string;
+  /** Allow a retired local occurrence to open for repeat schedule management. */
+  include_task_repeat_history?: true;
 }
 
 export interface WorkEntityGetRpcResponse {
@@ -277,7 +279,7 @@ export interface WorkEntityGetRpcResponse {
  *  hold). */
 export type WorkEntityUpsertRpcRequest =
   | ({ kind: 'asset' } & (import('./assets.js').AssetCreateInput | import('./assets.js').AssetUpdateInput))
-  | ({ kind: 'task' } & (TaskCreateInput | TaskUpdateInput))
+  | ({ kind: 'task'; repeat?: import('./task-repeat.js').TaskRepeatOptions } & (TaskCreateInput | TaskUpdateInput))
   | ({ kind: 'note' } & (NoteCreateInput | NoteUpdateInput))
   | ({ kind: 'commitment' } & (CommitmentCreateInput | CommitmentUpdateInput))
   | ({ kind: 'project' } & (ProjectCreateInput | ProjectUpdateInput))

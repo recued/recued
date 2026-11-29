@@ -36,6 +36,7 @@ import { join } from 'node:path';
 
 import {
   BULK_PACK_INSTALL_PERMISSION,
+  GENERATED_PACK_PUBLISHER,
   PACK_UPDATE_LIMITS,
   buildPackOperationIndex,
   installAccessOptions,
@@ -381,6 +382,12 @@ export interface PackInstallRpcDeps {
    *  works at once). Optional: dbless / no-profile-store boots omit it + the
    *  composition's profile seeds on the next connect/boot (fail-closed until then). */
   reconcileConnectionProfile?: (connectionName: string) => void;
+  /** D-225 amendment (2026-11-27, `mcp-curated-pack.ts`) — after a curated pack
+   *  installs, retire the generated pack of each MCP connection it binds, keeping
+   *  the connection. Never called for a generated pack's own install. Best effort:
+   *  the pack is installed either way, and an absent dep leaves the generated pack
+   *  in place as before. */
+  retireSupersededGeneratedPacks?: (manifest: BulkPackManifest, chosenConnection: string | undefined) => Promise<unknown>;
   /** D-192 — sibling of `reconcileConnectionProfile`: register the composition's
    *  bound connection's pack-declared work-entity Sources post-commit
    *  (enroll-before-install). */
@@ -2961,6 +2968,17 @@ export const handlePacksInstall = async (
     effectiveVerifiedPublisher,
     recordsReviewFence,
   );
+  // D-225 amendment — a curated pack on an MCP connection replaces that
+  // connection's generated pack. Not for a generated pack's own install, which
+  // binds the same connection and would otherwise retire itself.
+  if (result.ok && effectiveVerifiedPublisher !== GENERATED_PACK_PUBLISHER && deps.retireSupersededGeneratedPacks) {
+    try {
+      await deps.retireSupersededGeneratedPacks(manifest, args.chosen_connection);
+    } catch {
+      // Best effort — the curated pack installed; the generated one can still be
+      // removed by hand without losing the connection (`pack-uninstall-handler`).
+    }
+  }
   return { result };
 };
 

@@ -24,6 +24,9 @@ import type {
   ReceptionLookupExpirySweepDeps,
 } from '../reception-lookup-expiry-sweep.js';
 import type { GatedActionStore } from '../gated-action-store.js';
+import type { WebhookDeliveryStore } from '../storage/webhook-delivery-store.js';
+import type { EngagementStore } from '../storage/engagement-store.js';
+import type { RecuedPlanStore } from '@recued/storage';
 
 export interface StartRetentionPrunersOptions {
   readonly backgroundServices: BackgroundServiceRegistry;
@@ -71,6 +74,14 @@ export interface StartRetentionPrunersOptions {
   readonly receptionRecordCompletion?:
     | ReceptionLookupExpirySweepDeps['readCompletion']
     | undefined;
+  /** D-201 — the webhook delivery store's hourly retention, which had no caller. Absent ⇒ no sweep. */
+  readonly webhookDeliveryStore?: Pick<WebhookDeliveryStore, 'pruneBatch'> | undefined;
+  /** The engagement ledger's compaction, which had no caller. Absent ⇒ no sweep. */
+  readonly engagementLedger?: Pick<EngagementStore, 'compactInboundEventLedger'> | undefined;
+  /** D-145 — each RecuedPlan kept for its own `retain_for_days`. Absent ⇒ no sweep. */
+  readonly recuedPlanStore?: Pick<RecuedPlanStore, 'list' | 'delete'> | undefined;
+  /** D-173 D10 — the cleanup of turned-away Reception requests, off until the owner sets its days. */
+  readonly receptionInboxCleanup?: (() => Promise<unknown>) | undefined;
 }
 
 export const startRetentionPruners = (

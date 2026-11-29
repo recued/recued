@@ -23,10 +23,12 @@ export interface ProjectOverviewProps {
   project: Project;
   attention?: ProjectAttentionView;
   communication?: ProjectCommunicationView;
+  desktop_recipient_dialog?: boolean;
   sections: Readonly<Record<ProjectWorkKind, ProjectWorkSection>>;
   editing: boolean;
   source_label: string;
   can_edit: boolean;
+  can_copy?: boolean;
   can_create_task: boolean;
   can_create_note: boolean;
   can_create_commitment?: boolean;
@@ -106,6 +108,7 @@ export const renderProjectOverview = (props: ProjectOverviewProps): string => {
   const open = sections.task.open_tasks;
   const back = `<button type="button" data-action="close-work-entity-dialog" data-project-focus="back">${e(props.close_label ?? 'Back to projects')}</button>`;
   const edit = props.can_edit ? '<button type="button" data-action="project-edit" data-project-focus="edit">Edit project</button>' : '';
+  const copy = props.can_copy ? '<button type="button" data-action="project-copy" data-project-focus="copy-project">Start from this project</button>' : '';
   const status = `<div class="project-overview-status"><span class="project-state">${e(states[project.state])}</span><span class="project-work-meta">${e(props.source_label)}</span>
     ${props.stale || project.sync_state === 'stale_unreachable' ? '<span class="project-work-meta">May be out of date</span>' : ''}${props.source_incomplete ? '<span class="project-work-meta">Source partly synced</span>' : ''}${project.pending_write ? '<span class="project-work-meta">Waiting for source confirmation</span>' : ''}</div>`;
   const title = `<h2 class="project-overview-title" tabindex="-1" data-project-focus="heading">${e(project.title)}</h2>`;
@@ -113,8 +116,8 @@ export const renderProjectOverview = (props: ProjectOverviewProps): string => {
   const facts = `<div class="project-overview-facts">${project.target_completion_at !== undefined ? `<span>Target ${e(date(project.target_completion_at))}</span>` : '<span>No target date</span>'}
     ${open !== undefined && sections.task.total !== undefined ? `<span>${props.search_query ? 'Matching tasks: ' : ''}${open} open · ${(sections.task.total_tasks ?? sections.task.total) - open} completed tasks</span>` : ''}</div>`;
   const countsNotice = sections.task.error && sections.task.total !== undefined ? '<p class="project-work-hint">Task counts are from the last successful read.</p>' : '';
-  const communication = renderProjectCommunication(props.communication, props.task_busy);
-  const attention = renderProjectAttention(props.attention, props.task_busy);
+  const communication = renderProjectCommunication(props.communication, props.task_busy, props.desktop_recipient_dialog);
+  const attention = renderProjectAttention(props.attention, props.task_busy, props.desktop_workspace);
   const search = `<form class="project-work-search" role="search" aria-label="Search this project" data-project-search-form>
       <label>Search this project <input type="search" data-project-search-input data-project-focus="search" maxlength="200" value="${e(props.search_draft ?? props.search_query ?? '')}" placeholder="Task titles, note text or commitments" aria-describedby="project-search-status"${props.task_busy ? ' disabled' : ''}></label>
       <div class="project-work-actions"><button type="submit" data-project-focus="search-submit"${props.task_busy ? ' disabled' : ''}>Search project</button>
@@ -133,14 +136,14 @@ export const renderProjectOverview = (props: ProjectOverviewProps): string => {
           <div class="project-overview-metadata">${status}${facts}</div>
           ${description}${countsNotice}
         </div>
-        ${edit || communication ? `<div class="project-overview-actions">${edit}${communication}</div>` : ''}
+        ${edit || copy || communication ? `<div class="project-overview-actions">${edit}${copy}${communication}</div>` : ''}
       </header>
       <div class="project-workspace-columns">
         <div class="project-workspace-main">${search}${tasks}</div>
         <aside class="project-workspace-status" aria-label="Project status">${attention}${commitments}</aside>
       </div>
       ${notes}` : `
-      <header class="project-overview-header">${back}${edit}</header>
+      <header class="project-overview-header">${back}${edit}${copy}</header>
       <div class="project-overview-summary">${status}${title}${description}${facts}${countsNotice}
         <p class="project-work-hint">Linked tasks, notes and blocking commitments saved on this server. Only explicit project links are included.</p>
       </div>
@@ -228,6 +231,42 @@ ${PROJECT_ATTENTION_STYLES}
 .project-overview-actions .project-work-actions { justify-content:flex-end; }
 .project-overview-actions select { min-width:0; }
 .project-overview--desktop button { min-height:var(--wc-control-h,40px); }
+.project-recipient-dialog {
+  box-sizing:border-box; width:min(34rem, calc(100vw - 32px)); max-height:calc(100dvh - 32px);
+  padding:0; overflow:hidden; color:var(--fg); background:var(--surface);
+  border:1px solid var(--border); border-radius:var(--wc-radius,9px);
+}
+.project-recipient-dialog[open] { display:flex; flex-direction:column; }
+.project-recipient-dialog::backdrop { background:#0006; }
+.project-recipient-dialog > :is(header,footer) { flex:none; padding:12px 16px; }
+.project-recipient-dialog > header { border-bottom:1px solid var(--border); }
+.project-recipient-dialog h2 { margin:0; font-size:1.125rem; }
+.project-recipient-body {
+  display:grid; gap:12px; min-height:0; overflow:auto; overscroll-behavior:contain;
+  padding:16px; overflow-wrap:anywhere;
+}
+.project-recipient-body p { margin:0; }
+.project-recipient-body [role="alert"] { color:var(--danger,var(--fg)); }
+.project-recipient-body label { position:relative; display:grid; gap:6px; min-width:0; }
+.project-recipient-body label:has(> select)::after {
+  content:""; position:absolute; inset-inline-end:14px; inset-block-end:calc(var(--wc-control-h,40px) / 2 - 2px);
+  width:6px; height:6px; color:var(--fg-muted); border:solid currentColor; border-width:0 1.5px 1.5px 0;
+  transform:rotate(45deg); pointer-events:none;
+}
+.project-recipient-dialog :is(select,button) {
+  box-sizing:border-box; min-height:var(--wc-control-h,40px); max-width:100%; min-width:0; padding:8px 12px; font:inherit;
+  color:var(--fg); background:var(--surface); border:1px solid var(--border); border-radius:6px;
+}
+.project-recipient-dialog select {
+  appearance:none; width:100%; height:var(--wc-control-h,40px); padding-inline-end:30px; text-overflow:ellipsis;
+}
+.project-recipient-dialog :is(select,button):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.project-recipient-dialog footer { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; border-top:1px solid var(--border); }
+.project-recipient-dialog button:not(:disabled):not([aria-disabled="true"]) { cursor:pointer; }
+.project-recipient-dialog button:not(:disabled,[aria-disabled="true"],[data-action="project-communication-draft"]):hover { background:var(--surface-sunk); border-color:var(--border-strong); }
+.project-recipient-dialog button[data-action="project-communication-draft"] { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
+.project-recipient-dialog button:is(:disabled,[aria-disabled="true"]) { opacity:.56; }
+
 .project-workspace-columns {
   display:grid; grid-template-columns:minmax(0,1fr) minmax(15rem,36%); align-items:start;
   gap:var(--wc-space-lg,24px);

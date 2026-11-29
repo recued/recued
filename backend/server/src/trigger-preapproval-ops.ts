@@ -29,20 +29,32 @@ import {
   isOperationApproval,
   getVendorEntityByVendorEntity,
   grantSwitchText,
+  isOutboundSendSlug,
   isRiskTier,
+  aiDecidedWriteSteps,
+  aiWrittenArgsOfStep,
+  ownerOnlyWriteSteps,
   kernelOpForBackingSlug,
+  kernelOpReach,
   kernelOpRiskTier,
+  mergeWriteRecipients,
   opAlwaysReviewed,
   parseOpId,
+  stepRecipientSources,
+  writeRecipients,
   stripCorePrefix,
   triggerPreapprovalHasDoor,
   type IngredientManifest,
   type OwnerOverridePolicy,
   type RecipeDefinition,
+  type StepWrite,
   type TriggeredRun,
   type TriggerPreapprovalAdmission,
   type TriggerPreapprovalChoiceWrite,
+  type TriggerPreapprovalKind,
   type TriggerPreapprovalOffer,
+  type TriggerPreapprovalReach,
+  type WriteRecipients,
 } from '@recued/contracts';
 import { lowerOpStepRecipe, type PackOpResolution } from '@recued/recipes';
 
@@ -214,13 +226,30 @@ export const recipeStepOpLabels = (recipe: RecipeDefinition, deps: TriggerPreapp
  *  the gates would ask anyway. Risk and approval are read as the gates read them: the
  *  owner's own ruling on the op (D-211) in place of the pack's, else the risk's floor. ⚠ Not a
  *  connection's own escalation of an op (a source profile): that one is per run. */
-export const recipeStepWrites = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps): TriggerPreapprovalChoiceWrite[] => {
+/** D-409 ruling 8 — a trigger whose runs are the owner's automation (a schedule, an event trigger, an auto-run): not
+ *  a door (a webhook, a form, run as an outsider), and not a scheduled prompt (an AI turn). */
+export const ownerAutomationTrigger = (kind: TriggerPreapprovalKind): boolean =>
+  !triggerPreapprovalHasDoor(kind) && kind !== 'prompt_schedule';
+
+export const recipeStepWrites = (
+  recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps,
+  /** D-409 ruling 8 — the trigger is the owner's automation (`ownerAutomationTrigger`): a write only the owner
+   *  sees, whose record no AI step picks, runs without asking there, so there is nothing to allow and it is left
+   *  out. A door's trigger (a webhook, a form) runs as an outsider, where it still asks. */
+  options: { readonly automation?: boolean } = {},
+): TriggerPreapprovalChoiceWrite[] => {
   const writes: TriggerPreapprovalChoiceWrite[] = [];
   const seen = new Set<string>();
-  for (const step of concreteSteps(recipe, deps).values()) {
+  const free = options.automation === true ? recipeOwnerOnlyWrites(recipe, deps) : new Set<string>();
+  // D-409 slice 4 — whom each reaches, said beside it.
+  const recipientsOf = recipeWriteRecipients(recipe, deps);
+  const withRecipients = (write: TriggerPreapprovalChoiceWrite): TriggerPreapprovalChoiceWrite => {
+    const recipients = recipientsOf.get(write.op);
+    return recipients !== undefined ? { ...write, recipients } : write;
+  };
+  for (const [id, step] of concreteSteps(recipe, deps)) {
     const op = opOfConcreteStep(step, deps);
     if (op === undefined || seen.has(op)) continue;
-    seen.add(op);
     const manifest = deps.manifestOf(step.ingredient as string) ?? null;
     const operation = (step.input as { operation?: unknown } | undefined)?.operation;
     const spec = isCatalogForm(manifest) && typeof operation === 'string'
@@ -232,24 +261,74 @@ export const recipeStepWrites = (recipe: RecipeDefinition, deps: TriggerPreappro
     if (risk === undefined || risk === 'read') continue;
     const approval = ruling?.approval ?? (isOperationApproval(spec?.approval) ? spec!.approval : undefined)
       ?? approvalFloorForRisk(risk);
+    if (free.has(id) && risk === 'write' && approval !== 'always' && !opAlwaysReviewed(op)) continue;
+    seen.add(op);
     const label = opLabel(op, spec !== undefined ? spec.description : manifest?.description);
-    writes.push(risk === 'destructive'
+    writes.push(withRecipients(risk === 'destructive'
       ? { op, label, offerable: false, reason: 'It deletes or can\'t be undone.' }
       : opAlwaysReviewed(op)
         ? { op, label, offerable: false, reason: 'Each one needs your review.' }
         : approval === 'always'
           ? { op, label, offerable: false, reason: 'It\'s set to ask every time.' }
-          : { op, label, offerable: true });
+          : { op, label, offerable: true }));
   }
   // B7 — a vendor-neutral write: a write, which each CRM's own op still answers for at the gate (a
   // CRM's op set to ask every time asks every time).
   for (const op of neutralWriteSteps(recipe).values()) {
     if (seen.has(op)) continue;
     seen.add(op);
-    writes.push({ op, label: describeNeutralWrite(op), offerable: true });
+    writes.push(withRecipients({ op, label: describeNeutralWrite(op), offerable: true }));
   }
   return writes;
 };
+
+/** D-409 slice 4 — whom each of a recipe's sends reaches, by op (`writeRecipients`): where its To, Cc, Bcc, guests,
+ *  number or channel come from. A send is one of Recued's own (`OUTBOUND_SEND_INGREDIENT_SLUGS`: "does the recipe
+ *  author a destination?"); a pack's write is not read so, since a CRM lead's `email` is its record, not whom it
+ *  reaches. A recipe that sends one op in two steps reaches both steps' people. A send that names no one (a post to
+ *  the owner's own notification address) is absent. */
+export const recipeWriteRecipients = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps): Map<string, WriteRecipients> => {
+  const writeOf = stepWriteOf(recipe, deps);
+  const ops = recipeStepOps(recipe, deps);
+  const concrete = concreteSteps(recipe, deps);
+  const reads = new Set<string>();
+  const untraced = new Set<string>();
+  const reaching: string[] = [];
+  for (const where of ['trigger_steps', 'prefetch_steps', 'steps'] as const) {
+    for (const step of (recipe[where] ?? []) as unknown[]) {
+      if (step === null || typeof step !== 'object') continue;
+      const { id, op } = step as { id?: unknown; op?: unknown };
+      if (typeof id !== 'string') continue;
+      // A vendor-neutral read (`core.crm.deal.search`) is a read, though only its run picks the CRM it calls.
+      if (typeof op === 'string' && kernelOpRiskTier(op) === 'read') { reads.add(id); continue; }
+      const write = writeOf(step as Record<string, unknown>);
+      if (write === undefined) continue;
+      // A step Recued cannot read as it will run (an op no installed pack lowers, a target the run decides, an
+      // ingredient no manifest names): whom its output names is unknown, not an AI's.
+      const slug = concrete.get(id)?.ingredient;
+      if (typeof slug !== 'string' || !fixed(slug) || (deps.manifestOf(slug) ?? null) === null) { untraced.add(id); continue; }
+      if (write.risk === 'read') reads.add(id);
+      else if (isOutboundSendSlug(slug)) reaching.push(id);
+    }
+  }
+  const byOp = new Map<string, WriteRecipients>();
+  if (reaching.length === 0) return byOp;
+  const aiSteps = new Set(recipeAiSteps(recipe, deps).filter((id) => !untraced.has(id)));
+  const sources = stepRecipientSources(recipe, aiSteps, reads, untraced);
+  for (const id of reaching) {
+    const op = ops.get(id);
+    const recipients = op === undefined ? undefined : writeRecipients(recipe, id, sources);
+    if (op === undefined || recipients === undefined) continue;
+    const before = byOp.get(op);
+    byOp.set(op, before === undefined ? recipients : mergeWriteRecipients(before, recipients));
+  }
+  return byOp;
+};
+
+/** D-409 slice 4 — what a pre-approval says about whom it reaches: each write it covers that names anyone, in the
+ *  owner's words. */
+export const recipeReachOf = (writes: readonly TriggerPreapprovalChoiceWrite[]): TriggerPreapprovalReach[] =>
+  writes.flatMap((write) => (write.recipients !== undefined ? [{ label: write.label, recipients: write.recipients }] : []));
 
 /** The steps that ask an AI: an ingredient of kind `ai` (or the retired `chat`), a kernel
  *  `core.ai.*` op, a legacy `ai-*` alias. Ruling 8 (2026-11-08): a pre-approval may cover writes
@@ -360,6 +439,11 @@ export const triggerPreapprovalOfferFor = (input: {
     step_id: held.gated_step_id, risk_tier: 'write',
   }, input.deps.neutralWriteOf);
   if (op === undefined) return undefined;
+  // D-409 slice 4 — whom it reaches: every write a trigger's "Always allow" covers (D-402 ruling 10), or, for a
+  // recipe a scheduled prompt started, this one.
+  const writes = recipeStepWrites(input.recipe, input.deps, { automation: ownerAutomationTrigger(run.trigger.kind) })
+    .filter((write) => write.offerable && (run.prompt_sha256 === undefined || write.op === op));
+  const reach = recipeReachOf(writes);
   return {
     trigger: run.trigger,
     ...(run.door_contract_id !== undefined ? { door_contract_id: run.door_contract_id } : {}),
@@ -369,5 +453,56 @@ export const triggerPreapprovalOfferFor = (input: {
     // B6 — a recipe a scheduled prompt started: its AI started it and gave it its settings.
     ...(run.prompt_sha256 !== undefined || recipeAiSteps(input.recipe, input.deps).length > 0 ? { asks_ai: true as const } : {}),
     ...(run.prompt_sha256 !== undefined ? { prompt_sha256: run.prompt_sha256 } : {}),
+    ...(reach.length > 0 ? { reach } : {}),
+  };
+};
+
+/** D-409 — the steps whose write an AI decides, in a run the owner starts by hand (`aiDecidedWriteSteps`). Each
+ *  step's action is read as the run will dispatch it, lowered: its risk from its manifest (a catalog op's from its
+ *  operation), whom it reaches from the kernel registry (`kernelOpReach`). Fail closed: a step that cannot be
+ *  lowered, a target the run decides, or an ingredient no manifest names is a write that reaches others; a pack's
+ *  catalog op reaches others; a transform or a guard is no action. */
+export const recipeAiDecidedWrites = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps): Set<string> => {
+  const aiSteps = new Set(recipeAiSteps(recipe, deps));
+  if (aiSteps.size === 0) return new Set();
+  return aiDecidedWriteSteps(recipe, aiSteps, stepWriteOf(recipe, deps));
+};
+
+/** D-409 ruling 8 — the steps whose write only the owner sees and whose record no AI step picks: in the owner's
+  *  automation they run without asking (`ownerOnlyWriteSteps`). */
+export const recipeOwnerOnlyWrites = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps): Set<string> =>
+  ownerOnlyWriteSteps(recipe, new Set(recipeAiSteps(recipe, deps)), stepWriteOf(recipe, deps));
+
+/** D-409 slice 2 — the arguments of one step's action an AI step's output reaches, for its ask and its card
+ *  (`aiWrittenArgsOfStep`); `all` when its whole argument object is one. None for a recipe that asks no AI. */
+export const recipeAiWrittenArgs = (
+  recipe: RecipeDefinition,
+  deps: TriggerPreapprovalOpDeps,
+  stepId: string,
+): { readonly keys: readonly string[]; readonly all: boolean } =>
+  aiWrittenArgsOfStep(recipe, new Set(recipeAiSteps(recipe, deps)), stepId);
+
+/** Each step's action as the run will dispatch it, lowered (D-409): its risk from its manifest (a catalog op's from
+ *  its operation), whom it reaches from the kernel registry. Fail closed: a step that cannot be lowered, a target the
+ *  run decides, or an ingredient no manifest names is a write that reaches others; a pack's catalog op reaches
+ *  others; a transform or a guard is no action. */
+const stepWriteOf = (recipe: RecipeDefinition, deps: TriggerPreapprovalOpDeps) => {
+  const concrete = concreteSteps(recipe, deps);
+  const failClosed: StepWrite = { risk: 'write', reach: 'others' };
+  return (step: Readonly<Record<string, unknown>>): StepWrite | undefined => {
+    const lowered = concrete.get(step.id as string);
+    if (lowered === undefined) return typeof step.op === 'string' || typeof step.ingredient === 'string' ? failClosed : undefined;
+    const slug = lowered.ingredient;
+    if (slug === undefined) return undefined;
+    if (!fixed(slug)) return failClosed;
+    const manifest = deps.manifestOf(slug) ?? null;
+    if (manifest === null) return failClosed;
+    if (isCatalogForm(manifest)) {
+      const operation = (lowered.input as { operation?: unknown } | undefined)?.operation;
+      const risk = fixed(operation) ? manifest.operations?.[operation]?.risk_tier : undefined;
+      return { risk: isRiskTier(risk) ? risk : 'write', reach: 'others' };
+    }
+    const op = kernelOpForBackingSlug(slug);
+    return { risk: isRiskTier(manifest.risk_tier) ? manifest.risk_tier : 'write', reach: op !== undefined ? kernelOpReach(op) : 'others' };
   };
 };

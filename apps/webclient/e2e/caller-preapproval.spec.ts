@@ -27,7 +27,7 @@ const ended = (page: Page) => page.evaluate(() =>
 
 const fits = (locator: ReturnType<Page['locator']>) => locator.evaluate((element) => element.scrollWidth <= element.clientWidth);
 
-test('Contracts lists what your chats and AI apps run without asking; "End it" asks once more, then ends one', async ({ page }) => {
+test('Contracts lists what your chats and AI apps run without asking; "Stop allowing" asks once more, then ends one', async ({ page }) => {
   const errors = await open(page, 'caller_preapprovals=1', '#contracts');
   const panel = page.locator(PANEL);
   await expect(panel.getByRole('heading', { name: 'Recipes that run without asking', level: 2 })).toBeVisible();
@@ -36,18 +36,18 @@ test('Contracts lists what your chats and AI apps run without asking; "End it" a
   const mine = panel.locator(`${ROW.slice(0, -1)}="owner_chat|autorun-live-1"]`);
   await expect(mine).toContainText('Watch pipeline');
   await expect(mine).toContainText('Your chats run it without asking');
-  await expect(mine).toContainText('Every time, until you end it · used 2 times');
+  await expect(mine).toContainText('Every time, until you stop allowing it · used 2 times');
   await expect(panel.locator(`${ROW.slice(0, -1)}="owner_chat|file-bill"]`)).toContainText('This run only: it ends with the run');
   await expect(panel.locator(`${ROW.slice(0, -1)}="ai_app:k-claude|file-bill"]`)).toContainText('Claude Desktop runs it without asking');
   // An ended one is gone from the owner's view.
   await expect(panel).not.toContainText('Old report');
   expect(await fits(panel)).toBe(true);
 
-  await mine.getByRole('button', { name: 'End it' }).click();
+  await mine.getByRole('button', { name: 'Stop allowing' }).click();
   await expect(mine).toContainText('It asks again from now on.');
-  await expect(mine.getByRole('button', { name: 'End it' })).toBeFocused();
+  await expect(mine.getByRole('button', { name: 'Stop allowing' })).toBeFocused();
   expect(await ended(page)).toEqual([]);
-  await mine.getByRole('button', { name: 'End it' }).click();
+  await mine.getByRole('button', { name: 'Stop allowing' }).click();
   await expect(panel.locator(NOTE)).toHaveText('Ended 1 standing approval. It asks again from now on.');
   await expect(mine).toHaveCount(0);
   await expect(cards).toHaveCount(3);
@@ -55,23 +55,23 @@ test('Contracts lists what your chats and AI apps run without asking; "End it" a
   expect(errors).toEqual([]);
 });
 
-test('an AI app\'s page lists each recipe it runs without asking; "End all" ends every one', async ({ page }) => {
+test('an AI app\'s page lists each recipe it runs without asking; "Stop allowing all" ends every one', async ({ page }) => {
   const errors = await open(page, 'caller_preapprovals=1', '#contracts/k-claude');
   const section = page.locator('[data-recued-contracts-app-preapprovals]');
   await expect(section.getByRole('heading', { name: 'Runs without asking' })).toBeVisible();
   const cards = section.locator(ROW);
   await expect(cards).toHaveCount(2);
   await expect(cards.nth(0)).toContainText('Watch pipeline');
-  await expect(cards.nth(0)).toContainText('Every time, until you end it · used 5 times');
+  await expect(cards.nth(0)).toContainText('Every time, until you stop allowing it · used 5 times');
   await expect(cards.nth(1)).toContainText('File the water bill');
   // Only this app's: your chats' are on Contracts, not here.
   await expect(section).not.toContainText('Your chats');
   expect(await fits(section)).toBe(true);
 
-  await section.getByRole('button', { name: 'End all' }).click();
+  await section.getByRole('button', { name: 'Stop allowing all' }).click();
   await expect(section).toContainText('Each of these asks again from now on.');
   expect(await ended(page)).toEqual([]);
-  await section.getByRole('button', { name: 'End all' }).click();
+  await section.getByRole('button', { name: 'Stop allowing all' }).click();
   await expect(section.locator(NOTE)).toHaveText('Ended 2 standing approvals and 1 site pass. They ask again from now on.');
   await expect(cards).toHaveCount(0);
   expect(await ended(page)).toEqual([
@@ -79,7 +79,7 @@ test('an AI app\'s page lists each recipe it runs without asking; "End all" ends
   expect(errors).toEqual([]);
 });
 
-test('desktop app approvals confirms End all and returns to the same grant view', async ({ page }) => {
+test('desktop app approvals confirms Stop allowing all and returns to the same grant view', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${HARNESS_URL}?contracts=paged&caller_preapprovals=1#contracts/k-claude/ops`);
   await page.waitForFunction(() => window.__app?.ready === true);
@@ -101,7 +101,7 @@ test('desktop app approvals confirms End all and returns to the same grant view'
   await launcher.press('Enter');
   await expect(approvals).toBeFocused();
   await expect(search).toBeHidden();
-  const endAll = approvals.getByRole('button', { name: 'End all', exact: true });
+  const endAll = approvals.getByRole('button', { name: 'Stop allowing all', exact: true });
   await expect(endAll).toBeInViewport({ ratio: 1 });
   await endAll.press('Enter');
   const confirm = approvals.locator('[data-recued-caller-preapproval-confirm="all"]');
@@ -132,13 +132,13 @@ test('desktop app approvals confirms End all and returns to the same grant view'
   expect(await ended(page)).toHaveLength(2);
 });
 
-test('desktop app approvals keeps the End it confirmation focused after a refused request', async ({ page }) => {
+test('desktop app approvals keeps the Stop allowing confirmation focused after a refused request', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${HARNESS_URL}?caller_preapprovals=fail#contracts/k-claude`);
   await page.getByRole('button', { name: 'Runs without asking', exact: true }).press('Enter');
   const approvals = page.getByRole('region', { name: 'Runs without asking', exact: true });
   const row = approvals.locator('[data-recued-caller-preapproval-row="ai_app:k-claude|autorun-live-1"]');
-  await row.getByRole('button', { name: 'End it', exact: true }).press('Enter');
+  await row.getByRole('button', { name: 'Stop allowing', exact: true }).press('Enter');
   const confirm = row.locator('[data-recued-caller-preapproval-confirm]');
   await expect(confirm).toBeFocused();
   expect(await ended(page)).toEqual([]);
@@ -151,6 +151,35 @@ test('desktop app approvals keeps the End it confirmation focused after a refuse
   await expect(row).toHaveCount(0);
   await expect(approvals.locator(ROW)).toHaveCount(1);
   expect(await ended(page)).toHaveLength(2);
+});
+
+test('desktop global approvals returns to the inventory when the last approvals end elsewhere', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.goto(`${HARNESS_URL}?caller_preapprovals=1#contracts/view/others`);
+  const opener = page.getByRole('button', { name: 'Runs without asking', exact: true });
+  await opener.press('Enter');
+  const approvals = page.getByRole('region', { name: 'Runs without asking', exact: true });
+  const first = approvals.locator(ROW).first();
+  await first.getByRole('button', { name: 'Stop allowing', exact: true }).press('Enter');
+  await expect(first.locator('[data-recued-caller-preapproval-confirm]')).toBeFocused();
+
+  await page.evaluate(() => {
+    const key = 'recued-test-caller-preapprovals';
+    const fixture = JSON.parse(sessionStorage.getItem(key)!);
+    fixture.rows = [];
+    sessionStorage.setItem(key, JSON.stringify(fixture));
+    window.__app.fireMessage({
+      type: 'server_event',
+      event: { kind: 'contract.preapproval_changed', holder: 'caller', change: 'ended', id: 'elsewhere', cursor: 9_101 },
+    });
+  });
+  await expect(approvals).toBeHidden();
+  await expect(opener).toBeHidden();
+  const others = page.getByRole('tab', { name: 'Others', exact: true });
+  await expect(others).toBeFocused();
+  await expect(others).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('link', { name: /^Claude Desktop\b/ })).toBeVisible();
+  expect(await ended(page)).toEqual([]);
 });
 
 test('a recipe\'s page says who runs it without asking, after its runs and automation', async ({ page }) => {
@@ -168,8 +197,8 @@ test('a recipe\'s page says who runs it without asking, after its runs and autom
   expect(await fits(section)).toBe(true);
 
   const claude = section.locator(`${ROW.slice(0, -1)}="ai_app:k-claude|autorun-live-1"]`);
-  await claude.getByRole('button', { name: 'End it' }).click();
-  await claude.getByRole('button', { name: 'End it' }).click();
+  await claude.getByRole('button', { name: 'Stop allowing' }).click();
+  await claude.getByRole('button', { name: 'Stop allowing' }).click();
   await expect(section.locator(NOTE)).toHaveText('Ended 1 standing approval. It asks again from now on.');
   await expect(cards).toHaveCount(1);
   expect(await ended(page)).toEqual([{ caller: CLAUDE, recipe_id: 'autorun-live-1' }]);
@@ -190,13 +219,13 @@ test('a refused end says why and keeps the card; a server from before these show
   const errors = await open(page, 'caller_preapprovals=fail', '#contracts');
   const panel = page.locator(PANEL);
   const mine = panel.locator(`${ROW.slice(0, -1)}="owner_chat|autorun-live-1"]`);
-  await mine.getByRole('button', { name: 'End it' }).click();
-  await mine.getByRole('button', { name: 'End it' }).click();
+  await mine.getByRole('button', { name: 'Stop allowing' }).click();
+  await mine.getByRole('button', { name: 'Stop allowing' }).click();
   await expect(mine.getByRole('alert')).toHaveText('Recued could not end it: Recued is busy, try again in a moment');
   await expect(panel.locator(NOTE)).toHaveCount(0);
   // Still there, to try again from where the owner was.
-  await expect(mine.getByRole('button', { name: 'End it' })).toBeFocused();
-  await mine.getByRole('button', { name: 'End it' }).click();
+  await expect(mine.getByRole('button', { name: 'Stop allowing' })).toBeFocused();
+  await mine.getByRole('button', { name: 'Stop allowing' }).click();
   await expect(panel.locator(NOTE)).toHaveText('Ended 1 standing approval. It asks again from now on.');
   expect(errors).toEqual([]);
 

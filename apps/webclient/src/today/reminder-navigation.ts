@@ -3,6 +3,7 @@ import type { TaskBlockerTodayOrigin } from '../data/task-blocker-navigation.js'
 
 export interface TodayReminderOrigin extends Omit<TaskBlockerTodayOrigin, 'owner' | 'dependency'> {
   id: string; focus: string;
+  reminderActions?: string;
 }
 /** Explicit paired-boot continuity: only this reminder and its verified child
  * reader may keep a return to Today. Unrelated navigation retires it. */

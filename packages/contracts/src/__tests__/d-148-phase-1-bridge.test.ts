@@ -89,6 +89,8 @@ describe('D-148 P1 — BRIDGE_ACTIONS closed list', () => {
       'upload_files',
       'wait_for_element',
       'wait_for_selector',
+      // V115 (Bridge 0.0.16) — one wheel gesture over an observed element in a bound document.
+      'wheel',
     ]);
   });
 });

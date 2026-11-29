@@ -216,6 +216,10 @@ export interface ComposeCollectionContextOptions {
    *  while the vault is locked (nothing comes in during the emergency stop), and an unlock does
    *  not start them; `applyServerPause` moves them on the pause's edges. Absent ⇒ never paused. */
   isServerPaused?: () => boolean;
+  /** D-403 — the room the disk has left. At its floor the mail and calendar poll loops hold, as
+   *  for the pause, until there is room again: nothing new is stored and nothing is deleted.
+   *  Absent (a harness, a dbless boot) ⇒ never held. */
+  diskRoom?: import('../storage/disk-room.js').DiskRoomMonitor;
   connectionStore: ConnectionStoreSqlite | undefined;
   workEntityStore: WorkEntityStore | undefined;
   enrichmentCascade: CascadeEngine | undefined;
@@ -369,6 +373,7 @@ export const composeCollectionContext = (
     keys,
     vaultStateBus,
     isServerPaused,
+    diskRoom,
     connectionStore,
     workEntityStore,
     enrichmentCascade,
@@ -386,6 +391,8 @@ export const composeCollectionContext = (
   const isVaultUnlocked = (): boolean => !keys || keys.state() === 'unlocked';
   // D-188 — the poll loops run only while unlocked AND not paused (the emergency stop).
   const isSyncPaused = (): boolean => isServerPaused?.() === true;
+  // D-403 — and while the disk has room above its floor: at the floor nothing new is stored.
+  const isStorageHeld = (): boolean => diskRoom?.read().level === 'full';
 
   // D-172 P2 — created up-front (ahead of the calendar/mail boots) so the
   // mail stack's lazy `fileReadDeps` closure can reference it; the
@@ -396,11 +403,12 @@ export const composeCollectionContext = (
   const inboundFileCollection = (() => {
     if (!db || !cacheBlobs || !gateRegistry) return undefined;
     const gateName = 'collection:file:received';
-    const gate = gateRegistry.get(gateName) ?? gateRegistry.register(gateName, {
-      quota: 512 * 1024 * 1024,
-      reservePct: 10,
-      initialUsage: 0,
-    });
+    // D-403 — received files take what the disk allows, as the mail and calendar copies do
+    // (owner, 2026-11-27: "Received files can lift the limit"). Their fixed 512 MiB refused
+    // nothing, since a file that arrives is accounted and never refused: it capped one upload at
+    // what its 10% reserve left (about 460 MiB), and past that read "Writes blocked" while files
+    // kept arriving.
+    const gate = gateRegistry.get(gateName) ?? gateRegistry.register(gateName, { limit: 'disk', initialUsage: 0 });
     const collection = createInboundFileCollection({
       db,
       blobs: cacheBlobs,
@@ -422,21 +430,16 @@ export const composeCollectionContext = (
   // the file collection itself is wired (same db/CAS gate).
   const uploadService = (() => {
     if (!db || !cacheBlobs || !inboundFileCollection) return undefined;
-    // The effective per-create size cap is bounded by the finalize surface's
-    // user-content capacity (D-172 size-cap alignment): a single file that can
-    // never fit the `collection:file:received` surface is rejected at create.
-    // `available` = quota - reserve (the user-content ceiling) and is read live
-    // so a reconfigured quota takes effect. This is a per-FILE ceiling, NOT a
-    // usage-aware total-budget check — total-storage pressure is the gate's
-    // accounting + pressure job (the file ingest path accounts, never rejects),
-    // uniform across every ingest source (mail / reception / messenger).
-    const fileGate = gateRegistry?.get('collection:file:received');
+    // D-403 — an upload is refused at create when the disk has no room for it above Recued's
+    // floor, and every upload once the disk is at the floor. Read from the disk itself, not the
+    // gate's `available`: for a disk-limited gate that reads 0 when the disk is unmeasured, which
+    // would refuse every upload on a server that cannot `statfs`.
     return createWebclientUploadService({
       db,
       blobs: cacheBlobs,
       uploadsRoot: resolve(dirname(dbPath), 'upload_blobs'),
       inboundFileCollection,
-      ...(fileGate ? { availableBytes: () => fileGate.info().available } : {}),
+      ...(diskRoom ? { diskRoom: () => diskRoom.read() } : {}),
     });
   })();
 
@@ -543,6 +546,8 @@ export const composeCollectionContext = (
     ...(accountStore ? { accountStore } : {}),
     isVaultUnlocked,
     isPaused: isSyncPaused,
+    // D-403 — and at the disk's floor, with its own words in the log.
+    isStorageHeld,
     // Per-use credential resolver (store-only). The calendar factories always
     // register; this decides availability at enroll + on each refresh.
     resolveOAuthConfig: (adapter, appId) =>
@@ -681,6 +686,8 @@ export const composeCollectionContext = (
     ...(accountStore ? { accountStore } : {}),
     isVaultUnlocked,
     isPaused: isSyncPaused,
+    // D-403 — and at the disk's floor, with its own words in the log.
+    isStorageHeld,
     // Same lazy rationale as `fileReadDeps` below — `collectionRegistry` is
     // declared above this const but the closure only runs when a collection goes
     // live. Supplying it is what makes a post-boot enroll readable without a
@@ -1133,7 +1140,7 @@ export const composeCollectionContext = (
     : undefined;
 
   const applyServerPause = async (): Promise<void> => {
-    if (isVaultUnlocked() && !isSyncPaused()) {
+    if (isVaultUnlocked() && !isSyncPaused() && !isStorageHeld()) {
       // ⛔ NOT AWAITED, as at boot: a loop's start waits for its first scan, which takes as long
       // as the mailbox needs (minutes, after a long pause), and the owner's Resume answered only
       // after every one of them (live, 2026-11-08: past a 60 s client timeout).
@@ -1147,6 +1154,19 @@ export const composeCollectionContext = (
       calendarStack?.pauseSync()?.catch(() => {}),
     ]);
   };
+
+  // D-403 — the disk's own edges move the loops as the pause's do: held at the floor, started
+  // when there is room again. Deferred, because the level can change inside a write (a stored
+  // message reads the disk through its gate), and a stop must not wait on the write that called it.
+  diskRoom?.onLevelChange((reading, previous) => {
+    if ((reading.level === 'full') === (previous === 'full')) return;
+    const gb = (bytes: number | null) => (bytes === null ? 'unknown' : `${(bytes / 1024 ** 3).toFixed(1)} GB`);
+    console.log(reading.level === 'full'
+      ? `[storage] The disk is at its floor (${gb(reading.free_bytes)} free, ${gb(reading.floor_bytes)} kept): `
+        + 'mail and calendar sync is held until there is room. Nothing is deleted.'
+      : `[storage] The disk has room again (${gb(reading.free_bytes)} free): mail and calendar sync resumes.`);
+    setImmediate(() => { void applyServerPause().catch(() => {}); });
+  });
 
   const startCollectionAdapters = async (): Promise<void> => {
     // ⛔ Boot does not wait for a first scan. Each reads all that came while the
@@ -1198,7 +1218,8 @@ export const composeCollectionContext = (
       // a future refactor that could reject at the top level.
       vaultStateBus.subscribe((next) => {
         // D-188 — an unlock during the owner's pause leaves the loops held; Resume starts them.
-        if (next === 'unlocked' && !isSyncPaused()) {
+        // D-403 — as does one at the disk's floor; room on the disk starts them.
+        if (next === 'unlocked' && !isSyncPaused() && !isStorageHeld()) {
           void mailStack?.resumeSync()?.catch(() => {});
           void calendarStack?.resumeSync()?.catch(() => {});
         } else {

@@ -27,6 +27,9 @@ export type BootCommandProfile =
   | 'doctor'
   | 'update-lease'
   | 'release-floor'
+  /** D-403 slice 3 — compact the database with the server stopped. Its own profile because it opens
+   *  the realm alone, holding off a server's start and an update while it works. */
+  | 'compact'
   /** The server's folder-watch process (`collections/file/watch-host.ts`). Its
    *  own profile because it must open nothing: it only watches folders. */
   | 'watch-host'
@@ -123,6 +126,7 @@ export const classifyBootProfile = (input: BootProfileInput): BootCommandProfile
   if (input.subcommand === 'doctor') return 'doctor';
   if (input.subcommand === 'update-lease') return 'update-lease';
   if (input.subcommand === 'release-floor') return 'release-floor';
+  if (input.subcommand === 'compact') return 'compact';
   if (input.subcommand === 'watch-host') return 'watch-host';
   if (input.subcommand === 'restore-drill-worker') return 'restore-drill-worker';
   return 'command';

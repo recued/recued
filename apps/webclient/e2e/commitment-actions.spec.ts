@@ -51,6 +51,71 @@ const chooseCommitment = async (page: Page) => {
   await picker(page).getByRole('searchbox', { name: 'Search records', exact: true }).press('Enter');
 };
 
+test('desktop New Commitment keeps the active contact search on resize and saves the chosen contact and deadline', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const f = await boot(page, '#data/commitment');
+  try {
+    const open = page.getByRole('button', { name: '+ New Commitment', exact: true });
+    const editor = page.getByRole('dialog', { name: 'New Commitment', exact: true });
+    const statement = editor.getByRole('textbox', { name: 'Statement', exact: true });
+    const contact = editor.getByRole('combobox', { name: 'Counterparty contact', exact: true });
+    const deadline = editor.getByLabel('Promised for at', { exact: true });
+    const save = editor.getByRole('button', { name: 'Save', exact: true });
+    const cancel = editor.getByRole('button', { name: 'Cancel', exact: true });
+    const contactPrecedesDeadline = () => editor.evaluate(dialog => {
+      const contactRow = dialog.querySelector('[data-form-row="counterparty_contact"]')!;
+      const deadlineRow = dialog.querySelector('[data-form-row="promised_for_at"]')!;
+      return Boolean(contactRow.compareDocumentPosition(deadlineRow) & Node.DOCUMENT_POSITION_FOLLOWING);
+    });
+    await open.press('Enter');
+    for (const control of [statement, contact, deadline, save, cancel]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+
+    await statement.fill('Unfinished promise');
+    await cancel.press('Enter');
+    const discard = page.getByRole('alertdialog', { name: 'Discard your commitment changes?', exact: true });
+    await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter');
+    await expect(editor).toHaveCount(0);
+    await expect(open).toBeFocused();
+    expect(f.writes).toEqual([]);
+
+    await open.press('Enter');
+    const promised = 'Send the rollout checklist';
+    const at = '2026-12-01T13:20';
+    await deadline.fill(at);
+    await statement.fill(promised);
+    await page.keyboard.press('Tab');
+    await expect(contact).toBeFocused();
+    await contact.fill('Riley');
+    const option = editor.getByRole('option').filter({ hasText: f.person.email });
+    await expect(option).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect.poll(contactPrecedesDeadline).toBe(false);
+    await expect(contact).toBeFocused();
+    await expect(contact).toHaveValue('Riley');
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await expect.poll(contactPrecedesDeadline).toBe(true);
+    await expect(contact).toBeFocused();
+    await expect(option).toBeInViewport();
+    await option.click();
+    await expect(contact).toHaveValue(f.person.name!);
+    await expect(deadline).toHaveValue(at);
+    await save.press('Enter');
+    await expect(editor).toHaveCount(0);
+    const row = page.getByRole('button', { name: /^Send the rollout checklist/ });
+    await expect(row).toBeVisible();
+
+    const expected = {
+      statement: promised, counterparty_contact_id: f.person.contact_id, promised_for_at: Date.parse('2026-12-01T21:20:00Z'),
+    };
+    expect(f.writes).toEqual([{ method: 'work_entity.upsert', args: expect.objectContaining({ kind: 'commitment', ...expected }) }]);
+    expect(f.commitment((await row.getAttribute('data-entity-id'))!)).toMatchObject(expected);
+    await row.click();
+    await expect(reader(page)).toContainText(f.person.name!);
+  } finally { f.dispose(); }
+});
+
 test('copies the displayed commitment summary and exact deployment link without modifying records', async ({ page }) => {
   await clipboard(page); const f = await boot(page);
   try {
@@ -97,11 +162,13 @@ test('an open follow-up email stays protected when Chat about this is requested'
   const f = await boot(page);
   try {
     await reader(page).getByRole('button', { name: 'Draft follow-up', exact: true }).click();
-    const mail = page.getByRole('dialog', { name: 'New mail', exact: true }); await mail.locator('[data-form-field="body"]').fill('Keep this unfinished email.');
+    const body = page.getByRole('dialog', { name: 'New mail', exact: true }).locator('[data-form-field="body"]');
+    await body.fill('Keep this unfinished email.');
+    await expect(body).toBeFocused();
     const before = f.reads.length;
     await reader(page).getByRole('button', { name: 'Chat about this', exact: true }).evaluate(node => (node as HTMLButtonElement).click());
-    await expect(mail.getByRole('textbox', { name: 'What should this email say?', exact: true })).toBeFocused();
-    await expect(mail.locator('[data-form-field="body"]')).toHaveValue('Keep this unfinished email.'); expect(f.reads).toHaveLength(before);
+    await expect(body).toBeFocused();
+    await expect(body).toHaveValue('Keep this unfinished email.'); expect(f.reads).toHaveLength(before);
     await expect(page).toHaveURL(/#data\/commitment\/promise-one$/); expect(f.sends).toEqual([]); expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });

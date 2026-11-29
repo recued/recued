@@ -22,6 +22,7 @@ import { startDdnsUpdatePoller } from './start-ddns-update-poller.js';
 
 import { startHostnameReconciliationRunner } from './start-hostname-reconciliation-runner.js';
 import { startRetentionPruners } from './start-retention-pruners.js';
+import { composeReceptionInboxCleanup } from '../reception-inbox-cleanup.js';
 import type { GatedActionStore } from '../gated-action-store.js';
 
 export type PostHousekeepingTailStorageContext = Pick<
@@ -35,6 +36,8 @@ export type PostHousekeepingTailStorageContext = Pick<
   | 's2sPreviewStoreRef'
   | 'correctionEventsStoreRef'
   | 'fileStack'
+  // D-145 — the RecuedPlan store, each plan kept for its own days.
+  | 'recuedPlanStore'
   // D-157 N.8 — the stale-checkpoint retention sweep's stores.
   | 'checkpointStore'
   | 'auditLog'
@@ -45,6 +48,8 @@ export type PostHousekeepingTailStorageContext = Pick<
   | 'intakeFormSubmissionStoreRef'
   | 'workEntityStoreRef'
   | 'formResponseStoreRef'
+  // 2026-11-28 — the Reception cleanup takes a cleared drop's record too (never its file in Data → Files).
+  | 'dropBlobStoreRef'
 >;
 
 export type PostHousekeepingTailAppContext = Pick<
@@ -55,6 +60,10 @@ export type PostHousekeepingTailAppContext = Pick<
   | 'receptionManageCredentialStoreRef'
   // D-329 — an expired held write settles onto its chat card.
   | 'chatRunSettledSink'
+  // D-201 — the webhook delivery store, whose retention runs hourly from here.
+  | 'webhookDeliveryStoreRef'
+  // The engagement store, whose inbound ledger is compacted hourly from here.
+  | 'engagementStoreRef'
 >;
 
 export type PostHousekeepingTailCollectionContext = Pick<
@@ -145,6 +154,33 @@ export const startPostHousekeepingTail = (
       ? { chatRunSettledSink: options.app.chatRunSettledSink }
       : {}),
     executionCaseLifecycle: options.app.executionCaseLifecycle,
+    // D-201 — the webhook delivery store's retention. ⛔ Its `prune` had no caller, so the 7- and 45-day
+    // windows held only when the owner pruned by hand; passing the store HERE is what runs it.
+    ...(options.app.webhookDeliveryStoreRef
+      ? { webhookDeliveryStore: options.app.webhookDeliveryStoreRef }
+      : {}),
+    // ⛔ Two more cleanups that had no caller (2026-11-28): the engagement ledger's compaction, and
+    // each RecuedPlan's own retention. Passing the stores HERE is what runs them.
+    ...(options.app.engagementStoreRef
+      ? { engagementLedger: options.app.engagementStoreRef }
+      : {}),
+    ...(options.storage.recuedPlanStore
+      ? { recuedPlanStore: options.storage.recuedPlanStore }
+      : {}),
+    // D-173 D10 (2026-11-28) — the cleanup of turned-away Reception requests. OFF until the owner sets
+    // `reception.inbox.auto_cleanup_days`; a request they keep is never cleared.
+    ...(storage.db && storage.intakeFormSubmissionStoreRef && storage.checkpointStore
+      ? {
+          receptionInboxCleanup: composeReceptionInboxCleanup({
+            db: storage.db,
+            submissions: storage.intakeFormSubmissionStoreRef,
+            ...(storage.dropBlobStoreRef ? { drops: storage.dropBlobStoreRef } : {}),
+            checkpointStore: storage.checkpointStore,
+            runtimeConfig: options.runtimeConfig,
+            ...(storage.auditLog !== undefined ? { auditLog: storage.auditLog } : {}),
+          }),
+        }
+      : {}),
     // D-219 — bound the capture-only argument buffer. Absent (db-less /
     // chat-less boot) ⇒ no sweep, because nothing captured either.
     ...(options.app.executionCaseArgumentStore

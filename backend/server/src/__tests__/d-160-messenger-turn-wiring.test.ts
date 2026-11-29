@@ -39,6 +39,7 @@ import {
   composeMessengerTurnIngest,
   credentialKey,
   messengerSessionId,
+  replyDraftSaveTarget,
   type ComposeMessengerTurnIngestDeps,
   type MessengerTurnIngest,
 } from '../composition/bin/wire-messenger-turn.js';
@@ -607,6 +608,33 @@ describe('D-160 messenger turn composer - happy paths', () => {
         ts: NOW,
       },
     ]);
+  });
+
+  it('D-408 slice 7c — only the enrolled owner\'s exact Save, replying to one of Recued\'s answers, keeps its reply', () => {
+    const answer = { message_id: 'answer-1', role: 'assistant' };
+    expect(replyDraftSaveTarget(true, answer, 'Save')).toBe('answer-1');
+    expect(replyDraftSaveTarget(true, answer, ' save. ')).toBe('answer-1');
+    // Anyone else in the conversation, other words, or a reply to something that is not an answer: the model, as usual.
+    expect(replyDraftSaveTarget(false, answer, 'Save')).toBeUndefined();
+    expect(replyDraftSaveTarget(true, answer, 'save it as a draft')).toBeUndefined();
+    expect(replyDraftSaveTarget(true, { message_id: 'mine', role: 'user' }, 'Save')).toBeUndefined();
+    expect(replyDraftSaveTarget(true, { message_id: 'notice-1', role: 'notice' }, 'Save')).toBeUndefined();
+    expect(replyDraftSaveTarget(true, undefined, 'Save')).toBeUndefined();
+  });
+
+  it('D-408 slice 7 — marks the turn from the enrolled owner, and none from anyone else or with no owner bound', async () => {
+    // "only replies from enrolled account" (the owner, 2026-11-27): a reply draft is offered on the mark alone.
+    const cases: Array<[Record<string, unknown>, number, true | undefined]> = [
+      [{ chat_id: 99, principal_id: '99' }, 99, true],
+      [{ chat_id: 99, principal_id: '99' }, 77, undefined],
+      [{ chat_id: 99 }, 99, undefined],
+    ];
+    for (const [config, fromId, verified] of cases) {
+      const { ingest, runMessengerTurn } = composeIngest({ row: telegramRow(config), fetchImpl: telegramFetch() });
+      await expect(ingest('telegram', 'telegram', telegramMessagePayload({ chatId: 99, fromId }))).resolves.toBe(true);
+      await vi.waitFor(() => expect(runMessengerTurn).toHaveBeenCalledTimes(1));
+      expect(firstRunInput(runMessengerTurn).owner_verified).toBe(verified);
+    }
   });
 
   it('coerces a numeric Telegram chat_id into the session id and sendMessage payload', async () => {

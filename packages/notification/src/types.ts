@@ -37,6 +37,10 @@ export interface NotificationMessage {
    *  it can tell the owner's reply from anyone else's (its connection names the owner), so it never
    *  invites a reply it would not take. Stored and replayed with the rest of the message. */
   chat?: { title?: string; text: string };
+  /** D-408 slice 7b — the email this message is about, by its mailbox and record id, never its content. A notice in
+   *  the owner's Telegram or Slack chat with Recued keeps it, so the owner's reply to that notice reads the email.
+   *  Every other channel ignores it. */
+  mail_ref?: { readonly slug: string; readonly record_id: string };
 }
 
 /** What a text channel shows of a message: its plain words when it has them. */

@@ -202,7 +202,7 @@ describe('D-341 slice B3 — "Always allow for this scheduled prompt"', () => {
     // Named as the owner's own scheduled prompt, with what the answer lets happen.
     expect(ask!.message.text).toContain('Your scheduled prompt wants to add a task');
     expect(ask!.message.text).toContain('“Always allow for this scheduled prompt” stops asking about this write when it runs on its'
-      + ' schedule, once a run, until you end it on the scheduled prompt\'s page or under Contracts. Its AI decides what it writes.'
+      + ' schedule, once a run, until you turn it off on the scheduled prompt\'s page or under Contracts. Its AI decides what it writes.'
       + ' A change to its prompt asks you again.');
     expect([...f.rows.values()][0]!.preflight_context?.trigger_preapproval).toEqual({
       trigger: PROMPT, recipe_id: 'ps_1', recipe_sha256: V1, op: TASK, asks_ai: true,
@@ -300,7 +300,7 @@ describe('D-341 slice B3 — the owner\'s rpc over a scheduled prompt\'s pre-app
       trigger: PROMPT, recipe_id: 'ps_1', recipe_sha256: V1, state: 'live', recipe_name: 'Morning bills',
       write_labels: ['Add a task'], ai_steps: ['prompt'],
       description: 'Morning bills, when it runs on its schedule, may do this without asking: add a task. Its AI decides what it'
-        + ' writes. Once a run, until you end it.',
+        + ' writes. Once a run, until you turn it off.',
     });
     const grant = rpc['collection.contract.grantTriggerPreapproval'];
     await expect(grant({ trigger: PROMPT, recipe_id: 'other', writes: [TASK] })).rejects.toThrow(/names its own prompt/u);
@@ -363,7 +363,7 @@ describe('D-341 slice B3 — the gate\'s step, alone', () => {
 const ALWAYS = 'Always allow for this scheduled prompt';
 /** What it lets happen, as the ask says it before its question. */
 const ALWAYS_NOTE = '“Always allow for this scheduled prompt” stops asking about this write when it runs on its schedule,'
-  + ' once a run, until you end it on the scheduled prompt\'s page or under Contracts. Its AI decides what it writes.'
+  + ' once a run, until you turn it off on the scheduled prompt\'s page or under Contracts. Its AI decides what it writes.'
   + ' A change to its prompt asks you again.';
 
 describe('D-341 — the chat\'s approval card offers "Always allow for this scheduled prompt" too', () => {

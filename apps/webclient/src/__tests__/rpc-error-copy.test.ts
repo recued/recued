@@ -8,6 +8,8 @@ import {
   resetInsecureOriginProbeForTest,
 } from '../net/insecure-origin.js';
 import {
+  NEWER_SERVER_COPY,
+  NOT_AVAILABLE_COPY,
   classifyRpcError,
   humanizeRpcError,
   resolveSurfaceErrorDisplay,
@@ -88,6 +90,29 @@ describe('classifyRpcError — a browser-blocked connection', () => {
     expect(classifyRpcError(rpc('webclient_reauth_required', 'x')).copy)
       .toBe('This browser has to be paired again.');
     expect(classifyRpcError(rpc('aborted', 'x')).copy).toBe('Cancelled.');
+  });
+});
+
+describe('classifyRpcError — the dispatcher never puts a method name in front of the owner', () => {
+  // After the 26.11.26 release the hosted app met servers not yet updated: each new surface showed
+  // "Unknown rpc method: mail.follow_up.start" and the like, the method name included.
+  it('an unknown method asks for a newer server, keeping its code for the surfaces that branch on it', () => {
+    for (const err of [new RpcError('unknown_method', 'Unknown rpc method: mail.follow_up.start'),
+      { code: 'unknown_method', message: 'Unknown rpc method: work_entity.refund_credits.read' }]) {
+      const c = classifyRpcError(err);
+      expect(c.copy).toBe(NEWER_SERVER_COPY);
+      expect(c.code).toBe('unknown_method');
+      expect(c.copy).not.toMatch(/rpc|mail\.|work_entity/);
+      expect(humanizeRpcError(err)).toBe(NEWER_SERVER_COPY);
+    }
+  });
+
+  it('the dispatcher\'s "not wired up" says plainly that the server cannot do it; a handler\'s own words stay', () => {
+    const wired = new RpcError('not_configured', 'rpc method "mail.follow_up.list" is not wired up on this server');
+    expect(classifyRpcError(wired).copy).toBe(NOT_AVAILABLE_COPY);
+    expect(classifyRpcError(wired).code).toBe('not_configured');
+    const handler = new RpcError('not_configured', 'Customer email validation is unavailable.');
+    expect(classifyRpcError(handler).copy).toBe('Customer email validation is unavailable.');
   });
 });
 

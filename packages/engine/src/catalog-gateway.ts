@@ -88,6 +88,8 @@ import {
   resolveCliReachabilityPolicy,
   honorsAuthoredNever,
   resolveTrustCeiling,
+  AI_DECIDED_WRITE_CEILING,
+  lowerTrustCeiling,
   routeQualifiedWorkEntityOperationArgs,
   CONTRACTED_DEFAULT_TRUST_CEILING,
   isRecordsExecutionBinding,
@@ -2693,9 +2695,13 @@ const runCatalogOperationInner = async (
   // D-209 #1 — `ctx.contract_snapshot` rides along so a door's AUTHORED ceiling
   // (`max_risk_without_approval`, honored only on a contract_id match) governs
   // this dispatch instead of the flat contracted default.
-  const dispatchCeiling = ctx.execution_source
+  const sourceCeiling = ctx.execution_source
     ? resolveTrustCeiling(ctx.execution_source, ctx.contract_snapshot)
     : CONTRACTED_DEFAULT_TRUST_CEILING;
+  // D-409 — a write an AI step decided, in a run the owner started by hand, takes the AI's ceiling.
+  const dispatchCeiling = stepMeta?.step_id !== undefined && ctx.ai_decided_write_steps?.has(stepMeta.step_id) === true
+    ? lowerTrustCeiling(sourceCeiling, AI_DECIDED_WRITE_CEILING)
+    : sourceCeiling;
   // D-177 §N.15.7 — in the owner's own chat an op its author set to `never` runs as authored,
   // although the floor raised it to `ask` and the chat's ceiling no longer relaxes that.
   const honorAuthoredNever = ctx.execution_source !== undefined && honorsAuthoredNever(ctx.execution_source);

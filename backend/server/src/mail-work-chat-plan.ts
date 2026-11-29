@@ -80,12 +80,16 @@ export const mailWorkSourcePlanSchema = (
 
 /** Tools remain available for reading missing evidence. Ordinary follow-ups
  * may use plain Chat, extractions and its existing execution controls. */
-export const mailWorkChatOutputSchema = (evidence: MailWorkEvidence, prepared: boolean, editSchema?: Record<string, unknown>): Record<string, unknown> => {
+export const mailWorkChatOutputSchema = (evidence: MailWorkEvidence, prepared: boolean,
+  editSchema?: Record<string, unknown>, allowReplyDraft = false): Record<string, unknown> => {
   const plan = !prepared && editSchema ? editSchema : mailWorkPlanSchema(evidence, prepared ? 'propose' : 'refine');
   const call = obj({ tool: str, args: { type: 'object', additionalProperties: true } });
   const events = arr({ type: 'object', additionalProperties: true }, prepared ? 0 : 32);
   const schema = obj({ response: str, events, tool_calls: arr(call, 32),
-    mail_work_plan: { anyOf: [plan, { type: 'null' }] } });
+    mail_work_plan: { anyOf: [plan, { type: 'null' }] },
+    ...(!prepared && allowReplyDraft
+      ? { mail_reply_draft: { anyOf: [obj({ slug: str, record_id: str }), { type: 'null' }] } }
+      : {}) });
   // A prepared turn must advance: read more evidence or return a plan. Null
   // with no tools is not a third valid outcome. Ordinary follow-ups can still
   // change purpose and answer through plain Chat with no work plan.

@@ -147,6 +147,24 @@ export interface CollectionInstanceStore {
     slug: string,
     caps: CollectionCaps,
   ): CollectionInstanceRecord | null;
+  /** D-403 slice 4 — the sync start date an owner's purge sets (`config.sync_from`, epoch ms), or
+   *  clears with null. One field written in place, so a sync loop's write at the same moment is
+   *  never lost to a whole-row copy. ⛔ Its only writer: `upsert` keeps the stored date whatever
+   *  config it is given (`OWNER_HELD_CONFIG_KEYS`). */
+  updateSyncFrom?(
+    platform: CollectionPlatform,
+    slug: string,
+    at: number | null,
+  ): CollectionInstanceRecord | null;
+  /** D-403 — the owner moved the start date back (`config.relist`): the next start lists the window
+   *  from `from` again, and a copy from before `until` (the date it was moved back from) is one fetched
+   *  again, never news. Cleared with null once that listing is done. Written in place; `upsert` keeps
+   *  it, as it keeps the start date. */
+  updateRelist?(
+    platform: CollectionPlatform,
+    slug: string,
+    relist: CollectionRelist | null,
+  ): CollectionInstanceRecord | null;
   /** D-124 Phase 2.1 — flip `backfill_complete` to true. Idempotent —
    *  adapters call this once at their cursor-stable-persist site, and a
    *  second call after restart (where the cursor is already stable) is
@@ -189,6 +207,36 @@ const parseRow = (row: {
     updated_at: row.updated_at,
     backfill_complete: row.backfill_complete === 1,
   };
+};
+
+/** D-403 — a mailbox's or a calendar's listing of the window again, after the owner moved its start
+ *  date back from `until` to `from` (epoch ms). */
+export interface CollectionRelist { from: number; until: number }
+
+export const isCollectionRelist = (value: unknown): value is CollectionRelist => {
+  const relist = value as Partial<CollectionRelist> | null;
+  return typeof relist === 'object' && relist !== null && Number.isSafeInteger(relist.from) && Number.isSafeInteger(relist.until)
+    && relist.from! > 0 && relist.from! < relist.until!;
+};
+
+/** ⛔ D-403 — the config keys only their own narrow writers change on a row that exists: the sync start
+ *  date (`updateSyncFrom`) and the re-list (`updateRelist`). A whole-row copy is made from a read taken
+ *  before an await (calendar Re-sync probes between its read and its write; `collection.calendar.update`
+ *  takes any config key), so writing its config as it was read would undo a purge's start date made
+ *  meanwhile, and the purged copies would come back with the next listing. */
+export const OWNER_HELD_CONFIG_KEYS = ['sync_from', 'relist'] as const;
+
+/** The config an upsert writes: the one given, with each owner-held key as the stored row has it (or
+ *  without it, for a row that has none). */
+const withOwnerHeldConfig = (config: Record<string, unknown>, storedJson: string | undefined): Record<string, unknown> => {
+  let stored: Record<string, unknown> = {};
+  try { stored = storedJson ? JSON.parse(storedJson) as Record<string, unknown> : {}; } catch { stored = {}; }
+  const next: Record<string, unknown> = { ...config };
+  for (const key of OWNER_HELD_CONFIG_KEYS) {
+    delete next[key];
+    if (stored[key] !== undefined) next[key] = stored[key];
+  }
+  return next;
 };
 
 export const createInstanceStore = (
@@ -276,6 +324,20 @@ export const createInstanceStore = (
            updated_at = @updated_at
      WHERE platform = @platform AND slug = @slug
   `);
+  const updateRelistStmt = db.prepare(`
+    UPDATE ${TABLE}
+       SET config_json = CASE WHEN @relist IS NULL THEN json_remove(config_json, '$.relist')
+                              ELSE json_set(config_json, '$.relist', json(@relist)) END,
+           updated_at  = @updated_at
+     WHERE platform = @platform AND slug = @slug
+  `);
+  const updateSyncFromStmt = db.prepare(`
+    UPDATE ${TABLE}
+       SET config_json = CASE WHEN @at IS NULL THEN json_remove(config_json, '$.sync_from')
+                              ELSE json_set(config_json, '$.sync_from', @at) END,
+           updated_at  = @updated_at
+     WHERE platform = @platform AND slug = @slug
+  `);
 
   const markBackfillStmt = db.prepare(`
     UPDATE ${TABLE}
@@ -305,14 +367,14 @@ export const createInstanceStore = (
       return db.transaction(() => {
         const ts = now();
         const existing = getStmt.get(record.platform, record.slug) as
-          | { created_at: number }
+          | { created_at: number; config_json: string }
           | undefined;
         const created_at = existing ? existing.created_at : ts;
         upsertStmt.run({
           platform: record.platform,
           slug: record.slug,
           adapter_type: record.adapter_type,
-          config_json: JSON.stringify(record.config ?? {}),
+          config_json: JSON.stringify(withOwnerHeldConfig(record.config ?? {}, existing?.config_json)),
           caps_json: JSON.stringify(record.caps),
           auth_state: record.auth_state,
           last_synced_at: record.last_synced_at,
@@ -373,6 +435,22 @@ export const createInstanceStore = (
           caps_json: JSON.stringify(caps),
           updated_at: ts,
         });
+        if (res.changes === 0) return null;
+        const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
+      }).immediate();
+    },
+    updateSyncFrom(platform, slug, at) {
+      if (at !== null && (!Number.isSafeInteger(at) || at <= 0)) throw new RangeError('updateSyncFrom: at must be an epoch ms or null');
+      return db.transaction(() => {
+        const res = updateSyncFromStmt.run({ platform, slug, at, updated_at: now() });
+        if (res.changes === 0) return null;
+        const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
+      }).immediate();
+    },
+    updateRelist(platform, slug, relist) {
+      if (relist !== null && !isCollectionRelist(relist)) throw new RangeError('updateRelist: from and until must be epoch ms, from before until');
+      return db.transaction(() => {
+        const res = updateRelistStmt.run({ platform, slug, relist: relist === null ? null : JSON.stringify(relist), updated_at: now() });
         if (res.changes === 0) return null;
         const stored = this.get(platform, slug); synchronize(platform, slug, stored); return stored;
       }).immediate();

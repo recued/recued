@@ -179,3 +179,74 @@ test('opens the exact reminder and linked task, returns through both, and restor
     await expect(row(page, id)).toHaveCount(0);
   } finally { f.dispose(); }
 });
+
+test('desktop reminder actions preserve the open row and focus across refresh, resize and Back', async ({ page }) => {
+  const desktop = { width: 1280, height: 680 };
+  const narrow = { width: 390, height: 844 };
+  await page.setViewportSize(desktop);
+  let first = '', second = '';
+  const f = await boot(page, f => {
+    first = f.seedReminder({ text: 'Call the pharmacy', at: NOW - 60_000 });
+    second = f.seedReminder({ text: 'Check the travel booking', at: NOW + 120_000 });
+  });
+  try {
+    const firstRow = row(page, first), secondRow = row(page, second);
+    const firstMenu = firstRow.getByRole('button', { name: 'Actions for Call the pharmacy', exact: true });
+    const secondMenu = secondRow.getByRole('button', { name: 'Actions for Check the travel booking', exact: true });
+    const firstMove = firstRow.getByRole('button', { name: 'In 15 minutes', exact: true });
+    const secondMove = secondRow.getByRole('button', { name: 'In 15 minutes', exact: true });
+    const firstLink = firstRow.getByRole('link', { name: 'Call the pharmacy', exact: true });
+    const secondLink = secondRow.getByRole('link', { name: 'Check the travel booking', exact: true });
+    await expect(firstMove).toHaveCount(0);
+    await firstMenu.press('Enter');
+    await expect(firstMenu).toHaveAttribute('aria-expanded', 'true');
+    await expect(firstMenu).toBeFocused();
+    await expect(secondMove).toHaveCount(0);
+    await expect(page.locator('[data-today-view]').first()).toHaveAttribute('aria-busy', 'false');
+    await firstMove.focus();
+    const reminderReads = () => page.evaluate(() => window.__app.rpcCallCount('reminder.list'));
+    const before = await reminderReads();
+    await page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    await expect.poll(reminderReads).toBeGreaterThan(before);
+    await expect(panel(page)).toHaveAttribute('aria-busy', 'false');
+    await expect(firstMove).toBeFocused();
+    await expect(firstMenu).toHaveAttribute('aria-expanded', 'true');
+
+    await page.setViewportSize(narrow);
+    await expect(firstMenu).toHaveCount(0);
+    await expect(firstMove).toBeFocused();
+    await secondMove.focus();
+    await page.setViewportSize(desktop);
+    await expect(secondMenu).toHaveAttribute('aria-expanded', 'true');
+    await expect(secondMove).toBeFocused();
+    await expect(firstMove).toHaveCount(0);
+    await secondMenu.focus();
+    await page.setViewportSize(narrow);
+    await expect(secondLink).toBeFocused();
+    await page.setViewportSize(desktop);
+
+    await firstMenu.press('Enter');
+    await firstLink.press('Enter');
+    await expect(page).toHaveURL(new RegExp(reminderDetailLink(first) + '$'));
+    await page.goBack();
+    await expect(page).toHaveURL(/#today$/);
+    await expect(firstLink).toBeFocused();
+    await expect(firstLink).toBeInViewport();
+    await expect(firstMenu).toHaveAttribute('aria-expanded', 'true');
+    await expect(secondMenu).toHaveAttribute('aria-expanded', 'false');
+
+    const cancel = firstRow.getByRole('button', { name: 'Cancel', exact: true });
+    await cancel.press('Enter');
+    const confirmation = firstRow.getByRole('group', { name: 'Cancel this reminder?' });
+    await expect(confirmation.getByRole('button', { name: 'Cancel reminder', exact: true })).toBeFocused();
+    await confirmation.getByRole('button', { name: 'Keep reminder', exact: true }).press('Enter');
+    await expect(cancel).toBeFocused();
+    expect(f.reminderWrites).toEqual([]);
+
+    await firstMove.press('Enter');
+    await expect.poll(() => f.reminder(first)?.at).toBe(NOW + 900_000);
+    await expect(panel(page).locator('[data-today-reminder-group="today"]').getByRole('link', { name: 'Call the pharmacy', exact: true })).toBeVisible();
+    await expect(firstMove).toBeFocused();
+    expect(f.reminderWrites).toEqual([{ method: 'reminder.update', args: { reminder_id: first, at: NOW + 900_000 } }]);
+  } finally { f.dispose(); }
+});

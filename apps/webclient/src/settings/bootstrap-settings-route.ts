@@ -942,6 +942,8 @@ export interface BootstrapSettingsRouteOptions {
   storageKindsCaller?: MountStorageSpacePanelOptions['readKinds'];
   storagePurgePreviewCaller?: MountStorageSpacePanelOptions['preview'];
   storagePurgeRunCaller?: MountStorageSpacePanelOptions['run'];
+  /** D-403 — "Fetch older again" on a mailbox or a calendar kept from a date (`storage.copies.keep_from`). */
+  storageKeepFromCaller?: MountStorageSpacePanelOptions['keepFrom'];
   /** D-403 — "Export them first": a Records kind as CSV (`records.export`), run history as JSON lines
    *  (`audit.export.page`). Absent ⇒ no export offered for that kind. */
   storageRecordsExportCaller?: MountStorageSpacePanelOptions['exportRecords'];
@@ -3442,6 +3444,7 @@ export const bootstrapSettingsRoute = (
         readKinds: opts.storageKindsCaller!,
         preview: opts.storagePurgePreviewCaller!,
         run: opts.storagePurgeRunCaller!,
+        ...(opts.storageKeepFromCaller !== undefined ? { keepFrom: opts.storageKeepFromCaller } : {}),
         ...(opts.storageRecordsExportCaller !== undefined ? { exportRecords: opts.storageRecordsExportCaller } : {}),
         ...(opts.storageRunsExportCaller !== undefined ? { exportRuns: opts.storageRunsExportCaller } : {}),
         ...(opts.now !== undefined ? { now: opts.now } : {}),

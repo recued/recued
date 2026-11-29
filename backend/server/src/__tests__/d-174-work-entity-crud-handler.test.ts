@@ -13,6 +13,7 @@
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -23,6 +24,7 @@ import {
   RECUED_BUILTIN_SOURCE_ID,
   RpcError,
   WORK_ENTITY_KINDS,
+  type ProjectCopyRequest,
 } from '@recued/contracts';
 import {
   createWarehouseEventBus,
@@ -360,6 +362,30 @@ describe('D-174 work_entity.upsert — update (id present) emits updated', () =>
     const { parent_project_id: _removed, ...other } = before;
     expect(store.readTask(task.id)).toEqual(other);
     expect((await handleWorkEntityGet(deps, { kind: 'task', id: task.id })).entity).not.toHaveProperty('parent_project_id');
+  });
+
+  it('clears a project parent through the update RPC while preserving the rest of the project', async () => {
+    const parent = store.writeProject({ id: 'parent-project', title: 'Launch', source_id: 'recued.project' }, NOW);
+    const child = store.writeProject({
+      id: 'child-project', title: 'Prepare', source_id: 'recued.project', parent_project_id: parent.id,
+      description: 'Keep this brief', state: 'paused', target_completion_at: NOW + 60_000,
+      related_contact_ids: ['person@example.test'],
+    }, NOW);
+    await handleWorkEntityUpsert(deps, { kind: 'project', id: child.id, title: 'Prepare the launch' });
+    const before = store.readProject(child.id)!;
+    expect(before.parent_project_id).toBe(parent.id);
+    await expect(handleWorkEntityUpsert(deps, {
+      kind: 'project', id: child.id, clear_parent_project: true, parent_project_id: parent.id,
+    })).rejects.toMatchObject({ code: 'bad_request', message: expect.stringContaining('clear_parent_project') });
+    expect(store.readProject(child.id)).toEqual(before);
+    expect(eventsFor('project', 'updated')).toHaveLength(1);
+
+    const { parent_project_id: _removed, ...remaining } = before;
+    const expected = { _kind: 'project', ...remaining };
+    const saved = await handleWorkEntityUpsert(deps, { kind: 'project', id: child.id, clear_parent_project: true });
+    expect(saved.entity).toEqual(expected);
+    expect((await handleWorkEntityGet(deps, { kind: 'project', id: child.id })).entity).toEqual(expected);
+    expect(eventsFor('project', 'updated')).toHaveLength(2);
   });
 
   it('task update mutates + emits updated', async () => {
@@ -1041,6 +1067,91 @@ describe('D-174 work_entity.* — registered-client gate (slice arrows)', () => 
   });
 });
 
+describe('Start from a local project', () => {
+  const owner = { ...ctx('project-copy'), client_kind: 'webclient' as const };
+  const originalTarget = Date.parse('2026-03-06');
+  const nextTarget = Date.parse('2026-03-13');
+  const seed = () => {
+    store.writeProject({ id: 'starter', source_id: 'recued.project', title: 'Client onboarding',
+      target_completion_at: originalTarget, related_contact_ids: ['previous-client'] }, NOW);
+    store.writeTask({ id: 'documents', source_id: 'recued.task', title: 'Collect documents', parent_project_id: 'starter',
+      due_at: Date.parse('2026-03-04'), body: 'Verify the checklist', priority: 'high', assigned_contact_id: 'previous-client' }, NOW + 2);
+    store.writeTask({ id: 'kickoff', source_id: 'recued.task', title: 'Kickoff', parent_project_id: 'starter',
+      due_at: Date.parse('2026-03-05T18:00:00Z'), blocks_task_ids: ['documents', 'skipped'],
+      linked_mail_thread_id: 'previous-customer-thread', state: 'finished', progress: 100, done: true }, NOW + 1);
+    store.writeTask({ id: 'skipped', source_id: 'recued.task', title: 'Skip this task', parent_project_id: 'starter' }, NOW);
+  };
+
+  it('creates a new task graph, shifts local deadlines across DST, and replays the exact save once', async () => {
+    seed();
+    const { handlers } = makeWorkEntityCrudHandlers(deps)!;
+    const source = await handlers['work_entity.project.copy.source']({ project_id: 'starter' }, owner);
+    const request: ProjectCopyRequest = {
+      project_id: 'starter', revision: source.project.revision, title: 'Spring onboarding',
+      target_date: '2026-03-13', time_zone: 'America/Los_Angeles', request_id: randomUUID(), include_descriptions: true,
+      tasks: source.tasks.slice(0, 2).map(task => ({ id: task.id, revision: task.revision!,
+        due_at: Date.parse(task.id === 'documents' ? '2026-03-11' : '2026-03-12T17:00:00Z') })),
+    };
+    expect(events).toHaveLength(0);
+    for (const denied of [ctx(null), { ...owner, client_kind: 'bridge' } as WsClient]) {
+      await expect(handlers['work_entity.project.copy.source']({ project_id: 'starter' }, denied)).rejects.toMatchObject({ code: 'unauthorized' });
+      await expect(handlers['work_entity.project.copy.create'](request, denied)).rejects.toMatchObject({ code: 'unauthorized' });
+    }
+    const result = await handlers['work_entity.project.copy.create'](request, owner);
+    expect(result).toMatchObject({ task_count: 2 });
+    expect(result.project_id).not.toBe('starter');
+    expect(store.readProject(result.project_id)).toMatchObject({ title: 'Spring onboarding', state: 'active',
+      target_completion_at: nextTarget, related_contact_ids: [] });
+    const tasks = store.listTasks({ parent_project_id: result.project_id });
+    const documents = tasks.find(task => task.title === 'Collect documents')!;
+    const kickoff = tasks.find(task => task.title === 'Kickoff')!;
+    expect(documents).toMatchObject({ done: false, body: 'Verify the checklist', priority: 'high', due_at: Date.parse('2026-03-11') });
+    expect(documents.assigned_contact_id).toBeUndefined();
+    expect(kickoff).toMatchObject({ done: false, due_at: Date.parse('2026-03-12T17:00:00Z'), blocks_task_ids: [documents.id] });
+    expect(kickoff.state).toBeUndefined();
+    expect(kickoff.progress).toBeUndefined();
+    expect(kickoff.linked_mail_thread_id).toBeUndefined();
+    await handleWorkEntityTaskMarkDone(deps, { id: 'documents', done: true });
+    expect(store.readTask(documents.id)?.done).toBe(false);
+    expect(store.readTask('kickoff')).toMatchObject({ done: true, blocks_task_ids: ['documents', 'skipped'] });
+    expect(await handlers['work_entity.project.copy.create'](request, owner)).toEqual(result);
+    await expect(handlers['work_entity.project.copy.create']({ ...request, title: 'Another name' }, owner))
+      .rejects.toMatchObject({ code: 'bad_request' });
+    expect(store.listProjects()).toHaveLength(2);
+    expect(eventsFor('project', 'created').map(event => event.record_id)).toEqual([result.project_id]);
+    expect(eventsFor('task', 'created').map(event => event.record_id)).toEqual([documents.id, kickoff.id]);
+  });
+
+  it('rejects stale task previews and rolls back the project and every task on a write failure', async () => {
+    seed();
+    const { handlers } = makeWorkEntityCrudHandlers(deps)!;
+    const request = async (): Promise<ProjectCopyRequest> => {
+      const snapshot = await handlers['work_entity.project.copy.source']({ project_id: 'starter' }, owner);
+      return { project_id: 'starter', revision: snapshot.project.revision, title: 'Copy without a target date',
+        time_zone: 'UTC', request_id: randomUUID(), include_descriptions: false,
+        tasks: snapshot.tasks.slice(0, 2).map(task => ({ id: task.id, revision: task.revision! })) };
+    };
+    const stale = await request();
+    store.writeTask({ ...store.readTask('kickoff')!, title: 'Kickoff meeting' }, NOW);
+    await expect(handlers['work_entity.project.copy.create'](stale, owner)).rejects.toMatchObject({ code: 'resource_changed' });
+    const reviewed = await request();
+    db.exec(`CREATE TEMP TRIGGER fail_copied_task BEFORE INSERT ON data_task
+      WHEN new.title = 'Kickoff meeting' AND new.parent_project_id <> 'starter'
+      BEGIN SELECT RAISE(ABORT, 'copy blocked for test'); END;`);
+    await expect(handlers['work_entity.project.copy.create'](reviewed, owner)).rejects.toThrow('copy blocked for test');
+    expect(store.listProjects().map(project => project.id)).toEqual(['starter']);
+    expect(store.listTasks()).toHaveLength(3);
+    expect(events).toHaveLength(0);
+    db.exec('DROP TRIGGER fail_copied_task');
+    const result = await handlers['work_entity.project.copy.create'](reviewed, owner);
+    expect(store.listTasks({ parent_project_id: result.project_id })).toHaveLength(2);
+    for (const task of store.listTasks({ parent_project_id: result.project_id })) {
+      expect(task.due_at).toBeUndefined();
+      expect(task.body).toBeUndefined();
+    }
+  });
+});
+
 describe('D-174 makeWorkEntityCrudHandlers slice', () => {
   it('returns undefined when deps absent (→ not_configured)', () => {
     expect(makeWorkEntityCrudHandlers(undefined)).toBeUndefined();
@@ -1052,12 +1163,15 @@ describe('D-174 makeWorkEntityCrudHandlers slice', () => {
     expect(slice!.methods).toEqual([
       'work_entity.project.attention',
       'work_entity.project.items',
+      'work_entity.project.copy.source',
+      'work_entity.project.copy.create',
       'work_entity.linked_from',
       'work_entity.search',
       'work_entity.list',
       'work_entity.get',
       'work_entity.upsert',
       'work_entity.task.mark_done',
+      'work_entity.task.repeat.change',
       'work_entity.commitment.fulfill',
       'work_entity.commitment.cancel',
       'work_entity.refund_credits.read',

@@ -123,6 +123,8 @@ import {
 import { parsePairEntryHandoff } from '../../src/boot/secure-access-resume.js';
 import type {
   ContractDefinitionView,
+  MemoryImportRequest,
+  MemoryImportResult,
   WebhookIngressView,
   WebhookProfileRuntimeCapabilityView,
   WebclientLocalKey,
@@ -3744,6 +3746,10 @@ const buildFakeTransport = (
             agent_notes_without_claim: 1,
             own_relations: [{ relation: 'taught piano to', notes: 2 }],
           };
+        }
+        if (memoryRowsDemo && rpc.method === 'memory.import') {
+          const { entries } = rpc.args as MemoryImportRequest;
+          result = { merged: 0, inserted: entries.length, deduped: 0, skipped: 0 } satisfies MemoryImportResult;
         }
         if (memoryRowsDemo && rpc.method === 'memory.list') {
           if (
@@ -8019,6 +8025,9 @@ const buildFakeTransport = (
         if (result === undefined && error === undefined) {
           if (rpc.method === 'data.file.attachments.sources') result = { sources: [] };
           if (rpc.method === 'data.file.attachments.list') result = { files: [] };
+          // D-409 ruling 12 — a recipe's page lists its automations' "Always allow" beside its callers', in
+          // one read: left pending, it would hold the whole section hidden.
+          if (rpc.method === 'collection.contract.listTriggerPreapprovals') result = { preapprovals: [] };
           if (rpc.method === 'packs.reconnect_later' && (rpc.args as { action?: string })?.action === 'list') result = { action: 'list', groups: [], unresolved_packs: [] };
           if (rpc.method === 'server.oauthApps' && (rpc.args as { action?: string })?.action === 'list') result = { action: 'list', apps: oauthConfigured || firstSyncDemo
             ? [{ id: 'default', issuer: 'google', label: 'Default Google app', client_id: 'GOOGLE-CID', has_secret: true, revision: 1 },
@@ -8059,6 +8068,8 @@ const buildFakeTransport = (
         // Unwired task-watch attachments behave like an older server. Journeys
         // that use them override this with the real owner handlers below.
         if (rpc.method.startsWith('mail.follow_up.task.')) error = { code: 'unknown_method', message: 'Task reply-watch links are not enabled in this fixture.' };
+        // D-408 slice 3 — a record's lasting Chat behaves like an older server here: "Chat about this" opens a new Chat.
+        if (rpc.method.startsWith('record_chat.')) error = { code: 'unknown_method', message: 'Record Chats are not enabled in this fixture.' };
         const connectionsFixture = (window as Window & { __connectionsFixture?: (method: string, args: unknown) => Promise<{ result?: unknown; error?: { code: string; message: string } } | undefined> }).__connectionsFixture;
         if (connectionsFixture) { const reply = await connectionsFixture(rpc.method, rpc.args); if (reply) { result = reply.result; error = reply.error; } }
         // An opt-in persisted anchor lets result-navigation tests reach a real

@@ -32,8 +32,18 @@ import {
   isChatToolCallRecord,
   type ListPageFields,
   type ListPageRequest,
+  type ChatBranchOrigin,
+  type ChatSessionBranchRequest,
+  type ChatSessionBranchResult,
   type ChatSessionRenameRequest,
   type ChatSessionRenameResult,
+  type MailWorkChatThreadsRequest,
+  type MailWorkChatThreadsResult,
+  type MailWorkReviseDraftRequest,
+  type MailWorkReplyPrepareSetRequest,
+  type MailWorkReplyPrepareState,
+  type MailWorkRevisingDraft,
+  type MailWorkThreadChatResult,
   type ChatMessengerStatusRequest,
   type ChatMessengerStatusResult,
   type ChatSessionListRequest,
@@ -44,10 +54,11 @@ import { hasAnyRecipe } from '../shell/paged-lists.js';
 import { createChatQueueView, CHAT_QUEUE_STYLES, type ChatQueueClient } from './turn-queue-view.js';
 import { isServerPausedNow, onServerPauseChange } from '../shell/server-pause-signal.js';
 import { ANSWER_SOURCES_STYLES, buildAnswerSources } from './source-citations.js';
-import { ANSWER_TEXT_STYLES, renderAnswerText } from './answer-text.js';
+import { ANSWER_CONTROL_ATTR, ANSWER_TEXT_STYLES, renderAnswerText } from './answer-text.js';
 import { formatChatMarkdownExport, type ChatExportFormat } from './transcript-export.js';
 import { createAnswerCodeCopy } from './answer-code-copy.js';
 import { createAnswerCopy, ANSWER_COPY_STYLES } from './answer-copy.js';
+import { createLinkedMailHeader, LINKED_MAIL_HEADER_STYLES } from './linked-mail-header.js';
 import { createRequestRecipe, type RequestRecipeCallers } from './request-recipe.js';
 import { buildChatQuote, buildChatReplyDraft, replyDraftForMessage, CHAT_QUOTED_REPLY_STYLES, type ChatReplyDraft } from './quoted-replies.js';
 import { NOTICE_RULE_TEXT, noticeHeading, withoutAiLabel } from './message-labels.js';
@@ -66,6 +77,7 @@ import {
   MAIL_COMPOSE_STYLES,
   REFERENCE_PROVENANCE_STYLES,
   buildReferenceDisclosure,
+  formatClientDateTime,
   renderActionIcon, renderActionLabel,
   type IconName, type Upload,
 } from '@recued/ui-shared';
@@ -169,6 +181,7 @@ import {
 import { RUN_REVIEW_LABEL, RUN_REVIEW_LINK_ATTR, runReviewHref } from '../logs/run-review.js';
 import {
   classifyRpcError,
+  humanizeRpcError,
   type ClassifiedRpcError,
 } from '../shell/rpc-error-copy.js';
 import {
@@ -192,6 +205,7 @@ import {
   type MailComposeMount,
 } from '../mail/mail-compose-host.js';
 import { FILE_PICK_STYLES } from '../mail/file-pick-panel.js';
+import { ChatReplyDraftChangedError, saveChatMailReplyDraft, updateChatMailReplyDraft, type ChatMailReplyCallers } from './mail-reply-draft.js';
 import {
   connectedSourceConnectionHref,
   connectedSourceProviderLabel,
@@ -569,6 +583,10 @@ export interface ChatRouteConn extends ChatQueueClient, ChatDeliveryClient, Prom
   (method: 'chat.messages.search', payload: ChatMessageSearchRequest): Promise<ChatMessageSearchResult>;
   (method: 'chat.messenger.status', payload: ChatMessengerStatusRequest): Promise<ChatMessengerStatusResult>;
   (method: 'chat.session.create'): Promise<{ session_id: string }>;
+  (method: 'chat.session.branch', payload: ChatSessionBranchRequest): Promise<ChatSessionBranchResult>;
+  (method: 'mail.work.chat_threads', payload: MailWorkChatThreadsRequest): Promise<MailWorkChatThreadsResult>;
+  (method: 'mail.work.revise_draft', payload: MailWorkReviseDraftRequest): Promise<MailWorkThreadChatResult>;
+  (method: 'mail.work.reply_prepare.set', payload: MailWorkReplyPrepareSetRequest): Promise<MailWorkReplyPrepareState>;
   (method: 'chat.session.rename', payload: ChatSessionRenameRequest): Promise<ChatSessionRenameResult>;
   (
     method: 'chat.session.create',
@@ -1207,6 +1225,11 @@ export const CHAT_ROUTE_CHROME_STYLES = `
   font-weight: 650;
   overflow-wrap: anywhere;
 }
+[${CHAT_ROUTE_HOST_ATTR}] .chat-branch-origin {
+  flex: none;
+  font-size: 12px;
+  color: var(--accent);
+}
 [${CHAT_ROUTE_HOST_ATTR}] .chat-thread-messages {
   display: grid;
   /* Cards with clipped overflow otherwise shrink to fit the bounded thread,
@@ -1287,6 +1310,9 @@ export const CHAT_ROUTE_CHROME_STYLES = `
   max-width: 76ch;
 }
 [${CHAT_ROUTE_MESSAGE_ATTR}] .chat-message-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 26px; }
+[${CHAT_ROUTE_MESSAGE_ATTR}] .chat-mail-reply-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; }
+[${CHAT_ROUTE_MESSAGE_ATTR}] .chat-mail-reply-actions a { overflow-wrap: anywhere; }
+[${CHAT_ROUTE_MESSAGE_ATTR}] .chat-mail-reply-actions p { flex-basis: 100%; margin: 0; }
 [${CHAT_ROUTE_MESSAGE_ATTR}] .chat-message-reply { border: 0; background: transparent; color: var(--muted); padding: 4px 8px; font-size: 12px; cursor: pointer; }
 @media (hover: hover) and (pointer: fine) {
   [${CHAT_ROUTE_MESSAGE_ATTR}] .chat-message-reply { opacity: 0; }
@@ -3044,6 +3070,7 @@ export const CHAT_ROUTE_STYLES = [
   ANSWER_SOURCES_STYLES,
   ANSWER_TEXT_STYLES,
   ANSWER_COPY_STYLES,
+  LINKED_MAIL_HEADER_STYLES,
   PLAN_CLAIM_STYLES,
   BROWSER_ACTIONS_SWITCH_STYLES,
 ].join('\n');
@@ -3104,6 +3131,7 @@ export interface BootstrapChatRouteOptions {
   /** Owner-facing New mail action. Kept as the compose host's narrow callers
    * so embedded/test Chat mounts do not grow mail RPC authority implicitly. */
   mailCompose?: MailComposeDeps;
+  mailReplyDrafts?: ChatMailReplyCallers;
   /** Default-app first-run affordance. Kept explicit so narrower embedded/test
    *  chat mounts retain their existing empty state unless they opt in. */
   enableFirstRunActivation?: boolean;
@@ -3186,6 +3214,8 @@ export interface ChatRoute {
   /** Handle a same-session plan link in place so an existing composer draft
    * survives. Returns false when the shell must switch sessions instead. */
   openPlanLanding(address: ChatPlanAddress): boolean;
+  /** Reuse the mounted composer drafts when the browser traverses a branch link. */
+  openBranchLanding(sessionId: string, messageId?: string): boolean;
   /** Capture every unsent composer for an in-process re-pair. Null when all
    * are empty; server-owned thread state is deliberately excluded. */
   getRecoveryDraft(): ChatRouteRecoveryDraft | null;
@@ -4309,6 +4339,23 @@ export const bootstrapChatRoute = (
   // `finishThreadSnapshotLoad` then returns null and aborts it — so only the
   // history-row wrapper's focus + address work needed a generation of its own.
   let navigationRequest = 0;
+  let branchNavigationRequest = 0;
+  const answerBranches = new Map<string, {
+    creationId: string;
+    pending: boolean;
+    sessionId?: string;
+    error?: string;
+  }>();
+  const branchOriginsBySession = new Map<string, ChatBranchOrigin>();
+  // D-408 — the email this Chat follows, named under its title. Read again when another Chat opens and after
+  // each answer, so "new since the last answer" stays true.
+  const linkedMail = createLinkedMailHeader({
+    read: sessionId => opts.conn('mail.work.chat_threads', { session_id: sessionId }),
+    repaint: () => renderPreservingHandoffFocus(),
+    // D-408 slice 8 — prepare an answer when a reply arrives, per Chat.
+    setReplyPrepare: (sessionId, enabled) => opts.conn('mail.work.reply_prepare.set', { session_id: sessionId, enabled }),
+  });
+  let linkedMailSessionId: string | null | undefined;
   // Turns THIS TAB dispatched that have not settled yet, grouped by session.
   // A turn is the SERVER's work, not a composer lock: after chat.send acks, a
   // follow-up may open a concurrent turn in the same session. The set retains
@@ -5725,7 +5772,8 @@ export const bootstrapChatRoute = (
 
   const renderMessage = (
     host: HTMLElement,
-    message: Pick<ChatMessage, 'role' | 'content' | 'id' | 'turn_id' | 'tool_call' | 'reply_to' | 'attachments' | 'source_citations' | 'execution_source' | 'notice' | 'answered_without_model' | 'reached_round_limit'>,
+    message: Pick<ChatMessage, 'role' | 'content' | 'id' | 'turn_id' | 'tool_call' | 'reply_to' | 'attachments' | 'source_citations' | 'execution_source' | 'notice' | 'answered_without_model' | 'reached_round_limit' | 'mail_reply_draft'>
+      & Partial<Pick<ChatMessage, 'target_server'>>,
     activity: ReadonlyArray<ChatActivityRow> = [],
     pendingText?: string,
   ): HTMLElement => {
@@ -5745,6 +5793,7 @@ export const bootstrapChatRoute = (
       : message.role === 'notice' ? noticeHeading(message.notice?.title)
         : withoutAi !== undefined ? `${messageRoleLabel(message.role)} · ${withoutAi}` : messageRoleLabel(message.role);
     if (withoutAi !== undefined) row.setAttribute('data-chat-without-ai', '');
+    if (message.role === 'assistant' && message.mail_reply_draft) role.textContent += ' · Reply draft';
     if (message.tool_call) {
       const labels = {
         running: 'Running', held: 'Waiting to hear back', succeeded: 'Completed',
@@ -5774,6 +5823,8 @@ export const bootstrapChatRoute = (
       content.setAttribute('role', 'status');
       content.setAttribute('aria-live', 'polite');
       content.textContent = pendingText;
+    } else if (message.role === 'assistant' && message.mail_reply_draft) {
+      content.textContent = message.content;
     } else if (message.role === 'assistant') {
       // A turn can contain distinct replies. Reuse its live controls only for
       // the positively associated final message, not every reply in that turn.
@@ -5885,6 +5936,29 @@ export const bootstrapChatRoute = (
     }
     if (message.role === 'assistant' && pendingText === undefined && message.content.trim()) {
       const actions = answerCopy.append(row, message, quoteSession);
+      if (quoteSession && state.thread.branching_available && message.target_server === 'self') {
+        const key = JSON.stringify([quoteSession, message.id]);
+        const branch = answerBranches.get(key);
+        const button = doc.createElement('button');
+        button.type = 'button';
+        button.className = 'chat-answer-branch';
+        button.setAttribute(ANSWER_CONTROL_ATTR, JSON.stringify([key, 'branch']));
+        button.setAttribute('aria-disabled', String(branch?.pending === true));
+        button.setAttribute('aria-busy', String(branch?.pending === true));
+        button.textContent = branch?.pending ? 'Opening branch…'
+          : branch?.sessionId ? 'Open branch' : 'Branch from this answer';
+        button.addEventListener('click', () => {
+          button.focus({ preventScroll: true });
+          void branchFromAnswer(quoteSession, message.id);
+        });
+        actions.appendChild(button);
+        if (branch?.error) {
+          const error = doc.createElement('span');
+          error.setAttribute('role', 'alert');
+          error.textContent = branch.error;
+          actions.appendChild(error);
+        }
+      }
       requestRecipe?.append(actions, message, quoteSession);
       // 2026-11-21 — the latest answer that stopped at its rounds offers Continue (`continue-answer.ts`).
       if (offersContinue(message, state.thread.messages.at(-1)?.id)) {
@@ -7840,6 +7914,16 @@ export const bootstrapChatRoute = (
   let mailComposePortal: HTMLElement | null = null;
   let mailComposeMount: MailComposeMount | null = null;
   let mailComposeRequestGeneration = 0;
+  /** `updated`: the answer went into the draft handed over from the composer (D-408). `declined`: that draft changed
+   *  since, so this answer saves as a new reply draft instead. */
+  type MailReplyAction = { messageId: string; pending: boolean; saved: boolean; updated?: boolean; declined?: boolean; error?: string };
+  let mailReplyAction: MailReplyAction | null = null;
+  let mailReplyOpener: { messageId: string; sessionId: string } | null = null;
+  const focusMailReplyAction = (messageId: string): void => {
+    const button = Array.from(routeRoot.querySelectorAll<HTMLButtonElement>('[data-chat-mail-reply-action]'))
+      .find(node => node.getAttribute('data-chat-mail-reply-action') === messageId);
+    button?.focus({ preventScroll: true });
+  };
 
   /** The compose host lives outside `routeRoot`: Chat rebuilds that subtree on
    * every event, while a mail draft must survive an incoming token/broadcast. */
@@ -7850,7 +7934,14 @@ export const bootstrapChatRoute = (
     portal.setAttribute(CHAT_ROUTE_MAIL_COMPOSE_PORTAL_ATTR, '');
     ((doc as { body?: HTMLElement }).body ?? routeRoot).appendChild(portal);
     mailComposePortal = portal;
-    mailComposeMount = mountMailCompose(portal, opts.mailCompose);
+    const deps = opts.mailCompose;
+    mailComposeMount = mountMailCompose(portal, { ...deps, onStateChanged: () => {
+      deps.onStateChanged?.();
+      if (!mailReplyOpener || mailComposeMount?.state().dialog !== null) return;
+      const opener = mailReplyOpener;
+      mailReplyOpener = null;
+      if (!disposed && state.activeSessionId === opener.sessionId) focusMailReplyAction(opener.messageId);
+    } });
     return mailComposeMount;
   };
 
@@ -7864,7 +7955,7 @@ export const bootstrapChatRoute = (
    * missing/read-only mailbox produces guidance in Chat; it never seeds a
    * question into the composer and never invokes the model. */
   const openMailCompose = async (): Promise<void> => {
-    if (opts.mailCompose === undefined || disposed) return;
+    if (opts.mailCompose === undefined || disposed || mailReplyAction?.pending) return;
     const generation = ++mailComposeRequestGeneration;
     mailNoticeStatus = 'checking';
     render();
@@ -7884,6 +7975,86 @@ export const bootstrapChatRoute = (
     if (readiness.status !== 'loading') {
       mailNoticeStatus = readiness.status;
       render();
+    }
+  };
+
+  const openChatReplyDraft = async (message: ChatMessage): Promise<void> => {
+    const target = message.mail_reply_draft;
+    const callers = opts.mailReplyDrafts, drafts = opts.mailCompose?.drafts;
+    if (disposed || !target || !callers || !drafts || state.activeSessionId !== message.session_id
+      || state.thread.session?.id !== message.session_id || mailReplyAction?.pending) return;
+    const compose = ensureMailCompose();
+    if (!compose) return;
+    const action: MailReplyAction = { messageId: message.id, pending: true, saved: mailReplyAction?.messageId === message.id && mailReplyAction.saved };
+    mailReplyAction = action;
+    const generation = ++mailComposeRequestGeneration;
+    const current = (): boolean => !disposed && generation === mailComposeRequestGeneration
+      && state.activeSessionId === message.session_id && state.thread.session?.id === message.session_id;
+    mailNoticeStatus = null;
+    render();
+    try {
+      if (compose.state().dialog) throw new Error('Close the email you have open before reviewing another reply.');
+      const review = await saveChatMailReplyDraft(message, callers, drafts, current);
+      if (!review || !current()) return;
+      action.saved = true;
+      await compose.refresh();
+      if (!current()) return;
+      const opened = await compose.openSaved(review.draftId, current,
+        saved => saved.content.sender_mail_instance === target.slug && saved.content.in_reply_to === target.original_message_id, review);
+      if (!current()) return;
+      if (!opened) throw new Error('The draft is saved in Mail. Close your current email and open the saved reply again.');
+      mailReplyOpener = { messageId: message.id, sessionId: message.session_id };
+    } catch (error) {
+      if (current()) action.error = humanizeRpcError(error);
+    } finally {
+      action.pending = false;
+      if (current()) render();
+    }
+  };
+
+  /** D-408 — put the answer into the draft the owner handed over from the composer, then open that draft. The
+   *  thread's Chat remembers the new revision, so the next answer can revise it again. */
+  const updateChatReplyDraft = async (message: ChatMessage, handed: MailWorkRevisingDraft): Promise<void> => {
+    const target = message.mail_reply_draft;
+    const callers = opts.mailReplyDrafts, drafts = opts.mailCompose?.drafts;
+    if (disposed || !target || !callers || !drafts || state.activeSessionId !== message.session_id
+      || state.thread.session?.id !== message.session_id || mailReplyAction?.pending) return;
+    const compose = ensureMailCompose();
+    if (!compose) return;
+    const action: MailReplyAction = { messageId: message.id, pending: true, saved: false,
+      updated: mailReplyAction?.messageId === message.id && mailReplyAction.updated === true };
+    mailReplyAction = action;
+    const generation = ++mailComposeRequestGeneration;
+    const current = (): boolean => !disposed && generation === mailComposeRequestGeneration
+      && state.activeSessionId === message.session_id && state.thread.session?.id === message.session_id;
+    mailNoticeStatus = null;
+    render();
+    try {
+      if (compose.state().dialog) throw new Error('Close the email you have open before reviewing another reply.');
+      // Already put in: open the draft as it is now, without writing it again.
+      const review = action.updated ? undefined : await updateChatMailReplyDraft(message, handed, callers, drafts, current);
+      if (!current() || (!action.updated && !review)) return;
+      if (review) {
+        action.updated = true;
+        await opts.conn('mail.work.revise_draft', { email: { slug: target.slug, record_id: target.record_id },
+          draft_id: review.draftId, revision: review.revision }).catch(() => undefined);
+        linkedMail.refresh(message.session_id);
+      }
+      await compose.refresh();
+      if (!current()) return;
+      const opened = await compose.openSaved(review?.draftId ?? handed.draft_id, current,
+        saved => saved.content.sender_mail_instance === target.slug && saved.content.in_reply_to === target.original_message_id,
+        ...(review ? [review] as const : []));
+      if (!current()) return;
+      if (!opened) throw new Error('Your draft is updated in Mail. Close your current email and open it again.');
+      mailReplyOpener = { messageId: message.id, sessionId: message.session_id };
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof ChatReplyDraftChangedError) action.declined = true;
+      action.error = error instanceof ChatReplyDraftChangedError ? error.message : humanizeRpcError(error);
+    } finally {
+      action.pending = false;
+      if (current()) render();
     }
   };
 
@@ -10166,6 +10337,9 @@ export const bootstrapChatRoute = (
     const attachmentFocus = captureAttachmentFocus();
     const composerFocus = captureComposerFocus();
     const planClaimFocus = capturePlanClaimFocus();
+    const mailReplyFocus = doc.activeElement?.getAttribute?.('data-chat-mail-reply-action');
+    // The answer itself holds focus after a landing (`focusChatMessage`); its controls are restored above.
+    const messageFocus = doc.activeElement?.getAttribute?.(CHAT_ROUTE_MESSAGE_ATTR) ?? null;
     const historyTop = routeRoot.querySelector?.<HTMLElement>(`[${CHAT_ROUTE_SESSION_LIST_ATTR}]`)?.scrollTop;
     renderContents(); recordPicker?.mount(); recordPreview?.mount(); recordPaste?.mount(); recordChecks?.mount();
     const codeScroller = answerPosition.horizontal.size > 0
@@ -10186,7 +10360,16 @@ export const bootstrapChatRoute = (
     recordChecks?.restoreFocus(recordChecksFocus);
     restorePlanClaimFocus(planClaimFocus);
     queueView.restoreFocus(doc, routeRoot, queueFocus, () => focusComposer(true));
+    if (mailReplyFocus) focusMailReplyAction(mailReplyFocus);
     if (scheduleFocus?.isConnected) scheduleFocus.focus?.({ preventScroll: true });
+    if (messageFocus !== null && (doc.activeElement === null || doc.activeElement === doc.body)) {
+      // A background read can redraw the thread just after a link lands on an answer.
+      // Keep the landing instead of dropping focus to the page, and leave the scroll where it is.
+      const message = Array.from(routeRoot.querySelectorAll?.<HTMLElement>(`[${CHAT_ROUTE_MESSAGE_ATTR}]`) ?? [])
+        .find(candidate => candidate.getAttribute(CHAT_ROUTE_MESSAGE_ATTR) === messageFocus);
+      message?.setAttribute('tabindex', '-1');
+      message?.focus?.({ preventScroll: true });
+    }
     restoreUndoPosition(undoPosition);
   };
 
@@ -11031,6 +11214,17 @@ export const bootstrapChatRoute = (
       threadTitle.setAttribute('tabindex', '-1');
       threadTitle.textContent = sessionTitle(state.thread.session);
       threadHeader.appendChild(threadTitle);
+      const branchOrigin = state.thread.session?.branch_origin;
+      if (branchOrigin) {
+        const original = doc.createElement('a');
+        original.className = 'chat-branch-origin';
+        original.href = serializeChatAnswerAddress({
+          sessionId: branchOrigin.session_id, messageId: branchOrigin.message_id,
+        });
+        original.setAttribute(ANSWER_CONTROL_ATTR, JSON.stringify([state.thread.session?.id, 'branch-origin']));
+        original.textContent = 'Original answer';
+        threadHeader.appendChild(original);
+      }
       const latest = doc.createElement('button'); latest.type = 'button'; latest.className = 'wc-button';
       latest.setAttribute('data-chat-latest', ''); latest.textContent = latestReadInFlight ? 'Loading latest…' : 'Latest';
       latest.setAttribute('aria-label', 'Go to latest messages'); latest.setAttribute('aria-disabled', String(latestReadInFlight));
@@ -11043,6 +11237,13 @@ export const bootstrapChatRoute = (
       const threadTop = doc.createElement('div');
       threadTop.className = 'chat-thread-top';
       threadTop.appendChild(threadHeader);
+      const linkedSessionId = state.thread.session?.id ?? null;
+      if (linkedSessionId !== linkedMailSessionId) {
+        linkedMailSessionId = linkedSessionId;
+        linkedMail.refresh(linkedSessionId);
+      }
+      const linkedLine = linkedMail.build(doc, linkedSessionId);
+      if (linkedLine !== null) threadTop.appendChild(linkedLine);
       promptSchedules.setSession(state.thread.session?.id);
       threadTop.appendChild(promptSchedulesHost);
       thread.appendChild(threadTop);
@@ -11183,6 +11384,40 @@ export const bootstrapChatRoute = (
           message.role === 'tool' ? { ...message, content: describeToolRow(message, state.thread.tool_call_records) } : message,
           projectMessageActivity(message, state.thread.tool_call_records, state.thread.plan_cards),
         );
+        const replyTarget = message.role === 'assistant' && message.target_server === 'self' ? message.mail_reply_draft : undefined;
+        if (replyTarget && opts.mailReplyDrafts && opts.mailCompose?.drafts) {
+          const actions = doc.createElement('div');
+          actions.className = 'chat-mail-reply-actions';
+          const original = doc.createElement('a');
+          original.href = serializeShellRoute('data', 'mail', 'record', replyTarget.slug, replyTarget.record_id);
+          original.textContent = [
+            replyTarget.subject ? `Reply to ${replyTarget.subject}` : 'Original email',
+            replyTarget.from,
+            formatClientDateTime(replyTarget.received_at, { includeSeconds: false }),
+          ].filter(Boolean).join(' · ');
+          const action = mailReplyAction?.messageId === message.id ? mailReplyAction : null;
+          // D-408 — a draft handed over from the composer takes an answer written after it was handed over, unless the
+          // draft changed since. Earlier answers keep "Save as reply draft".
+          const offered = action?.declined || action?.saved ? undefined : linkedMail.revisingDraftFor(message.session_id, replyTarget);
+          const handed = offered && (action?.updated || message.ts > offered.handed_at) ? offered : undefined;
+          const save = doc.createElement('button');
+          save.type = 'button';
+          save.className = 'wc-button';
+          save.setAttribute('data-chat-mail-reply-action', message.id);
+          save.textContent = action?.pending ? 'Checking reply draft…' : action?.updated ? 'Open your draft'
+            : handed ? 'Update my draft' : action?.saved ? 'Open saved reply draft' : 'Save as reply draft';
+          if (mailReplyAction?.pending) save.setAttribute('aria-disabled', 'true');
+          if (action?.pending) save.setAttribute('aria-busy', 'true');
+          save.addEventListener('click', () => { void (handed ? updateChatReplyDraft(message, handed) : openChatReplyDraft(message)); });
+          actions.append(original, save);
+          if (action?.error) {
+            const notice = doc.createElement('p');
+            notice.setAttribute('role', 'alert');
+            notice.textContent = action.error;
+            actions.appendChild(notice);
+          }
+          messageRow.appendChild(actions);
+        }
         if (message.role === 'tool') {
           const details = doc.createElement('details');
           details.setAttribute(CHAT_ROUTE_TOOL_DETAILS_ATTR, message.id);
@@ -12636,6 +12871,7 @@ export const bootstrapChatRoute = (
     focusOrigin: 'row' | 'continue' = 'row',
     messageId?: string,
     delivery = false,
+    writeAddress = true,
   ): Promise<void> => {
     if (historyActionInFlight()) {
       focusHistoryActionOwner();
@@ -12679,7 +12915,7 @@ export const bootstrapChatRoute = (
         landingTargetReady = true;
         render();
         focusChatMessage(messageId);
-        notifyAddressChange(serializeChatAnswerAddress({ sessionId, messageId }), 'push');
+        if (writeAddress) notifyAddressChange(serializeChatAnswerAddress({ sessionId, messageId }), 'push');
       }
       return;
     }
@@ -12700,7 +12936,8 @@ export const bootstrapChatRoute = (
       opened = await openSession(sessionId, messageId ?? null, null, discardProtectedDraft);
       if (navigationRequest !== request) return;
       if (
-        !disposed
+        writeAddress
+        && !disposed
         && opened
         && state.activeSessionId === sessionId
         && state.thread.session?.id === sessionId
@@ -12734,6 +12971,62 @@ export const bootstrapChatRoute = (
             focusHistorySessionRow(sessionId);
           }
         }
+      }
+    }
+  };
+
+  const openBranchLanding = (sessionId: string, messageId?: string): boolean => {
+    const session = state.thread.session;
+    if (!session || hasPendingInitialDraft() || historyActionInFlight()
+      || promptSchedules.hasDraft() || promptSchedules.pending()
+      || (voiceComposer !== null && voiceComposer.phase() !== 'idle')
+      || createOverlay?.hasUnsavedChanges() || createOverlay?.hasInFlightWork()
+      || mailComposeMount?.hasUnsavedChanges() || mailComposeMount?.hasInFlightWork()) return false;
+    const origin = session.branch_origin;
+    const returningToAnswer = origin?.session_id === sessionId && origin.message_id === messageId;
+    const returningToBranch = messageId === undefined && branchOriginsBySession.get(sessionId)?.session_id === session.id;
+    if (!returningToAnswer && !returningToBranch) return false;
+    if (origin) branchOriginsBySession.set(session.id, origin);
+    // The browser owns this history entry. Opening it must keep the forward stack.
+    void openHistorySession(sessionId, false, 'row', messageId, false, false);
+    return true;
+  };
+
+  const branchFromAnswer = async (sessionId: string, messageId: string): Promise<void> => {
+    if (state.thread.session?.id !== sessionId || openingSessionId !== null || historyActionInFlight()) return;
+    const key = JSON.stringify([sessionId, messageId]);
+    const branch = answerBranches.get(key) ?? { creationId: crypto.randomUUID(), pending: false };
+    if (branch.pending) return;
+    branch.pending = true;
+    delete branch.error;
+    answerBranches.set(key, branch);
+    const navigationAtStart = navigationRequest;
+    const branchAtStart = ++branchNavigationRequest;
+    renderPreservingHandoffFocus();
+    let created = false;
+    try {
+      if (!branch.sessionId) {
+        const result = await opts.conn('chat.session.branch', {
+          session_id: sessionId, message_id: messageId, creation_id: branch.creationId,
+        });
+        if (typeof result?.session_id !== 'string' || !result.session_id.trim() || result.session_id === sessionId) {
+          throw new Error('Recued could not verify the new chat.');
+        }
+        branch.sessionId = result.session_id;
+        created = true;
+      }
+      if (disposed || navigationRequest !== navigationAtStart || branchNavigationRequest !== branchAtStart
+        || state.thread.session?.id !== sessionId || composerHasFocus()) return;
+      preserveChatAnswerHistory(messageId);
+      await openHistorySession(branch.sessionId);
+      if (state.thread.session?.id === branch.sessionId) answerBranches.delete(key);
+    } catch (error) {
+      branch.error = classifyRpcError(error).copy;
+    } finally {
+      branch.pending = false;
+      if (!disposed) {
+        if (state.thread.session?.id === sessionId) renderPreservingHandoffFocus();
+        if (created) void loadSessions(true);
       }
     }
   };
@@ -14099,6 +14392,7 @@ export const bootstrapChatRoute = (
             // landing. Read it again after each reply in the open chat.
             if (typeof evt.session_id === 'string' && evt.session_id === state.thread.session?.id) {
               void loadCarriedBrief(evt.session_id);
+              linkedMail.refresh(evt.session_id);
             }
             if (
               typeof evt.turn_id === 'string'
@@ -14475,6 +14769,7 @@ export const bootstrapChatRoute = (
     refresh: () => loadSessions(true),
     openSession: async (sessionId) => { await openSession(sessionId); },
     openPlanLanding,
+    openBranchLanding,
     getRecoveryDraft: () => {
       let active: ChatComposerRecoveryDraft | null;
       if (composerDraft.trim().length === 0 && composerReply === null && composerRecordContext === null && composerAttachments.rows().length === 0) {
@@ -14564,6 +14859,7 @@ export const bootstrapChatRoute = (
       disposed = true;
       activityUndoControls.clear(); planUndoControls.clear();
       promptSchedules.dispose();
+      linkedMail.dispose();
       filePickerAbort?.abort();
       if (recordPicker) { recordPicker.dispose(); routeRoot.removeEventListener?.('click', handleRecordPickerClick); }
       recordPreview?.dispose();

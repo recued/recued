@@ -29,7 +29,9 @@ import { renderResourceReview } from '@recued/contracts';
  *
  *  Spec: D-169 § N.5 #4 / I-11 / I-12 / TR-9. */
 
-import { WRITE_STAYS_IN_RECUED_CLAUSE, askDetailLabel, humanizeAskField } from '@recued/contracts';
+import {
+  TRIGGER_PREAPPROVAL_AI_NOTE, WRITE_STAYS_IN_RECUED_CLAUSE, askDetailLabel, humanizeAskField,
+} from '@recued/contracts';
 
 import { formatClientDateTime } from '../date-time.js';
 
@@ -195,6 +197,8 @@ export const ASK_CARD_OPTION_ATTR = 'data-recued-ask-option';
 /** D-234 § 234.4e — stable hook on the written-reason field; the value is the
  *  `ask_id`, so a test or host can address one card's note box. */
 export const ASK_CARD_NOTE_ATTR = 'data-recued-ask-note';
+/** D-409 slice 2 — stable hook on the "Its AI decides what it writes." line of a held write an AI wrote. */
+export const ASK_CARD_AI_NOTE_ATTR = 'data-recued-ask-ai-note';
 /** D-234 § 234.4f — stable hook on the readable-body disclosure; the value is
  *  the `ask_id`. */
 export const ASK_CARD_BODY_ATTR = 'data-recued-ask-body';
@@ -218,6 +222,9 @@ export const ASK_CARD_PAUSED_OPTION_ATTR = 'data-recued-ask-paused-option';
 /** What "Allow this session" lets happen (`showSessionGrantTerms`); the value
  *  is the `ask_id`. */
 export const ASK_CARD_GRANT_ATTR = 'data-recued-ask-grant';
+/** D-409 — what the ask's standing answers let happen ("Always allow for this trigger", "Always allow (30 days / 100
+ *  uses)"), under the same switch; the value is the `ask_id`. */
+export const ASK_CARD_STANDING_ATTR = 'data-recued-ask-standing';
 /** D-335 slice Z — stable hook on a secret ask's form; the value is the `ask_id`. */
 export const ASK_CARD_SECRET_ATTR = 'data-recued-ask-secret';
 
@@ -368,6 +375,26 @@ export const splitSessionGrantTerms = (
     },
   };
 };
+/** D-409 — what an ask's standing answers let happen: each paragraph right before its question that opens with one of
+ *  the ask's own options' labels in quotes ("“Always allow for this trigger” stops asking about …", "“Always allow (30
+ *  days / 100 uses)” lets …"), once "Allow this session"'s terms are taken off. Only that run of paragraphs, as for
+ *  those terms, so text that only starts the same way anywhere else is not taken. They carry whom it reaches (D-409
+ *  slice 4), which only messages showed before. */
+export const standingOfferTerms = (text: string, labels: readonly string[]): string[] => {
+  const paragraphs = splitSessionGrantTerms(text).text.split(/\r?\n\r?\n/);
+  const question = paragraphs.at(-1)?.trim() ?? '';
+  if (!/^Approve(?: all [^?\n]+)?\?$/.test(question)) return [];
+  const opens = (paragraph: string): boolean =>
+    labels.some((label) => label.trim() !== '' && paragraph.startsWith(`“${label}” `));
+  const terms: string[] = [];
+  for (let at = paragraphs.length - 2; at >= 1; at -= 1) {
+    const paragraph = paragraphs[at]!.trim();
+    if (!opens(paragraph)) break;
+    terms.unshift(paragraph);
+  }
+  return terms;
+};
+
 /** The waiting-age element on an ask card. */
 export const ASK_CARD_AGE_ATTR = 'data-recued-ask-age';
 
@@ -437,6 +464,9 @@ interface ProjectedApprovalAsk {
   /** The ask opens in the owner's words and its ids sit on the `Technical:`
    *  line. False for an older server's first line, which was the ids. */
   ownerWords: boolean;
+  /** D-409 slice 2 — the composer said its AI decides what it writes (a flush-left line before any
+   *  `Reason:`): the card says so above the values. */
+  aiWrites: boolean;
 }
 
 /** The composer's "why it was held" clause — line 2 of a generated ask
@@ -497,6 +527,8 @@ const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null 
   const fields: Array<{ key: string; value: string }> = [];
   let reason: string | null = null;
   let origin: string | null = null;
+  let aiWrites = false;
+  let reasonSeen = false;
   // The notification block groups fields nested under a shared path beneath
   // a value-less header (`metadata:` then its leaves, indented further).
   //
@@ -537,7 +569,13 @@ const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null 
       continue;
     }
     const reasonLine = line.trim().match(/^Reason:\s*(.+)$/i);
-    if (reasonLine !== null) reason = reasonLine[1]!.trim();
+    if (reasonLine !== null) {
+      reason = reasonLine[1]!.trim();
+      reasonSeen = true;
+    }
+    // D-409 slice 2 — claimed only before a `Reason:`, whose text the body carries raw: the composer writes this
+    // line first, so no reason's text can make the card say an AI wrote a call it did not.
+    if (!reasonSeen && line.trim() === TRIGGER_PREAPPROVAL_AI_NOTE) aiWrites = true;
     // D-161 Part B — the composer emits this FLUSH-LEFT so it never reaches the
     // field rule above. Claimed here explicitly rather than left to fall
     // through as ignored prose: a projected card renders only what it projects,
@@ -574,6 +612,7 @@ const projectGeneratedApprovalAsk = (text: string): ProjectedApprovalAsk | null 
     ...identity,
     reason,
     origin,
+    aiWrites,
     fields,
     highlights,
     consequence: askConsequence(text),
@@ -691,6 +730,15 @@ export const renderAskCard = (
         : 'rx-ask-card-consequence';
       consequence.textContent = projected.consequence;
       card.appendChild(consequence);
+    }
+    if (projected.aiWrites) {
+      // D-409 slice 2 (spec §3) — above the values it is about, as `Started by` is: who wrote them changes how a
+      // reviewer reads each one.
+      const note = doc.createElement('p');
+      note.className = 'rx-ask-card-ai-note';
+      note.setAttribute(ASK_CARD_AI_NOTE_ATTR, '');
+      note.textContent = TRIGGER_PREAPPROVAL_AI_NOTE;
+      card.appendChild(note);
     }
 
     const summary = doc.createElement('dl');
@@ -1093,6 +1141,21 @@ export const renderAskCard = (
       grant.appendChild(closing);
     }
     card.appendChild(grant);
+  }
+  // D-409 — and what its "Always allow" answers let happen, whom they reach among it, right above them too.
+  const standing = options.showSessionGrantTerms === true && projected !== null
+    ? standingOfferTerms(model.text, model.options.map((option) => option.label))
+    : [];
+  if (standing.length > 0) {
+    const offers = doc.createElement('div');
+    offers.className = 'rx-ask-card-grant';
+    offers.setAttribute(ASK_CARD_STANDING_ATTR, model.ask_id);
+    for (const paragraph of standing) {
+      const line = doc.createElement('p');
+      line.textContent = paragraph;
+      offers.appendChild(line);
+    }
+    card.appendChild(offers);
   }
   // D-335 slice Z — the secret's own field and button, above the one option (to stop the task).
   if (model.secret_prompt !== undefined) card.appendChild(renderAskSecret(doc, model, handlers.onSecret,
@@ -1791,6 +1854,13 @@ export const ASK_CARD_STYLES = `
 .rx-ask-card-consequence--local {
   color: var(--fg);
 }
+.rx-ask-card-ai-note {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--fg);
+  font-weight: 600;
+}
 .rx-ask-card-grant {
   min-width: 0;
   margin: 10px 0 0;
@@ -1802,6 +1872,7 @@ export const ASK_CARD_STYLES = `
   overflow-wrap: anywhere;
 }
 .rx-ask-card-grant p { margin: 0; }
+.rx-ask-card-grant p + p { margin-top: 6px; }
 .rx-ask-card-grant ul { margin: 6px 0; padding-left: 18px; }
 .rx-ask-card-grant li { margin: 2px 0; }
 .rx-ask-card-summary,

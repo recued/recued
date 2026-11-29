@@ -43,13 +43,13 @@ test('a webhook\'s card grants what its recipe may do without asking, and ends i
   // No end date and no use cap to set (ruling 10): it stays on until it is ended.
   await expect(panel.getByLabel('Uses')).toHaveCount(0);
   await expect(panel.getByLabel('Days')).toHaveCount(0);
-  await expect(panel).toContainText('It stays on until you end it.');
+  await expect(panel).toContainText('It stays on until you turn it off.');
 
   await panel.getByLabel('Times a run').fill('2');
   const allow = panel.getByRole('button', { name: 'Allow without asking' });
   await allow.click();
   await expect(panel).toContainText('Without asking: Save up to 100 daily readings in one transaction, all or none');
-  await expect(panel).toContainText('Up to 2 times a run · not used yet · until you end it');
+  await expect(panel).toContainText('Up to 2 times a run · not used yet · until you turn it off');
   // It covers the only write on offer: nothing is left to allow, and focus waits on the panel.
   await expect(allow).toHaveCount(0);
   await expect(panel).toBeFocused();
@@ -58,12 +58,15 @@ test('a webhook\'s card grants what its recipe may do without asking, and ends i
     writes: ['recued-core.body-signals.daily_metric.batch'], max_per_run: 2,
   }]);
 
-  await panel.getByRole('button', { name: 'End it' }).click();
-  await expect(panel).toContainText('It asks again from now on.');
+  await panel.getByRole('button', { name: 'Turn off Always allow' }).click();
+  // D-409 rulings 13, 14 — it says what it turns off, and that the webhook keeps running the recipe.
+  await expect(panel).toContainText('Its webhook keeps running it. From now on it asks you before these changes.');
   const confirm = panel.locator('[data-recued-trigger-preapproval-confirm]');
   await expect(confirm).toBeFocused();
   await confirm.click();
   await expect(panel).not.toContainText('Without asking:');
+  await expect(panel.locator('[data-recued-trigger-preapproval-note]'))
+    .toHaveText('Always allow is off. Its webhook keeps running it, and asks you before these changes.');
   await expect(panel.getByRole('button', { name: 'Allow without asking' })).toBeVisible();
   expect(await calls(page, 'revokeTriggerPreapproval')).toEqual([{ id: 'tpa_e2e_1' }]);
   expect(errors).toEqual([]);
@@ -113,7 +116,7 @@ test('a schedule\'s page grants what the owner ticks, with their bounds, and say
   await expect(panel.getByLabel('Times a run')).toHaveValue('3');
   await allow.click();
   await expect(panel).toContainText('Without asking: Post a note to the team');
-  await expect(panel).toContainText('Up to 3 times a run · not used yet · until you end it');
+  await expect(panel).toContainText('Up to 3 times a run · not used yet · until you turn it off');
   // The email is still on offer, unticked, and focus stays on the button the owner pressed.
   await expect(panel).toContainText('Also let these happen without asking when this schedule runs it:');
   await expect(panel.getByLabel('Send an email')).not.toBeChecked();
@@ -136,12 +139,12 @@ test('D-402 ruling 5: a schedule\'s page from a server that grants the whole rec
   await expect(panel.locator('[data-recued-trigger-preapproval-write]')).toHaveText(['Post a note to the team', 'Send an email']);
   await expect(panel.getByRole('checkbox')).toHaveCount(0);
   await expect(panel.getByLabel('Times a run')).toHaveCount(0);
-  await expect(panel).toContainText('Every time it runs, until you end it. A change to the recipe asks you again.');
+  await expect(panel).toContainText('Every time it runs, until you turn it off. A change to the recipe asks you again.');
   expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   const allow = panel.getByRole('button', { name: 'Allow without asking' });
   await allow.click();
   await expect(panel).toContainText('Without asking: Post a note to the team; Send an email');
-  await expect(panel).toContainText('Every time it runs · not used yet · until you end it');
+  await expect(panel).toContainText('Every time it runs · not used yet · until you turn it off');
   await expect(allow).toHaveCount(0);
   expect(await calls(page, 'grantTriggerPreapproval')).toEqual([{ trigger: { kind: 'schedule', schedule_id: 'schedule-e2e-1' },
     recipe_id: 'daily-brief', writes: ['*'] }]);
@@ -179,7 +182,7 @@ test('an auto-run\'s page grants what it may do without asking when it runs on i
   await expect(panel).toContainText('Let these happen without asking when it runs on its own:');
   await panel.getByRole('button', { name: 'Allow without asking' }).click();
   await expect(panel).toContainText('Without asking: Add a task');
-  await expect(panel).toContainText('Once a run · not used yet · until you end it');
+  await expect(panel).toContainText('Once a run · not used yet · until you turn it off');
   expect(await calls(page, 'grantTriggerPreapproval')).toEqual([{ trigger: { kind: 'auto_run', dish_id: 'dsh_e2e_timer' },
     recipe_id: 'autorun-live-1', writes: ['work-entity-task-create'], max_per_run: 1 }]);
   expect(errors).toEqual([]);
@@ -227,7 +230,7 @@ test('a form\'s page grants what its intake may do without asking, in the panel\
 
   await panel.getByRole('button', { name: 'Allow without asking' }).click();
   await expect(panel).toContainText('Without asking: Add a task');
-  await expect(panel).toContainText('Once a run · not used yet · until you end it');
+  await expect(panel).toContainText('Once a run · not used yet · until you turn it off');
   expect(await calls(page, 'triggerPreapprovalChoices')).toContainEqual({ trigger: { kind: 'reception', endpoint_id: FORM_ENDPOINT } });
   expect(await calls(page, 'grantTriggerPreapproval')).toEqual([{ trigger: { kind: 'reception', endpoint_id: FORM_ENDPOINT },
     recipe_id: 'intake-book-table', writes: ['work-entity-task-create'], max_per_run: 1 }]);
@@ -264,12 +267,13 @@ test('a scheduled prompt\'s card lists what it may do without asking, and how to
   await page.setViewportSize({ width: 320, height: 900 });
   const errors = await open(page, 'automation=rules&trigger_preapproval=prompt#automation/schedules');
   const card = page.locator('article[data-schedule-id="ps_e2e_morning"]');
-  await expect(card.getByRole('heading', { name: 'Morning bills' })).toBeVisible();
-  await card.getByText(SUMMARY, { exact: true }).click();
+  await expect(card.getByRole('heading', { name: 'Morning bills', level: 3 })).toBeVisible();
+  // D-409 ruling 12 — its "Always allow" is on, so its section opens by itself: no click.
+  await expect(card.locator('details[data-prompt-schedule-preapprovals]')).toHaveJSProperty('open', true);
   const panel = card.locator(PANEL);
   await expect(panel.locator('[data-recued-trigger-preapproval-ai]')).toHaveText('Its AI decides what it writes.');
   await expect(panel).toContainText('Without asking: Add a task');
-  await expect(panel).toContainText('Once a run · used 2 times · until you end it');
+  await expect(panel).toContainText('Once a run · used 2 times · until you turn it off');
   await expect(panel).toContainText('Its other changes still ask you. To stop asking about one, answer “Always allow for this'
     + ' scheduled prompt” on its ask.');
   await expect(panel.getByRole('button', { name: 'Allow without asking' })).toHaveCount(0);
@@ -289,7 +293,7 @@ test('a scheduled prompt\'s card lists what it may do without asking, and how to
   // Still the page's one question and the panel's one read: the new card read nothing.
   expect(await calls(page, 'triggerPreapprovalChoices')).toHaveLength(2);
 
-  await panel.getByRole('button', { name: 'End it' }).click();
+  await panel.getByRole('button', { name: 'Turn off Always allow' }).click();
   await panel.locator('[data-recued-trigger-preapproval-confirm]').click();
   await expect(panel).toContainText('Its changes ask you. To stop asking about one, answer “Always allow for this scheduled prompt”'
     + ' on its ask.');

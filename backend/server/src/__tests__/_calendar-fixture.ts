@@ -48,7 +48,8 @@ export const createCalendarFixtureTable = (
       etag            TEXT,
       resource_version TEXT,
       record_payload  TEXT NOT NULL,
-      prior_payload   TEXT
+      prior_payload   TEXT,
+      kept_ical_uid   TEXT
     );
   `);
 };

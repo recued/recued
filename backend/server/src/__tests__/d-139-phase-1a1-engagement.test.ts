@@ -409,6 +409,26 @@ describe('D-139 P1a.1 — inbound-event ledger (Pass-5 R5.8)', () => {
     const compacted = store.compactInboundEventLedger(now);
     expect(compacted).toBe(1);
   });
+
+  // 2026-11-28 (the owner: "do 1") — the server's hourly retention runs it a batch at a time.
+  it('compacts a batch at a time, oldest first, never inside the replay window', () => {
+    const db = inMemoryDb();
+    const store = createEngagementStore(db);
+    const now = 100 * 60 * 60 * 1000;
+    for (const [key, hoursAgo] of [['a', 90], ['b', 80], ['c', 70], ['d', 30], ['e', 2]] as const) {
+      store.checkAndInsertInboundEvent({ connection_id: 'acme-hubspot', vendor: 'hubspot', idempotency_key: key,
+        delivery_path: 'webhook', observed_at: now - hoursAgo * 60 * 60 * 1000 });
+    }
+    const left = () => (db.prepare('SELECT idempotency_key AS k FROM engagement_inbound_event_ledger ORDER BY observed_at').all() as Array<{ k: string }>).map((r) => r.k);
+    expect(store.compactInboundEventLedger(now, 2)).toBe(2);
+    expect(left()).toEqual(['c', 'd', 'e']);
+    expect(store.compactInboundEventLedger(now, 2)).toBe(2);
+    expect(store.compactInboundEventLedger(now, 2)).toBe(0);
+    // Within its 24 hours, a duplicate is still caught.
+    expect(left()).toEqual(['e']);
+    expect(store.lookupInboundEvent({ connection_id: 'acme-hubspot', vendor: 'hubspot', idempotency_key: 'e' })).toMatchObject({ exists: true });
+    expect(() => store.compactInboundEventLedger(now, 0)).toThrow(/limit/u);
+  });
 });
 
 // ────────────────────────────────────────────────────────────────

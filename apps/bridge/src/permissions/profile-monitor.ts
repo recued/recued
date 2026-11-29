@@ -48,6 +48,8 @@ export interface BridgeCapabilityProfileSnapshot {
   horizontal_scroll?: boolean;
   generated_download_wait?: boolean;
   double_click?: boolean;
+  point_click?: boolean;
+  modified_click?: boolean;
   file_drop?: boolean;
   text_paste?: boolean;
   dom_readiness?: boolean;
@@ -117,6 +119,8 @@ export const buildCapabilityProfile = async (deps: {
   if (s.horizontal_scroll !== undefined) profile.horizontal_scroll = s.horizontal_scroll;
   if (s.generated_download_wait !== undefined) profile.generated_download_wait = s.generated_download_wait;
   if (s.double_click !== undefined) profile.double_click = s.double_click;
+  if (s.point_click !== undefined) profile.point_click = s.point_click;
+  if (s.modified_click !== undefined) profile.modified_click = s.modified_click;
   if (s.file_drop !== undefined) profile.file_drop = s.file_drop;
   if (s.text_paste !== undefined) profile.text_paste = s.text_paste;
   if (s.guarded_links !== undefined) profile.guarded_links = s.guarded_links;

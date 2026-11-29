@@ -1255,6 +1255,8 @@ export interface ChatSession {
   created_at: number;
   last_active_at: number;
   title?: string;
+  /** Saved conversation and answer from which this history was copied. */
+  branch_origin?: ChatBranchOrigin;
   picker_state: { current: ChatPickerTarget };
   model_routing: {
     current: ChatModelRoutingLayer;
@@ -1279,6 +1281,19 @@ export interface ChatSession {
     overridden?: boolean;
   };
   archived: boolean;
+}
+
+export interface ChatBranchOrigin {
+  session_id: string;
+  message_id: string;
+}
+
+export interface ChatSessionBranchRequest extends ChatBranchOrigin {
+  creation_id: string;
+}
+
+export interface ChatSessionBranchResult {
+  session_id: string;
 }
 
 /** § Contract Tightening — chat message storage row. One row per turn
@@ -1805,6 +1820,8 @@ export interface ChatMessage {
    *  record id, with the sender, subject and date the server read when it was sent. The turn read each with
    *  `mail.read` before its first round. Absent when none was picked. */
   mail_refs?: import('./chat-mail-refs.js').ChatMailRef[];
+  /** A linked email reply proposal. The message text is the draft body. */
+  mail_reply_draft?: import('./chat-mail-reply.js').ChatMailReplyDraft;
   /** D-406 (Q4) — the calendar events the owner picked for this message (`chat-calendar-refs.ts`): each named by its
    *  calendar and record id, with the title and start the server read when it was sent. The turn read each before
    *  its first round. Absent when none was picked. */
@@ -1964,6 +1981,7 @@ export type ChatRpcMethod =
   | 'chat.messages.search'
   | 'chat.session.get'
   | 'chat.session.create'
+  | 'chat.session.branch'
   | 'chat.session.rename'
   | 'chat.session.delete'
   | 'chat.session.export'
@@ -2128,6 +2146,7 @@ export const CHAT_RPC_METHODS: ReadonlyArray<ChatRpcMethod> = [
   'chat.messages.search',
   'chat.session.get',
   'chat.session.create',
+  'chat.session.branch',
   'chat.session.rename',
   'chat.session.delete',
   'chat.session.export',
@@ -2444,12 +2463,14 @@ export const isChatSessionChangedField = (
 export type ChatTableName =
   | 'chat_sessions'
   | 'chat_messages'
-  | 'chat_plans';
+  | 'chat_plans'
+  | 'chat_session_branches';
 
 export const CHAT_TABLES: ReadonlyArray<ChatTableName> = [
   'chat_sessions',
   'chat_messages',
   'chat_plans',
+  'chat_session_branches',
 ] as const;
 
 export const CHAT_TABLE_SET: ReadonlySet<ChatTableName> = new Set(CHAT_TABLES);
@@ -2630,6 +2651,7 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
     description: 'Read one exact email body and list its linked attachment file references. Use after mail.search or a work entry; previews may omit withdrawals or conditions. Cite the returned source_url for claims this message supports; received_at_iso is the message date as stored, usually the sender\'s Date header: not proof of receipt or of an agreed work date. Continue with both next_offset and read_version from the previous page; restart at offset 0 if the version changed. Attachment metadata is not attachment content: read relevant files with document.read. Missing metadata is explicitly disclosed.',
     arg_schema: { type: 'object', required: ['slug', 'record_id'], additionalProperties: false,
       properties: { slug: { type: 'string' }, record_id: { type: 'string' }, offset: { type: 'integer', minimum: 0 },
+        resolve_reply_parent: { type: 'boolean', description: 'If the exact message this email answers matters and reply_parent was missing, check its provider for In-Reply-To.' },
         read_version: { type: 'string', description: 'Copy from the previous page. Required when offset is greater than zero.' } } },
     classification: TIER1_CLASSIFICATIONS['mail.read'], topic_tags: TIER1_TOPIC_TAGS['mail.read'],
     concurrency_safe: TIER1_CONCURRENCY_SAFE['mail.read'],
@@ -2667,6 +2689,11 @@ export const TIER1_TOOL_DESCRIPTORS: Readonly<Record<Tier1ToolName, Tier1ToolDes
     arg_schema: {
       type: 'object',
       properties: {
+        linked_thread: {
+          type: 'boolean',
+          enum: [true],
+          description: 'When Chat indicates it has linked mail, list the current messages in its saved mail thread. Combine only with an optional limit.',
+        },
         query: {
           type: 'string',
           description:

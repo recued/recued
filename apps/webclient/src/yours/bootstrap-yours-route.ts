@@ -65,6 +65,7 @@ type Tab = typeof TABS[number];
 const TAB_LABELS: Readonly<Record<Tab, string>> = { assets: 'Assets', pursuits: 'Pursuits', proposals: 'Proposals', occurrences: 'Due', occasions: 'Occasions', episodes: 'Episodes' };
 const continuityScopes = new WeakMap<object, string>(); let nextContinuityScope = 0;
 const YOURS_DESKTOP_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
+const YOURS_DESKTOP_EDITOR_MEDIA = `${YOURS_DESKTOP_MEDIA} and (min-height: 560px)`;
 const ASSET_PREVIEW_ID = 'recued-yours-asset-preview';
 const PURSUIT_PREVIEW_ID = 'recued-yours-pursuit-preview';
 const PROPOSAL_PREVIEW_ID = 'recued-yours-proposal-preview';
@@ -281,12 +282,17 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   let openingTrigger: EditorReturnFocus | undefined;
   const openDisclosures = new Map<string, boolean>();
   let refreshContext: (() => Promise<void>) | undefined;
+  let layoutPursuitProgress: (() => void) | undefined;
   let writerSetup: ReturnType<typeof mountAssetWriterSetup> | undefined; let writerBusy = false;
   let inputAddressFocused = false;
   let refreshingFocus: EditorReturnFocus | undefined;
   const segments = options.segments ?? [];
   const tab: Tab = TABS.includes(segments[0] as Tab) ? segments[0] as Tab : 'assets';
   const selected = segments[0] === 'asset' ? segments[1] : undefined;
+  const assetView = segments[2] === 'view' && ['rules', 'files', 'activity'].includes(segments[3] ?? '') ? segments[3]! : 'overview';
+  const assetOverview = !!selected && assetView === 'overview';
+  const assetRules = !!selected && assetView === 'rules';
+  const desktopAssetDetail = assetOverview || assetRules;
   const selectedOccasion = segments[0] === 'occasions' && segments[1] === 'occasion' ? segments[2] : undefined;
   const selectedEpisode = segments[0] === 'episodes' && segments[1] === 'episode' ? segments[2] : undefined;
   const selectedTrace = segments[0] === 'episodes' && segments[1] === 'trace' ? segments[2] : undefined;
@@ -298,7 +304,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   const occasionList = tab === 'occasions' && !selectedOccasion && !classesView;
   const episodeList = tab === 'episodes' && !selectedEpisode && !selectedTrace && !classesView;
   const queueList = proposalList || dueList || occasionList || episodeList;
-  const desktopMedia = assetList || pursuitList || queueList ? doc.defaultView?.matchMedia?.(YOURS_DESKTOP_MEDIA) : undefined;
+  const desktopMedia = assetList || pursuitList || queueList || desktopAssetDetail
+    ? doc.defaultView?.matchMedia?.(desktopAssetDetail ? YOURS_DESKTOP_EDITOR_MEDIA : YOURS_DESKTOP_MEDIA) : undefined;
   const desktopQueue = () => queueList && !!desktopMedia?.matches;
   const queueCardSelector = episodeList ? '[data-yours-episode]' : occasionList ? '[data-yours-occasion]' : QUEUE_ITEM;
   const queueFilter = () => root.querySelector<HTMLElement>(proposalList ? '[name="proposal-kind"]' : '[name="sphere-filter"]');
@@ -451,14 +458,14 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     const menu = target.menu ? [...root.querySelectorAll<HTMLDetailsElement>('[data-yours-menu]')].find(node => node.dataset.yoursMenu === target.menu && !node.closest('[hidden]')) : undefined;
     const scope = target.scope ? [...root.querySelectorAll<HTMLElement>('[data-yours-focus-scope]')].find(node => node.dataset.yoursFocusScope === target.scope && !node.closest('[hidden]')) : undefined;
     const fallback = action ?? menu?.querySelector<HTMLElement>('summary') ?? asset?.querySelector<HTMLElement>('[data-yours-open-asset]')
-      ?? scope?.querySelector<HTMLElement>('[data-yours-open-asset]') ?? asset?.querySelector<HTMLElement>('[data-yours-preview-asset]')
+      ?? scope?.querySelector<HTMLElement>('[data-yours-open-asset], [data-yours-comparison-reading]') ?? asset?.querySelector<HTMLElement>('[data-yours-preview-asset]')
       ?? pursuit?.querySelector<HTMLElement>('[data-yours-preview-pursuit], [data-yours-asset-name]')
       ?? (pursuitList && target.asset_id ? root.querySelector<HTMLElement>('[name="sphere-filter"]') : null)
       ?? (desktopQueue() && target.queueId ? queueRow(target.queueId) ?? queueFilter() : null)
       ?? (desktopMedia?.matches && target.asset_id ? root.querySelector<HTMLElement>('[name="search"]') : null)
       ?? scope?.querySelector<HTMLElement>('h2,h3') ?? root.querySelector<HTMLElement>('[data-yours-heading]');
     if (fallback?.matches('h2,h3')) fallback.tabIndex = -1;
-    if (desktopMedia?.matches) focusListTarget(fallback); else fallback?.focus();
+    if (desktopMedia?.matches && !desktopAssetDetail) focusListTarget(fallback); else fallback?.focus();
   };
   /** D-407 slice 4 (Q3) — the one calendar occasions put their events in: chosen once, a personal one, or none (every
    *  occasion Recued only). A calendar that dropped an event's private marking says so: private occasions stay out. */
@@ -704,12 +711,29 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     node.addEventListener('submit', event => { event.preventDefault(); clearYoursFieldErrors(node); void save(node).catch(showError); });
     return node;
   };
-  const formActions = (node: HTMLFormElement, label = 'Save', back?: () => void, icon: IconName | null = 'save') => { const actions = el('div', undefined, node); actions.className = 'yours-actions';
+  const formActions = (node: HTMLElement, label = 'Save', back?: () => void, icon: IconName | null = 'save') => { const actions = el('div', undefined, node); actions.className = 'yours-actions';
     actions.dataset.yoursEditorActions = '';
     const alert = root.querySelector<HTMLElement>('[data-yours-error]')!; alert.dataset.yoursFormError = ''; actions.append(alert);
     const save = el('button', undefined, actions); save.type = 'submit'; save.dataset.yoursFocus = 'save'; save.className = 'yours-primary'; setButtonLabel(save, label, icon ?? undefined);
     button(actions, 'Cancel', () => { if (dirty && doc.defaultView?.confirm && !doc.defaultView.confirm('Discard these unsaved changes?')) return; if (back) { back(); return; }
-      editorIntent++; const returnFocus = editorReturnFocus; editor = undefined; dirty = false; editorReturnFocus = undefined; render(); restoreEditorFocus(returnFocus); }); };
+      editorIntent++; const returnFocus = editorReturnFocus; editor = undefined; dirty = false; editorReturnFocus = undefined; render(); restoreEditorFocus(returnFocus); });
+    return actions;
+  };
+  const keepFocusAboveActions = (scope: HTMLElement, actions: HTMLElement) => {
+    const view = doc.defaultView;
+    const media = view?.matchMedia?.(YOURS_DESKTOP_EDITOR_MEDIA);
+    if (!view || !media) return;
+    scope.addEventListener('focusin', event => {
+      const control = event.target;
+      if (!(control instanceof view.HTMLElement) || actions.contains(control) || !media.matches) return;
+      // Let the browser finish its focus scroll before checking the pinned footer.
+      view.requestAnimationFrame(() => {
+        if (doc.activeElement !== control || !media.matches) return;
+        const overlap = control.getBoundingClientRect().bottom + 8 - actions.getBoundingClientRect().top;
+        if (overlap > 0) scrollHost.scrollTop += overlap;
+      });
+    });
+  };
   const field = (node: HTMLFormElement, key: string) => (node.elements.namedItem(key) as HTMLInputElement | null)?.value ?? '';
   const yes = (node: HTMLFormElement, key: string) => (node.elements.namedItem(key) as HTMLInputElement | null)?.checked === true;
   const personChoices = (): Array<[string, string]> => [['', 'Unknown'], ...contacts.map(person => [person.contact_id ?? person.email, person.name ?? person.email] as [string, string])];
@@ -862,7 +886,9 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       valueRow('Header name', APPLE_HEALTH_HEADER, 'header', '');
       valueRow('Token', null, 'token', token ? 'The one in step 1.' : webhook?.keyed ? 'The one you copied when the webhook was made. Lost it? Give this webhook new keys in Connections → Webhooks.' : 'Made with the webhook.');
       valueRow('body_id', asset.id, 'body_id', '');
-      formActions(node, ready ? 'Done' : !webhook ? 'Make the webhook' : !webhook.keyed ? 'Finish the webhook' : 'Let messages in', undefined, null); return;
+      const actions = formActions(node, ready ? 'Done' : !webhook ? 'Make the webhook' : !webhook.keyed ? 'Finish the webhook' : 'Let messages in', undefined, null);
+      keepFocusAboveActions(steps, actions);
+      return;
     }
     if (value.type === 'ask_numbers') {
       // D-339 slices 11 and 13 (§5.6) — the owner chooses what for, what about the person, which readings
@@ -968,7 +994,13 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         if (busy || !bodyChat) return;
         if (!text) { setError('The message is empty.'); paintStatus(); return; }
         if (!source) { setError('Choose a model.'); paintStatus(); return; }
-        busy = true; submit.disabled = true; setButtonLabel(submit, 'Sending…'); paintStatus();
+        const controls = [...node.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>('input,select,textarea,button')]
+          .filter(control => control !== submit && !control.disabled);
+        busy = true; setError('');
+        submit.focus({ preventScroll: true });
+        for (const control of controls) control.disabled = true;
+        submit.setAttribute('aria-disabled', 'true'); submit.setAttribute('aria-busy', 'true');
+        setButtonLabel(submit, 'Sending…'); paintStatus();
         try {
           const conversation = await bodyChat.open({ ...(state.conversation === 'body' && kept ? { session_id: kept.session_id } : {}), title: asset.name, source });
           const about = aboutNow();
@@ -991,14 +1023,23 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           // The approval is kept before the send: what the owner said yes to, whatever the send does next.
           const recorded = await options.change({ action: 'asset.update', id: asset.id, patch });
           if (recorded.failed?.length) throw new Error(recorded.failed.map(item => item.reason).join(' '));
+          if (kept?.session_id !== conversation.session_id && keptConversation?.nextElementSibling) {
+            keptConversation.nextElementSibling.textContent = keptTitle;
+          }
           kept = { session_id: conversation.session_id, sent };
+          // Once recorded, a newly chosen conversation is also the retry's destination.
+          state.conversation = 'body';
           await bodyChat.send({ session_id: conversation.session_id, text, source });
           // Done before Chat opens: the shell asks before leaving a page with work still going.
           editorIntent++; editor = undefined; dirty = false; editorReturnFocus = undefined; busy = false;
           bodyChat.openChat(conversation.session_id);
         } finally {
           busy = false;
-          if (!disposed && submit.isConnected) { setButtonLabel(submit, 'Send'); submit.disabled = !sources.some(row => row.id === state.source) || state.message.trim() === ''; }
+          if (!disposed && submit.isConnected) {
+            for (const control of controls) control.disabled = false;
+            submit.removeAttribute('aria-disabled'); submit.removeAttribute('aria-busy');
+            setButtonLabel(submit, 'Send'); updateDestination(); paintStatus();
+          }
         }
       });
       node.dataset.yoursAskNumbers = '';
@@ -1013,14 +1054,15 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       const typedInto = (input: HTMLInputElement, keep: (text: string) => void) =>
         input.addEventListener('input', () => { keep(input.value); typed = true; update(); });
 
-      const requestBox = el('fieldset', undefined, node); el('legend', 'What for', requestBox);
+      const choices = el('div', undefined, node); choices.className = 'yours-numbers-choices';
+      const requestBox = el('fieldset', undefined, choices); requestBox.className = 'yours-numbers-request'; el('legend', 'What for', requestBox);
       for (const kind of ['explain', 'diet', 'workout', 'other'] as const) {
         radio(requestBox, 'numbers-request', kind, BODY_REQUEST_LABELS[kind], state.request === kind, () => { state.request = kind; update(); });
       }
       const other = label(requestBox, 'What you ask', 'numbers-request-other', state.other);
       typedInto(other, text => { state.other = text; });
 
-      const aboutBox = el('fieldset', undefined, node); el('legend', 'About the person', aboutBox);
+      const aboutBox = el('fieldset', undefined, choices); el('legend', 'About the person', aboutBox);
       el('p', [asks.birth || asks.height || asks.weight || asks.gender
         ? summaryKeeps ? 'What you enter is kept for next time: a weight or height as typed by you, until a reading from a newer day comes, and a birth date or gender on the Body.'
           : 'A birth date or gender you enter is kept on the Body. A weight or height is saved in Records as typed by you, and shows on the Body once its summary is set up.' : '',
@@ -1107,7 +1149,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         }
       }
 
-      const readingsBox = el('fieldset', undefined, node); el('legend', 'Readings', readingsBox);
+      const readingsBox = el('fieldset', undefined, choices); el('legend', 'Readings', readingsBox);
       if (trends.length === 0) el('p', 'No readings yet. The message goes with what you enter about the person.', readingsBox).dataset.yoursNumbersNoReadings = '';
       for (const trend of trends) {
         const box = checked(readingsBox, assetObservationFieldName(trend.field), `numbers-reading-${trend.field}`, state.fields.includes(trend.field));
@@ -1116,35 +1158,44 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           state.fields = trends.map(row => row.field).filter(field => (field === trend.field ? box.checked : state.fields.includes(field))); update();
         });
       }
-      const days = select(node, 'Days', 'numbers-days', BODY_NUMBERS_DAYS.map(count => [String(count), `The last ${String(count)} days`] as [string, string]), String(state.days));
+      const days = select(choices, 'Days', 'numbers-days', BODY_NUMBERS_DAYS.map(count => [String(count), `The last ${String(count)} days`] as [string, string]), String(state.days));
       days.addEventListener('change', () => { state.days = Number(days.value) as BodyNumbersDays; update(); });
-      const lenses = checked(node, 'The usual range and the trend', 'numbers-lenses', state.lenses);
+      const lenses = checked(choices, 'The usual range and the trend', 'numbers-lenses', state.lenses);
       lenses.addEventListener('change', () => { state.lenses = lenses.checked; update(); });
       // No readings, so no days to choose and no lenses to add.
       if (trends.length === 0) for (const control of [days, lenses]) { const host = control.closest('label'); if (host) host.hidden = true; }
 
-      el('h3', 'The message', node);
-      const message = el('textarea', undefined, node); message.name = 'numbers-message'; message.className = 'yours-numbers-message';
+      const review = el('div', undefined, node); review.className = 'yours-numbers-review';
+      el('h3', 'The message', review);
+      const message = el('textarea', undefined, review); message.name = 'numbers-message'; message.className = 'yours-numbers-message';
       message.dataset.yoursNumbersMessage = ''; message.rows = 14; message.setAttribute('aria-label', 'The message'); message.value = state.message;
       message.addEventListener('input', () => { state.message = message.value; state.edited = true; typed = true; update(); });
-      const rewrites = el('small', '', node); rewrites.dataset.yoursNumbersRewrites = '';
-      const startOver = button(node, 'Start over from the choices', () => {
+      const messageNote = el('div', undefined, review); messageNote.className = 'yours-numbers-message-note';
+      const rewrites = el('small', '', messageNote); rewrites.dataset.yoursNumbersRewrites = '';
+      const startOver = button(messageNote, 'Start over from the choices', () => {
         state.edited = false; state.message = generate(); message.value = state.message; update(); message.focus();
       }, 'numbers-start-over');
 
-      const sourceBox = el('fieldset', undefined, node); el('legend', 'Model', sourceBox);
+      const destination = el('div', undefined, review); destination.className = 'yours-numbers-destination';
+      const sourceBox = el('fieldset', undefined, destination); el('legend', 'Model', sourceBox);
       if (sources.length === 0) el('p', 'Chat has no AI model set up yet. Set one up in Settings ▸ AI models, then come back.', sourceBox).dataset.yoursNumbersNoModel = '';
       for (const source of sources) radio(sourceBox, 'numbers-source', source.id, source.label, state.source === source.id, () => { state.source = source.id; update(); });
 
-      const conversationBox = el('fieldset', undefined, node); el('legend', 'Conversation', conversationBox);
+      const conversationBox = el('fieldset', undefined, destination); el('legend', 'Conversation', conversationBox);
+      const keptTitle = 'The one kept for this Body';
+      let keptConversation: HTMLInputElement | undefined;
+      let conversationNote: HTMLElement | undefined;
       if (kept) {
         const last = kept.sent[0] ? ` · last ${new Date(kept.sent[0].at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : '';
-        radio(conversationBox, 'numbers-conversation', 'body', `The one kept for this Body${last}`, state.conversation === 'body', () => { state.conversation = 'body'; update(); });
+        keptConversation = radio(conversationBox, 'numbers-conversation', 'body', keptTitle + last, state.conversation === 'body', () => { state.conversation = 'body'; update(); });
         radio(conversationBox, 'numbers-conversation', 'new', 'A new one, kept for it from now on', state.conversation === 'new', () => { state.conversation = 'new'; update(); });
-      } else el('p', 'Recued keeps one conversation for this Body. This starts it.', conversationBox).className = 'yours-muted';
+      } else {
+        conversationNote = el('p', '', conversationBox); conversationNote.className = 'yours-muted';
+      }
 
-      const goes = el('p', '', node); goes.className = 'yours-muted'; goes.dataset.yoursNumbersGoes = '';
-      formActions(node, 'Send', undefined, null);
+      const footer = el('div', undefined, node); footer.className = 'yours-numbers-footer';
+      const goes = el('p', '', footer); goes.className = 'yours-muted'; goes.dataset.yoursNumbersGoes = '';
+      formActions(footer, 'Send', undefined, null);
       const submit = node.querySelector<HTMLButtonElement>('button[type=submit]')!;
       if (kept && kept.sent.length > 0) {
         const before = el('section', undefined, node); before.dataset.yoursNumbersSent = '';
@@ -1156,6 +1207,15 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
             ...(row.about.length > 0 ? [row.about.map(item => BODY_ABOUT_LABELS[item]).join(', ')] : []), row.source_label].join(' · '), list);
         }
       }
+      const updateDestination = () => {
+        const source = sources.find(row => row.id === state.source);
+        if (keptConversation) keptConversation.checked = state.conversation === 'body';
+        if (conversationNote) conversationNote.textContent = kept ? 'Recued keeps this conversation for the Body.' : 'Recued keeps one conversation for this Body. This starts it.';
+        goes.textContent = source
+          ? `Nothing is sent until you press Send. It goes to ${source.label}, in ${state.conversation === 'new' || !kept ? 'a new conversation kept for this Body' : 'the conversation kept for this Body'}.`
+          : 'Nothing is sent until you press Send.';
+        submit.disabled = busy || !source || state.message.trim() === '';
+      };
       const update = () => {
         if (!state.edited) { state.message = generate(); if (message.value !== state.message) message.value = state.message; }
         // The owner's own words are asked for only when they chose to ask something else.
@@ -1167,13 +1227,9 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const bmi = aboutNow().bmi ?? bodyMassIndex(within(state.height, 30, 260) === undefined ? null : { value: within(state.height, 30, 260)!, unit: 'cm' },
           typedWeight !== undefined ? { value: typedWeight, unit: 'kg' } : weightOnBody ?? null);
         bmiLine.textContent = bmi === undefined ? 'BMI needs a height and a weight.' : `BMI ${trendNumber(bmi)}, worked out from the height and weight`;
-        rewrites.textContent = state.edited ? 'You changed the message, so the choices above no longer rewrite it.' : 'A choice above rewrites the message.';
+        rewrites.textContent = state.edited ? 'Changing a choice keeps your edits.' : 'Choices update the message.';
         startOver.hidden = !state.edited;
-        const source = sources.find(row => row.id === state.source);
-        goes.textContent = source
-          ? `Nothing is sent until you press Send. It goes to ${source.label}, in ${state.conversation === 'new' || !kept ? 'a new conversation kept for this Body' : 'the conversation kept for this Body'}.`
-          : 'Nothing is sent until you press Send.';
-        submit.disabled = busy || !source || state.message.trim() === '';
+        updateDestination();
         // What the owner typed is work to keep; a choice is not.
         dirty = typed;
       };
@@ -1249,6 +1305,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     }
     if (value.type === 'asset') {
       const simpleCreation = !value.asset && !value.proposal;
+      const savedEdit = !!value.asset && !value.proposal && !value.correction;
       const creationKey = value.asset || value.proposal ? undefined : value.creation_key ??= `yours:${globalThis.crypto.randomUUID()}`;
       // P38 — a part edits only its own values; what it inherits stays live, so an
       // inherited place, address or audience is shown but never saved as its own.
@@ -1258,6 +1315,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         ...(inherited.anchors ? { anchors: value.asset.anchors.filter(anchor => anchor.kind !== 'place') } : {}) }
         : (value.proposal?.payload.asset as Partial<Asset> | undefined) ?? (value.class_id ? { class_id: value.class_id } : {});
       const parentName = own.belongs_to ? snapshot?.related_assets.find(row => row.id === own.belongs_to)?.name ?? 'the asset it belongs to' : '';
+      const ownPlacement = value.asset ? snapshot?.sphere_placements.find(item => item.ref.id === value.asset!.id) : undefined;
+      const initialSphere = (ownPlacement?.pinned ? ownPlacement.sphere : own.sphere_override) ?? null;
       let chosenClass = own.class_id ?? ''; const dates = { ...own.dates }; let initialAudience = '';
       let showNationality = true;
       // The built-in visa class, or a pack's (`travel_visa`).
@@ -1283,8 +1342,10 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const chosenPassport = visaClass() ? passportPicker?.read(false) : undefined;
         const passportLink = chosenPassport === undefined ? {} : chosenPassport ? chosenPassport === own.belongs_to ? {} : { belongs_to: chosenPassport }
           : passportParent ? { belongs_to: null } : {};
+        const sphere = field(node, 'sphere') as Asset['sphere_override'] || null;
+        const sphereChanged = sphere !== initialSphere;
         const patch: AssetPatch = { name: field(node, 'name').trim(), status: field(node, 'status') as Asset['status'],
-          holder_contact: field(node, 'holder') || null, sphere_override: field(node, 'sphere') as Asset['sphere_override'] || null,
+          holder_contact: field(node, 'holder') || null, ...(!savedEdit || sphereChanged ? { sphere_override: sphere } : {}),
           // Empty is the class default on a new asset, or the parent's on a part. An
           // audience left as the form first showed it is not a choice: an unset one
           // shows as "Only me", and saving that would pin it.
@@ -1306,7 +1367,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           if (value.asset) {
             if (patch.class_id && patch.class_id !== value.asset.class_id) await options.change({ action: 'class.apply', asset_id: value.asset.id, class_id: patch.class_id });
             const result = await options.change({ action: 'asset.update', id: value.asset.id, patch: changedAssetPatch(patch, own), confirm_retirement: !!retirement });
-            await options.change({ action: 'sphere.item', ref: { collection: 'asset', id: value.asset.id }, sphere: patch.sphere_override ?? null });
+            if (sphereChanged) await options.change({ action: 'sphere.item', ref: { collection: 'asset', id: value.asset.id }, sphere });
             return result;
           }
           return options.change({ action: 'asset.create', input: { ...patch, name: patch.name!, idempotency_key: creationKey }, ...(patch.class_id ? { class_id: patch.class_id } : {}) });
@@ -1316,14 +1377,21 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       if (value.returnToChat && !value.asset && !value.proposal) {
         const back = link(node, 'Back to chat', serializeChatAnswerAddress(value.returnToChat)); back.dataset.yoursBackToChat = '';
       }
-      label(node, 'Name', 'name', own.name ?? '').required = true;
+      if (simpleCreation) node.dataset.yoursAssetCreate = '';
+      if (savedEdit) node.dataset.yoursAssetEdit = '';
+      const assetGroup = (className: string, parent: HTMLElement, savedParent = parent) => {
+        if (!savedEdit && !simpleCreation) return parent;
+        const group = el('div', undefined, savedEdit ? savedParent : parent); group.className = className; return group;
+      };
+      const identity = assetGroup('yours-asset-edit-identity', node);
+      label(identity, 'Name', 'name', own.name ?? '').required = true;
       // D-342 — a pursuit is added on the Pursuits tab, so this form offers its type only to one.
-      const classChoice = select(node, simpleCreation ? 'Type (optional)' : 'Class', 'class', [['', simpleCreation ? 'Choose later' : 'Unclassified'],
+      const classChoice = select(identity, simpleCreation ? 'Type (optional)' : 'Class', 'class', [['', simpleCreation ? 'Choose later' : 'Unclassified'],
         ...(snapshot?.classes.filter(preset => preset.id !== PURSUIT_CLASS_ID || chosenClass === PURSUIT_CLASS_ID).map(preset => [preset.id, preset.name] as [string, string]) ?? [])], chosenClass);
-      const typeHint = simpleCreation ? el('p', undefined, node) : null;
+      const typeHint = simpleCreation ? el('p', undefined, identity) : null;
       if (typeHint) typeHint.className = 'yours-muted';
-      const requiredDetails = simpleCreation ? el('div', undefined, node) : null;
-      let detailsHost: HTMLElement = node;
+      const requiredDetails = simpleCreation ? assetGroup('yours-asset-create-holder', identity) : null;
+      let detailsHost: HTMLElement = identity;
       if (simpleCreation) {
         const more = el('details', undefined, node); more.dataset.yoursAssetMore = '';
         moreDetails = more;
@@ -1346,13 +1414,15 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         el('summary', 'More details (optional)', more);
         detailsHost = el('div', undefined, more); detailsHost.className = 'yours-asset-details';
       }
-      select(detailsHost, 'Status', 'status', ASSET_STATUSES.map(status => [status, ASSET_STATUS_WORDS[status]] as [string, string]), own.status ?? 'active');
+      const statusFields = simpleCreation ? assetGroup('yours-asset-create-status', detailsHost) : detailsHost;
+      select(statusFields, 'Status', 'status', ASSET_STATUSES.map(status => [status, ASSET_STATUS_WORDS[status]] as [string, string]), own.status ?? 'active');
       const holderChoices = personChoices(); if (own.holder_contact && !holderChoices.some(([id]) => id === own.holder_contact)) holderChoices.push([own.holder_contact, holderName(own.holder_contact)]);
-      const holder = select(detailsHost, 'Holder', 'holder', holderChoices, own.holder_contact);
-      const nationalityHost = el('div', undefined, detailsHost);
+      const holder = select(statusFields, 'Holder', 'holder', holderChoices, own.holder_contact);
+      const nationalityHost = el('div', undefined, statusFields);
       const nationality = mountCountryChoice(nationalityHost, 'Passport nationality (optional)', 'nationality', typeof own.settings?.nationality === 'string' ? own.settings.nationality : '', () => { dirty = true; });
       // Which country the visa lets its holder into. Nothing checks it; an AI you connect reads it.
-      const visaHost = el('div', undefined, detailsHost);
+      const visaHost = el('div', undefined, statusFields);
+      if (savedEdit) visaHost.className = 'yours-asset-edit-visa';
       const visaCountry = mountCountryChoice(visaHost, 'Visa valid for', 'valid_for', typeof own.settings?.valid_for === 'string' ? own.settings.valid_for : '', () => { dirty = true; });
       passportPicker = assetPicker(visaHost, 'visa-passport', 'Tied to passport', passportParent,
         candidate => isPassport(candidate) && candidate.id !== value.asset?.id && ['live', 'stale_unreachable'].includes(candidate.sync_state));
@@ -1363,7 +1433,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         ? own.belongs_to ? ['', `Same as ${parentName}${inherited.audience ? ` (${audienceName(value.asset.audience)})` : ''}`] : null
         : ['', `Class default (${classAudience()})`];
       initialAudience = own.audience ?? (audienceDefault ? '' : 'owner');
-      const audience = select(detailsHost, 'Who sees its reminders', 'audience', [...(audienceDefault ? [audienceDefault] : []), ['owner', 'Only me'], ['household', 'Me and my household']], initialAudience);
+      const reminders = assetGroup('yours-asset-edit-sharing', statusFields);
+      const audience = select(reminders, 'Who sees its reminders', 'audience', [...(audienceDefault ? [audienceDefault] : []), ['owner', 'Only me'], ['household', 'Me and my household']], initialAudience);
       // What the choice resolves to: its own, else a part's parent's (inherited now, or
       // read from the parent when the part has its own), else a new asset's class's.
       const effectiveAudience = () => audience.value || (value.asset
@@ -1372,7 +1443,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       // §15.7 amendment — a shared asset's reminders go somewhere the owner set up in
       // Settings. Say where, or that nothing takes them yet, so the choice is not a
       // word with nothing behind it. Only an enrolled destination counts, as sending does.
-      const audienceHint = el('p', undefined, detailsHost); audienceHint.dataset.yoursAudienceHint = '';
+      const audienceHint = el('p', undefined, reminders); audienceHint.dataset.yoursAudienceHint = '';
       const updateAudienceHint = () => {
         const household = snapshot?.household; audienceHint.replaceChildren();
         audienceHint.hidden = !household || effectiveAudience() !== 'household'; if (!household || audienceHint.hidden) return;
@@ -1384,10 +1455,11 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         audienceHint.textContent = 'No household group is set up yet, so its reminders reach only you for now. ';
         link(audienceHint, 'Set up household reminders', '#settings/notifications');
       };
-      const ownPlacement = value.asset ? snapshot?.sphere_placements.find(item => item.ref.id === value.asset!.id) : undefined;
-      select(detailsHost, 'Sphere', 'sphere', [['', 'Use source placement'], ['personal', 'Personal'], ['professional', 'Professional']], ownPlacement?.pinned ? ownPlacement.sphere : own.sphere_override ?? '');
-      el('p', 'Changing the sphere can change which AI contracts may read this item.', detailsHost);
-      const dateHost = el('fieldset', undefined, detailsHost); el('legend', 'Dates', dateHost);
+      const placement = assetGroup('yours-asset-edit-sharing', statusFields);
+      select(placement, 'Sphere', 'sphere', [['', 'Use source placement'], ['personal', 'Personal'], ['professional', 'Professional']], initialSphere ?? '');
+      el('p', 'Changing the sphere can change which AI contracts may read this item.', placement);
+      const record = assetGroup('yours-asset-edit-record', detailsHost, node);
+      const dateHost = el('fieldset', undefined, record); el('legend', 'Dates', dateHost);
       const fillDates = () => { dateHost.querySelectorAll('label').forEach(label => label.remove()); const preset = snapshot?.classes.find(preset => preset.id === chosenClass);
         for (const name of new Set([...Object.keys(preset?.fields.dates ?? {}), ...Object.keys(dates)])) {
           const input = label(dateHost, name.replaceAll('_', ' '), `date-${name}`, dates[name] ?? '', 'date'); input.dataset.dateField = name; input.addEventListener('input', () => { dates[name] = input.value || null; });
@@ -1408,7 +1480,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           holder.required = ['passport', 'id_card', 'visa', 'driving_licence'].includes(chosenClass) || preset?.fields.settings.holder_required === true;
           requiredDetails.hidden = !holder.required;
           if (holder.required) requiredDetails.append(holder.parentElement!);
-          else detailsHost.insertBefore(holder.parentElement!, nationalityHost);
+          else statusFields.insertBefore(holder.parentElement!, nationalityHost);
           showNationality = chosenClass === 'passport' || preset?.fields.settings.travel_document === true;
           nationalityHost.hidden = !showNationality;
         }
@@ -1416,21 +1488,26 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         updateTypeHint();
       };
       classChoice.addEventListener('change', updateType); audience.addEventListener('change', updateTypeHint); updateType();
-      const newDate = label(detailsHost, 'Add a date field (for example last_tuned_on)', 'new-date');
-      button(detailsHost, 'Add date field', () => { if (!/^[a-z][a-z0-9_]{0,63}$/u.test(newDate.value)) throw new Error('Use a field name such as last_tuned_on'); dates[newDate.value] ??= null; fillDates(); dirty = true; });
+      const dateEntry = assetGroup('yours-asset-edit-date-entry', record);
+      const newDate = label(dateEntry, 'Add a date field (for example last_tuned_on)', 'new-date');
+      button(dateEntry, 'Add date field', () => { if (!/^[a-z][a-z0-9_]{0,63}$/u.test(newDate.value)) throw new Error('Use a field name such as last_tuned_on'); dates[newDate.value] ??= null; fillDates(); dirty = true; });
+      const identifiers = assetGroup('yours-asset-edit-identifiers', record);
       for (const [key, title] of [['document_number', 'Document number'], ['serial_number', 'Serial number'], ['exact_address', 'Exact address']] as const) {
-        const input = label(detailsHost, title, key, own[key] ?? ''); const hint = el('small', ASSET_IDENTIFYING_FIELD_NOTE, input.parentElement!); hint.className = 'yours-muted';
+        const input = label(identifiers, title, key, own[key] ?? ''); const hint = el('small', ASSET_IDENTIFYING_FIELD_NOTE, input.parentElement!); hint.className = 'yours-muted';
         hint.id = `yours-${key}-hint`; input.setAttribute('aria-describedby', hint.id);
         if (key === 'exact_address' && inherited.exact_address && value.asset?.exact_address) {
           input.placeholder = value.asset.exact_address; hint.textContent = `Empty uses ${parentName}’s address. ${ASSET_IDENTIFYING_FIELD_NOTE}`;
         }
       }
+      const extraFacts = assetGroup('yours-asset-edit-facts', detailsHost, node);
       if (inherited.anchors && value.asset) {
         const places = value.asset.anchors.flatMap(anchor => anchor.kind === 'place' ? [anchor.name ?? anchor.address ?? 'a place'] : []);
-        el('p', `Place: ${places.join(', ')}, from ${parentName}. Add a place below to give this one its own.`, detailsHost).className = 'yours-muted';
+        el('p', `Place: ${places.join(', ')}, from ${parentName}. Add a place below to give this one its own.`, extraFacts).className = 'yours-muted';
       }
-      facts = mountAssetFactsEditor(detailsHost, own, () => { dirty = true; });
-      formActions(node, value.proposal ? 'Accept' : 'Save'); return;
+      facts = mountAssetFactsEditor(extraFacts, own, () => { dirty = true; });
+      const actions = formActions(node, value.proposal ? 'Accept' : 'Save');
+      if (simpleCreation) keepFocusAboveActions(node, actions);
+      return;
     }
     if (value.type === 'date') {
       const node = form(`Record a date for ${value.asset.name}`, async node => {
@@ -1505,7 +1582,8 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         }
         await change({ action: 'asset.update', id: value.asset.id, patch });
       });
-      if (editorReturnFocus) el('p', `For ${value.asset.name}`, node);
+      node.dataset.yoursObservationEditor = value.type;
+      if (editorReturnFocus) el('p', `For ${value.asset.name}`, node).className = 'yours-observation-asset';
       fields = mountAssetObservationEditor(node, value.asset, value.type, () => { dirty = true; }, value.field,
         bodyMeasure ? { measured: { units: BODY_MEASUREMENT_UNITS, words: BODY_MEASUREMENT_PRIORITY_WORDS } } : {});
       formActions(node, value.type === 'reading' ? 'Save reading' : 'Save condition'); return;
@@ -1522,6 +1600,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           ...(value.proposal.kind === 'schedule' ? { rule_id: rule.id, schedule: rule.schedule } : { rule: { ...rule, enabled: false, pinned: false } }) } });
         else await change({ action: 'rule.save', asset_id: value.asset.id, rule, confirm_floor_mute: !!stopsFloor });
       });
+      if (!value.classPreset && !value.proposal) node.dataset.yoursAssetRuleEditor = '';
       fields = mountAssetRuleEditor(node, value.asset, own, () => { dirty = true; }, {
         classPreset: !!value.classPreset, proposal: !!value.proposal, scheduleOnly: value.proposal?.kind === 'schedule', initialField: value.initialField });
       formActions(node, value.classPreset ? 'Keep rule in draft' : value.proposal ? 'Save proposal' : 'Save', value.classPreset ? () => {
@@ -1597,22 +1676,25 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const confirmFloor = !!own?.rules.some(rule => rule.consequence === 'floor' && rule.enabled && !rule.muted) && occasion.muted;
         if (confirmFloor && doc.defaultView?.confirm && !doc.defaultView.confirm('Confirm stopping this safety, legal or travel clock?')) return;
         await change(value.proposal ? { action: 'proposal.edit', id: value.proposal.id, payload: { ...value.proposal.payload, occasion } } : { action: 'occasion.save', occasion, confirm_floor_mute: confirmFloor }); });
-      label(node, 'Name', 'title', own?.title ?? '');
-      const repeat = !own?.source ? select(node, 'Repeat', 'repeat', [['yearly', 'Every year'], ['once', 'One time'],
+      node.dataset.yoursOccasionEditor = '';
+      const schedule = el('div', undefined, node); schedule.className = 'yours-occasion-editor-schedule';
+      const details = el('div', undefined, node); details.className = 'yours-occasion-editor-details';
+      label(schedule, 'Name', 'title', own?.title ?? '');
+      const repeat = !own?.source ? select(schedule, 'Repeat', 'repeat', [['yearly', 'Every year'], ['once', 'One time'],
         // D-407 slice 2 — offered only by a server that keeps it (`occasion_next`).
         ...(snapshot?.occasion_next === true || own?.after_each === true ? [['after_each', 'When the last one says'] as [string, string]] : [])],
         own?.after_each === true ? 'after_each' : own?.source_next_on !== undefined ? 'once' : 'yearly') : null;
-      const annual = label(node, 'Annual date (MM-DD)', 'month-day', own?.month_day ?? '');
-      const date = !own?.source ? label(node, 'Date', 'date', own?.source_next_on ?? '', 'date') : null;
+      const annual = label(schedule, 'Annual date (MM-DD)', 'month-day', own?.month_day ?? '');
+      const date = !own?.source ? label(schedule, 'Date', 'date', own?.source_next_on ?? '', 'date') : null;
       // D-407 slice 2 (Q2) — a time beside the date, optional; with none it is a day.
-      if (!own?.source && snapshot?.occasion_next === true) label(node, 'Time (optional)', 'time', own?.time ?? '', 'time');
+      if (!own?.source && snapshot?.occasion_next === true) label(schedule, 'Time (optional)', 'time', own?.time ?? '', 'time');
       // D-407 — an alert before the time, from the occasion itself (never a separate reminder); a server that sends it.
       if (!own?.source && snapshot?.occasion_alert === true) {
         const kept = own?.alert_minutes;
         const option = (minutes: number): [string, string] => { const words = occasionAlertWords(minutes); return [String(minutes), `${words[0]!.toUpperCase()}${words.slice(1)}`]; };
         const choices: Array<[string, string]> = [['', 'No alert'], ...OCCASION_ALERT_CHOICES.map(option)];
         if (kept !== undefined && !OCCASION_ALERT_CHOICES.includes(kept)) choices.push(option(kept));
-        select(node, 'Alert', 'alert', choices, kept !== undefined ? String(kept) : '');
+        select(schedule, 'Alert', 'alert', choices, kept !== undefined ? String(kept) : '');
       }
       const showDate = () => {
         const once = repeat?.value === 'once' || repeat?.value === 'after_each';
@@ -1622,12 +1704,13 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       repeat?.addEventListener('change', showDate); showDate();
       const choices = personChoices();
       if (own?.people[0] && !choices.some(([id]) => id === own.people[0])) choices.push([own.people[0], holderName(own.people[0])]);
-      const person = select(node, 'Person', 'person', choices, own?.people[0]);
+      const person = select(details, 'Person', 'person', choices, own?.people[0]);
       if (snapshot?.occasion_privacy === true) {
         // D-407 slice 3 (Q4) — Private or Shown by name, each said under the box. It starts as the rule says (a
         // person in it is private); on a new occasion it follows the person chosen until the owner sets it.
-        const box = checked(node, 'Private', 'private', occasionIsPrivate(own ?? { people: [] }));
-        const words = el('p', '', node); words.setAttribute(YOURS_OCCASION_PRIVACY_ATTR, '');
+        const privacy = el('div', undefined, details); privacy.className = 'yours-occasion-editor-option';
+        const box = checked(privacy, 'Private', 'private', occasionIsPrivate(own ?? { people: [] }));
+        const words = el('p', '', privacy); words.setAttribute(YOURS_OCCASION_PRIVACY_ATTR, '');
         const say = () => { words.textContent = box.checked ? OCCASION_PRIVATE_WORDS : OCCASION_SHOWN_WORDS; };
         let set = false; box.addEventListener('change', () => { set = true; say(); });
         if (!own) person.addEventListener('change', () => { if (!set) { box.checked = occasionIsPrivate({ people: person.value ? [person.value] : [] }); say(); } });
@@ -1636,14 +1719,17 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       // D-407 slice 4 (Q4, U4) — In my calendar, beside Private as the owner paired them, ticked to start for a new occasion; each state says what it does.
       const occasionCalendar = snapshot?.settings.occasion_calendar ?? null;
       if (!own?.source && snapshot?.occasion_calendar_events === true && occasionCalendar) {
-        const box = checked(node, 'In my calendar', 'in_calendar', own ? own.in_calendar === true : true);
-        const words = el('p', '', node); words.setAttribute(YOURS_OCCASION_IN_CALENDAR_ATTR, '');
+        const calendar = el('div', undefined, details); calendar.className = 'yours-occasion-editor-option';
+        const box = checked(calendar, 'In my calendar', 'in_calendar', own ? own.in_calendar === true : true);
+        const words = el('p', '', calendar); words.setAttribute(YOURS_OCCASION_IN_CALENDAR_ATTR, '');
         const say = () => { words.textContent = box.checked
           ? `Its event goes in ${occasionCalendar.name}, private when this occasion is, with its alert.`
           : 'Recued only: no entry in your phone\'s calendar. Reminders come from Recued.'; };
         box.addEventListener('change', say); say();
       }
-      checked(node, 'Muted', 'muted', own?.muted ?? false); formActions(node); return;
+      checked(details, 'Muted', 'muted', own?.muted ?? false);
+      keepFocusAboveActions(node, formActions(node));
+      return;
     }
     if (value.type === 'occasion_rule') {
       const own = value.rule;
@@ -1720,8 +1806,17 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       subjects: own?.subjects ?? [], evidence: own?.evidence ?? [], sensitive: own?.sensitive ?? [], basis: 'declared', storage_reason: 'owner_record', notes: field(node, 'notes') };
       episode.sphere = field(node, 'episode-sphere') as 'personal' | 'professional' || undefined;
       await change(value.correction ? { action: 'proposal.dismiss', id: value.correction.id, code: 'wrong', episode_correction: episode } : { action: 'episode.save', episode }); });
-    label(node, 'What happened', 'title', own?.title ?? ''); label(node, 'From', 'from', own ? localDateTime(own.when.from) : '', 'datetime-local'); label(node, 'To', 'to', own ? localDateTime(own.when.to) : '', 'datetime-local');
-    label(node, 'Place', 'place', own?.where?.name ?? ''); select(node, 'With', 'person', personChoices(), own?.people[0]); select(node, 'Sphere', 'episode-sphere', [['', 'Unsorted'], ['personal', 'Personal'], ['professional', 'Work']], own?.sphere); label(node, 'Notes', 'notes', own?.notes ?? ''); formActions(node);
+    node.dataset.yoursEpisodeEditor = '';
+    label(node, 'What happened', 'title', own?.title ?? '');
+    const timing = el('div', undefined, node); timing.className = 'yours-episode-editor-timing';
+    label(timing, 'From', 'from', own ? localDateTime(own.when.from) : '', 'datetime-local');
+    label(timing, 'To', 'to', own ? localDateTime(own.when.to) : '', 'datetime-local');
+    const details = el('div', undefined, node); details.className = 'yours-episode-editor-details';
+    label(details, 'Place', 'place', own?.where?.name ?? '');
+    select(details, 'With', 'person', personChoices(), own?.people[0]);
+    select(details, 'Sphere', 'episode-sphere', [['', 'Unsorted'], ['personal', 'Personal'], ['professional', 'Work']], own?.sphere);
+    label(node, 'Notes', 'notes', own?.notes ?? '');
+    keepFocusAboveActions(node, formActions(node));
   };
   type Occurrence = YoursSnapshot['occurrences'][number];
   const occurrenceRef = (item: Occurrence): import('@recued/contracts').SituationRef => item.commitment
@@ -1839,11 +1934,12 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     if (episode.notes) el('p', episode.notes, item);
     renderEvidence(item, here ? episode.evidence.filter(ref => ref.collection !== here.collection || ref.id !== here.id) : episode.evidence);
   };
-  const renderCitedEpisode = (parent: HTMLElement, episode: Episode, here?: SituationRef) => {
+  const renderCitedEpisode = (parent: HTMLElement, episode: Episode, here?: SituationRef, groupActions = false) => {
     const item = card(parent, episode.title, { collection: 'episode', id: episode.id }); item.dataset.yoursCitedEpisode = episode.id;
     renderEpisodeSummary(item, episode, here);
-    button(item, 'Correct', () => open({ type: 'episode', episode }), `correct-${episode.id}`);
-    button(item, 'Hide', () => change({ action: 'episode.hide', id: episode.id }), `hide-${episode.id}`);
+    const actions = groupActions ? yoursActions(item) : item;
+    button(actions, 'Correct', () => open({ type: 'episode', episode }), `correct-${episode.id}`);
+    button(actions, 'Hide', () => change({ action: 'episode.hide', id: episode.id }), `hide-${episode.id}`);
   };
   const renderProposal = (parent: HTMLElement, proposal: ProactiveProposal, closePreview?: () => void) => {
     const item = card(parent, proposal.title, proposal.subject ?? proposal.sources[0], ['proposal', proposal.id]);
@@ -2491,6 +2587,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
     }
     typing = false;
     refreshContext = undefined;
+    layoutPursuitProgress = undefined;
     assetPickers.splice(0).forEach(picker => picker.destroy());
     navigationDisposers.splice(0).forEach(dispose => dispose());
     const active = doc.activeElement as HTMLElement | null;
@@ -2604,7 +2701,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       const metadata = el('div', undefined, assetHeader.text); metadata.className = 'yours-asset-identity';
       if (asset.holder_contact) el('p', `Held by ${holderName(asset.holder_contact)}`, metadata).setAttribute('data-yours-holder', '');
       placementChip(metadata, { collection: 'asset', id: asset.id });
-      const view = segments[2] === 'view' && ['rules', 'files', 'activity'].includes(segments[3] ?? '') ? segments[3]! : 'overview';
+      const view = assetView;
       const localNavigation = yoursNavigation(content, 'Asset'); navigationDisposers.push(localNavigation.dispose); const localNav = localNavigation.nav; localNav.setAttribute('aria-label', 'Asset sections');
       for (const key of ['overview', 'rules', 'files', 'activity']) {
         const tab = link(localNav, key[0]!.toUpperCase() + key.slice(1), `#yours/asset/${encodeURIComponent(asset.id)}${key === 'overview' ? '' : `/view/${key}`}`);
@@ -2613,9 +2710,21 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       const panels = Object.fromEntries(['overview', 'rules', 'files', 'activity'].map(key => {
         const panel = el('div', undefined, content); panel.className = 'yours-content'; panel.dataset.yoursAssetPanel = key; panel.hidden = key !== view; return [key, panel];
       })) as Record<'overview' | 'rules' | 'files' | 'activity', HTMLDivElement>;
+      const overviewWorkspace = assetOverview && !pursuitPage && desktopMedia?.matches ? el('div', undefined, panels.overview) : undefined;
+      const overviewMain = overviewWorkspace ? el('div', undefined, overviewWorkspace) : panels.overview;
+      const overviewSide = overviewWorkspace ? el('aside', undefined, overviewWorkspace) : panels.overview;
+      if (overviewWorkspace) {
+        overviewWorkspace.dataset.yoursAssetOverviewWorkspace = '';
+        overviewMain.className = overviewSide.className = 'yours-content';
+        overviewSide.dataset.yoursAssetOverviewSide = '';
+        overviewSide.setAttribute('aria-label', 'Attention and comparisons');
+      }
+      const pursuitWorkspace = pursuitPage && assetOverview ? el('div', undefined, panels.overview) : undefined;
+      if (pursuitWorkspace) pursuitWorkspace.dataset.yoursPursuitOverview = '';
+      const pursuitAbout = pursuitPage ? section(pursuitWorkspace ?? panels.overview, 'Pursuit') : undefined;
       // D-342 — the pursuit in its owner's words; its Facts list below leaves these out.
-      if (pursuitPage) {
-        const about = section(panels.overview, 'Pursuit'); about.dataset.yoursPursuitFacts = '';
+      if (pursuitAbout) {
+        const about = pursuitAbout; about.dataset.yoursPursuitFacts = '';
         // D-339 slice 15 — a goal on a Body: where it stands, from the Body's reading.
         const goalProgress = snapshot.goal_progress?.find(row => row.pursuit_id === asset.id);
         const rows: Array<[string, string, string?]> = [...pursuitFacts(asset, 'page', goalProgress), ...(pursuitActive(asset) ? [] : [['Ended', pursuitEndingWords(asset)] as [string, string]])];
@@ -2642,15 +2751,16 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       // the latest first, each to correct or hide as an occasion's history is. A server older than
       // the slice sends a pursuit's page no history of its own (no `pursuit_activity`), so none shows.
       if (pursuitPage && snapshot.pursuit_activity) {
-        const history = section(panels.overview, 'History'); history.dataset.yoursPursuitHistory = '';
+        const history = section(pursuitWorkspace ?? panels.overview, 'History'); history.dataset.yoursPursuitHistory = '';
+        if (pursuitWorkspace) history.setAttribute('aria-label', 'History');
         const activity = snapshot.pursuit_activity[asset.id];
         if (activity) el('p', `Last worked on ${yoursCalendarDate(activity.last_on)}${activity.days_30 > 0
           ? ` · ${activity.days_30 === 1 ? '1 day' : `${activity.days_30} days`} in the last 30` : ''}`, history).className = 'yours-muted';
         // The server lists a pursuit's page the episodes that cite it.
-        for (const episode of snapshot.episodes) renderCitedEpisode(history, episode, { collection: 'asset', id: asset.id });
+        for (const episode of snapshot.episodes) renderCitedEpisode(history, episode, { collection: 'asset', id: asset.id }, !!pursuitWorkspace);
         if (!snapshot.episodes.length) el('p', 'Nothing recorded yet. What you tell Close the day about it is kept here.', history).className = 'yours-muted';
       }
-      const openItems = section(panels.overview, 'Needs attention');
+      const openItems = section(overviewSide, 'Needs attention');
       const attention = yoursDisclosure(openItems, 'Open items'); attention.className = 'yours-attention'; attention.dataset.yoursDisclosure = `attention:${asset.id}`;
       const dueDates = snapshot.occurrences.map(item => item.due_on).filter((on): on is string => !!on && isAssetDate(on)).sort();
       const now = new Date(); const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -2670,7 +2780,10 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         el('p', `To close one with proof, forward the email that shows it was done to ${snapshot.proof_addresses.join(' or ')} from that same mailbox, then accept the proposal it makes here.`, attentionBody)
           .setAttribute('data-yours-proof-addresses', '');
       }
-      const rules = section(panels.rules, 'Rules'); button(sectionActions(rules), 'Add rule', () => open({ type: 'rule', asset })).className = 'yours-primary';
+      const rulesWorkspace = assetRules && !pursuitPage && desktopMedia?.matches ? el('div', undefined, panels.rules) : undefined;
+      if (rulesWorkspace) rulesWorkspace.dataset.yoursAssetRulesWorkspace = '';
+      const assetWriters = (snapshot.observation_bindings ?? []).filter(binding => binding.asset_id === asset.id);
+      const rules = section(rulesWorkspace ?? panels.rules, 'Rules'); button(sectionActions(rules), 'Add rule', () => open({ type: 'rule', asset })).className = 'yours-primary';
       if (!asset.rules.length) yoursEmpty(rules, 'No rules yet. Add one when a fact needs a reminder or an action.');
       for (const rule of asset.rules) {
         const item = card(rules, rule.title, undefined, ['rule', asset.id, rule.id]);
@@ -2681,7 +2794,9 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         item.tabIndex = -1; item.dataset.yoursFocus = JSON.stringify(['source', 'rule', rule.id]);
         if (rule.when.kind === 'condition' || rule.when.kind === 'objective') {
           const path = `${rule.when.kind === 'condition' ? 'observations' : 'readings'}.${rule.when.field}`;
-          if (!(snapshot.observation_bindings ?? []).some(binding => binding.enabled && binding.available !== false && binding.asset_id === asset.id && binding.fields.includes(path))) el('p', 'Nothing writes this yet. Enroll an observation writer below, or record it yourself.', item);
+          if (!assetWriters.some(binding => binding.enabled && binding.available !== false && binding.fields.includes(path))) {
+            el('p', `Nothing writes this yet. Enroll an observation writer${rulesWorkspace ? '' : ' below'}, or record it yourself.`, item);
+          }
         }
         const actions = yoursActions(item); button(actions, 'Edit rule', () => open({ type: 'rule', asset, rule }), undefined, 'rename');
         if (options.context) button(actions, 'Explain this rule', () => open({ type: 'context', request: { root: { kind: 'rule', asset_id: asset.id, rule_id: rule.id } } }), `explain-rule-${rule.id}`);
@@ -2690,13 +2805,19 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         button(yoursMenu(actions, rule.title, ['rule', asset.id, rule.id]), 'Delete rule', () => { if (rule.consequence === 'floor' && doc.defaultView?.confirm && !doc.defaultView.confirm('Remove this safety, legal or travel clock and cancel its open occurrence?')) return;
           return change({ action: 'rule.delete', asset_id: asset.id, rule_id: rule.id, confirm_floor_delete: true }); }).className = 'yours-danger';
       }
-      const comparisons = renderAssetComparisons(panels.overview, asset, snapshot.reading_comparisons, (field, origin) => open({ type: 'reading', asset, field }, focusTarget(origin)));
-      const readings = section(panels.overview, 'Conditions and readings'); const readingActions = yoursActions(readings);
-      if (comparisons) panels.overview.append(comparisons);
+      const comparisons = renderAssetComparisons(overviewSide, asset, snapshot.reading_comparisons,
+        (field, origin) => open({ type: 'reading', asset, field }, focusTarget(origin)), { editSavedReadings: !!overviewWorkspace });
+      const readings = section(overviewMain, 'Conditions and readings'); const readingActions = yoursActions(readings);
+      const facts = section(overviewMain, 'Facts and settings');
+      if (overviewWorkspace) overviewSide.hidden = openItems.hidden && !comparisons;
+      else {
+        overviewMain.insertBefore(facts, readings);
+        if (comparisons) overviewMain.append(comparisons);
+      }
       // D-339 slice 12a — on a Body's page, the owner's chats' switch for every Body's numbers.
       if (snapshot.body_numbers && asset.class_id === 'body') {
         const chats = snapshot.body_numbers.chats;
-        const numbers = section(panels.overview, BODY_NUMBERS_TITLE); numbers.dataset.yoursBodyNumbers = chats;
+        const numbers = section(overviewMain, BODY_NUMBERS_TITLE); numbers.dataset.yoursBodyNumbers = chats;
         el('p', BODY_NUMBERS_INTRO, numbers).className = 'yours-muted';
         const choices = el('fieldset', undefined, numbers); el('legend', 'Your chats and the numbers', choices);
         for (const choice of BODY_NUMBERS_CHOICES) {
@@ -2710,14 +2831,14 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       }
       // D-404 slice E — the installed recipes that work on things of its type, each opening its page.
       if (snapshot.thing_recipes?.length) {
-        const used = section(panels.overview, 'Recipes for it'); used.dataset.yoursThingRecipes = '';
+        const used = section(overviewMain, 'Recipes for it'); used.dataset.yoursThingRecipes = '';
         el('p', 'Installed recipes that work on things of its type.', used).className = 'yours-muted';
         const list = el('ul', undefined, used);
         for (const recipe of snapshot.thing_recipes) {
           link(el('li', undefined, list), recipe.name, serializeShellRoute('recipes', recipe.id)).dataset.yoursThingRecipe = recipe.id;
         }
       }
-      readings.hidden = !Object.keys(asset.readings).length && !Object.keys(asset.observations).length;
+      readings.hidden = !overviewWorkspace && !Object.keys(asset.readings).length && !Object.keys(asset.observations).length;
       button(readingActions, 'Record reading', () => open({ type: 'reading', asset })); button(readingActions, 'Record condition', () => open({ type: 'condition', asset }));
       // D-339 slice 19 — a Body's summary sets itself up when the Body is added. One added before, or one whose
       // summary was enrolled for an older version of the recipe, says so here, with the owner's one step to fix it.
@@ -2762,21 +2883,29 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       if (options.writerSetup && Object.keys(HOME_ASSISTANT_WRITER_SETUP.fields).some(path => {
         const [group, key] = path.split('.') as ['readings' | 'observations', string]; return Object.hasOwn(asset[group], key);
       })) button(readingActions, 'Automatic updates', () => open({ type: 'writer_setup', asset }), 'automatic-updates');
-      const writers = yoursDisclosure(panels.rules, 'Observation writers');
-      el('p', 'Choose an installed recipe and the fields it can report. A changed recipe needs your review again.', writers);
-      for (const binding of snapshot.observation_bindings ?? []) if (binding.asset_id === asset.id) {
+      const writers = rulesWorkspace ? section(rulesWorkspace, 'Observation writers') : yoursDisclosure(panels.rules, 'Observation writers');
+      const writerInstructions = 'Choose an installed recipe and the fields it can report. A changed recipe needs your review again.';
+      if (rulesWorkspace) {
+        writers.dataset.yoursAssetRuleWriters = ''; writers.setAttribute('aria-label', 'Observation writers');
+        if (!assetWriters.length) yoursEmpty(writers, 'No observation writers enrolled.');
+      } else el('p', writerInstructions, writers);
+      for (const binding of assetWriters) {
         const recipe = snapshot.observation_recipes?.find(recipe => binding.actor_ref === `recipe:${recipe.id}`);
         const item = card(writers, recipe?.name ?? 'Observation writer', undefined, ['writer', asset.id, binding.id]);
-        el('p', !binding.enabled ? 'Disabled' : binding.available === false ? 'Needs enrollment or review' : 'Enabled for these fields', item);
+        const state = el('p', !binding.enabled ? 'Disabled' : binding.available === false ? 'Needs enrollment or review' : 'Enabled for these fields', item);
+        if (rulesWorkspace) state.className = 'yours-state';
         el('p', binding.fields.map(path => { const [group, field] = path.split('.'); return `${assetObservationFieldName(field ?? path)} ${group === 'readings' ? 'reading' : 'condition'}`; }).join(', '), item);
-        el('small', 'Can report observations for these fields. Your manual entries keep their authority.', item);
+        const authority = el('small', 'Can report observations for these fields. Your manual entries keep their authority.', item);
         const identity = yoursDisclosure(item, 'Writer details');
         identity.dataset.yoursDisclosure = JSON.stringify(['writer-details', asset.id, binding.id]);
         el('code', `${binding.actor_ref} · ${binding.id}`, identity);
-        button(item, 'Review writer', () => open({ type: 'writer', asset, recipe_id: binding.actor_ref.replace(/^recipe:/u, '') }));
-        if (binding.enabled) button(item, 'Disable writer', () => change({ action: 'binding.disable', asset_id: asset.id, id: binding.id }));
+        const actions = rulesWorkspace ? yoursActions(item) : item;
+        button(actions, 'Review writer', () => open({ type: 'writer', asset, recipe_id: binding.actor_ref.replace(/^recipe:/u, '') }));
+        if (binding.enabled) button(actions, 'Disable writer', () => change({ action: 'binding.disable', asset_id: asset.id, id: binding.id }));
+        if (rulesWorkspace) item.append(authority, identity);
       }
-      button(writers, 'Enroll writer', () => open({ type: 'writer', asset }));
+      if (rulesWorkspace) el('p', writerInstructions, writers).className = 'yours-muted';
+      button(rulesWorkspace ? sectionActions(writers) : writers, 'Enroll writer', () => open({ type: 'writer', asset }));
       // A writer by the installed recipe's name, never its binding reference.
       const writerName = (ref: string): string => snapshot!.observation_recipes?.find(recipe => (snapshot!.observation_bindings ?? [])
         .some(binding => binding.source_ref === ref && binding.actor_ref === `recipe:${recipe.id}`))?.name ?? 'An observation writer';
@@ -2803,14 +2932,25 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       // Slice 15: a goal pursuit holds its values as its Body does, yet is not one.
       const isBody = asset.settings.values_on_request === true && !isPursuit(asset);
       const pursuitGoal = isPursuit(asset) ? readBodyGoal(asset.settings) : undefined;
-      const unknownReadings = Object.values(asset.readings).filter(reading => !reading).length;
+      const readingValues = Object.values(asset.readings);
+      const unknownReadings = readingValues.filter(reading => !reading).length;
+      const bodyReadingGrid = isBody && assetOverview && readingValues.length - unknownReadings > 1;
+      if (bodyReadingGrid) {
+        overviewMain.dataset.yoursBodyReadingSpace = '';
+        readings.dataset.yoursBodyReadings = '';
+      }
       const unset = isBody && unknownReadings > 0 ? el('details') : undefined;
-      if (unset) { unset.className = 'yours-readings-unset'; unset.dataset.yoursReadingsUnset = ''; el('summary', `No value yet (${String(unknownReadings)})`, unset); }
+      if (unset) {
+        unset.className = 'yours-readings-unset'; unset.dataset.yoursReadingsUnset = '';
+        unset.dataset.yoursDisclosure = JSON.stringify(['body-readings-unset', asset.id]);
+        el('summary', `No value yet (${String(unknownReadings)})`, unset).dataset.yoursFocus = 'body-readings-unset';
+      }
       for (const [name, reading] of Object.entries(asset.readings)) {
         // A goal pursuit's progress is its Body's reading (D-339 slice 15), shown in its Pursuit section.
         if (name === 'progress' && pursuitGoal) continue;
         const item = card(!reading && unset ? unset : readings, assetObservationFieldName(name), undefined, ['field', asset.id, 'readings', name]); item.dataset.yoursReading = name;
         item.classList.add('yours-reading-row');
+        if (bodyReadingGrid && reading) item.dataset.yoursBodyReading = '';
         item.tabIndex = -1; item.dataset.yoursFocus = JSON.stringify(['source', 'reading', name]);
         const valueLine = el('p', reading ? readingValueWords(reading.value, reading.unit) : 'Unknown', item); valueLine.className = 'yours-reading-value';
         // D-339 slice 7a — where it came from and the day it describes, when its writer cites them.
@@ -2860,6 +3000,23 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         if (reading) button(more, 'Add evidence', () => open({ type: 'evidence', asset, group: 'readings', field: name }), `evidence-reading-${name}`);
         if (options.context) button(more, 'Used by', () => open({ type: 'context', request: { root: { kind: 'field', asset_id: asset.id, group: 'readings', field: name } } }), `used-by-reading-${name}`);
         observationControls(item, `readings.${name}`, reading);
+        if (name === 'progress' && pursuitWorkspace && pursuitAbout && desktopMedia) {
+          item.dataset.yoursPursuitProgress = '';
+          // Keep the original card and its open controls when the layout changes.
+          const slot = doc.createComment('Pursuit progress');
+          item.before(slot);
+          layoutPursuitProgress = () => {
+            const desktop = desktopMedia.matches;
+            if (desktop === (item.parentElement === pursuitAbout)) return;
+            const active = doc.activeElement as HTMLElement | null;
+            if (desktop) pursuitAbout.append(item); else slot.after(item);
+            if (active && item.contains(active)) {
+              active.focus({ preventScroll: true });
+              active.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+            }
+          };
+          layoutPursuitProgress();
+        }
       }
       // D-339 slice 14 — BMI, worked out from the latest height and weight, never stored. WHO's range is an
       // adult's, so it shows for an adult, or when the Body has no birth date to say otherwise.
@@ -2907,7 +3064,6 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         } else if (observation && holds) button(item, 'That’s expected', () => change({ action: 'asset.update', id: asset.id, patch: { settings: {
           [ASSET_EXPECTED_PATTERNS]: { ...expected, [name]: { active: true, at: observation.as_of } } } } }), `expected-${name}`); }
       // §15.3 — each value with where it came from and what can replace it (its rank).
-      const facts = section(panels.overview, 'Facts and settings'); panels.overview.insertBefore(facts, readings);
       const factActions = sectionActions(facts); button(factActions, 'Add fact', () => open({ type: 'fact', asset, group: 'attributes' })).className = 'yours-primary';
       if (readings.hidden) { const more = yoursMenu(factActions, 'facts', ['facts', asset.id]);
         button(more, 'Record reading', () => open({ type: 'reading', asset })); button(more, 'Record condition', () => open({ type: 'condition', asset })); }
@@ -2944,7 +3100,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         }
       }
       if (!factRows.length) yoursEmpty(facts, 'No facts recorded yet. Add a name and a value, such as length and 25 meters.');
-      const related = section(panels.overview, 'Belongs to, parts and contracts');
+      const related = section(overviewMain, 'Belongs to, parts and contracts');
       const parent = snapshot.related_assets.find(row => row.id === asset.belongs_to);
       if (parent) link(related, `Belongs to ${parent.name}`, `#yours/asset/${encodeURIComponent(parent.id)}`);
       else el('p', asset.belongs_to ? 'The parent asset is unavailable.' : 'No parent asset.', related);
@@ -2954,7 +3110,7 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
       // D-336 slice D — what memory says about this thing, one sentence a note, each
       // opening its note. Shown only when a note names it, or when the read failed.
       if (relationshipsFailed || (relationships?.claims.length ?? 0) > 0) {
-        const relations = section(panels.overview, 'Relationships'); relations.dataset.yoursRelationships = '';
+        const relations = section(overviewMain, 'Relationships'); relations.dataset.yoursRelationships = '';
         if (relationshipsFailed) el('p', 'Relationships could not be read. Refresh to retry.', relations).setAttribute('role', 'status');
         for (const row of relationships?.claims ?? []) {
           const item = el('p', undefined, relations); item.dataset.yoursRelationship = row.memory_id;
@@ -2971,12 +3127,14 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         }
         if (relationships?.more === true) el('p', 'The newest 50 are shown.', relations).className = 'yours-muted';
       }
-      const attachments = section(panels.files, 'Files');
+      const filesWorkspace = el('div', undefined, panels.files); filesWorkspace.className = 'yours-asset-files';
+      const attachments = section(filesWorkspace, 'Files');
       const attached = files.filter(link => link.role === 'attachment' && link.to_collection === 'file');
       if (!attached.length) el('p', 'No attached files.', attachments);
       for (const file of attached) {
         const item = card(attachments, 'Attached file', undefined, ['document', asset.id, file._id]); item.dataset.yoursDocument = file._id;
         const title = item.querySelector('h3')!; const metadata = el('div', undefined, item);
+        metadata.className = 'yours-asset-file-meta';
         const details = assetDocumentDetails(asset, file.to_id);
         if (Object.keys(details).length) {
           const facts = el('dl', undefined, item);
@@ -3011,8 +3169,11 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         button(more, 'Remove attachment', () => change({ action: 'file.detach', asset_id: asset.id, link_id: file._id, record_id: file.to_id })).className = 'yours-danger';
       }
       if (options.files) {
-        const attach = yoursDisclosure(attachments, 'Attach a file'); attach.dataset.yoursDisclosure = `attach:${asset.id}`; attach.open = !attached.length;
-        const query = label(attach, 'Find a file to attach', 'file-search', '', 'text', true); const browser = el('div', undefined, attach);
+        const filesMedia = view === 'files' ? doc.defaultView?.matchMedia?.(`${YOURS_DESKTOP_MEDIA} and (min-height: 560px)`) : undefined;
+        const attach = yoursDisclosure(filesWorkspace, 'Attach a file'); attach.dataset.yoursDisclosure = `attach:${asset.id}`; attach.open = !attached.length;
+        const search = el('div', undefined, attach); search.className = 'yours-asset-file-search';
+        const query = label(search, 'Find a file to attach', 'file-search', '', 'text', true);
+        const browser = el('div', undefined, attach); browser.className = 'yours-asset-file-results';
         let cursor: string | undefined; let browseVersion = 0;
         query.addEventListener('input', () => { browseVersion += 1; cursor = undefined; browser.replaceChildren(); });
         const browse = async (more = false) => {
@@ -3023,21 +3184,52 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
           const result = await options.files!.list({ query: term, limit: 50, ...(after ? { cursor: after } : {}) })
             .catch(value => { if (current()) throw value; return undefined; });
           if (!result || !current()) return;
-          if (!more) browser.replaceChildren(); else browser.querySelector('[data-yours-file-more]')?.remove();
+          const previousMore = browser.querySelector('[data-yours-file-more]');
+          const focusedMore = more && previousMore !== null && previousMore === doc.activeElement;
+          if (!more) browser.replaceChildren(); else previousMore?.remove();
           cursor = result.next_cursor;
-          for (const file of result.files) { const item = card(browser, file.filename); el('p', file.mime_type, item);
-            button(item, 'Preview', () => openFilePreview(doc, { record_id: file.file_id, selection_revision: file.selection_revision }, options.files!, routeAbort.signal));
-            button(item, 'Attach', () => change({ action: 'file.attach', asset_id: asset.id, record_id: file.file_id })); }
-          if (cursor) button(browser, 'More files', () => browse(true)).dataset.yoursFileMore = '';
+          let firstNewPreview: HTMLButtonElement | undefined;
+          for (const file of result.files) {
+            const item = card(browser, file.filename);
+            el('p', file.mime_type, item).className = 'yours-asset-file-meta';
+            const rowActions = el('div', undefined, item); rowActions.className = 'yours-asset-file-result-actions';
+            const preview = button(rowActions, 'Preview', () => openFilePreview(doc, { record_id: file.file_id, selection_revision: file.selection_revision }, options.files!, routeAbort.signal));
+            firstNewPreview ??= preview;
+            button(rowActions, 'Attach', () => change({ action: 'file.attach', asset_id: asset.id, record_id: file.file_id }));
+          }
+          const nextPage = cursor ? button(browser, 'More files', () => browse(true)) : undefined;
+          if (nextPage) nextPage.dataset.yoursFileMore = '';
           if (!more && !result.files.length) el('p', 'No matching files.', browser);
+          if (focusedMore && filesMedia?.matches) (firstNewPreview ?? nextPage ?? browseButton).focus();
         };
-        const actions = yoursActions(attach); button(actions, 'Browse files', () => browse());
+        const actions = yoursActions(attach); const browseButton = button(actions, 'Browse files', () => browse());
         const upload = link(actions, 'Upload a file', '#data/files');
         upload.addEventListener('click', event => { if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) options.prepareFileUpload?.({ id: asset.id, name: asset.name }); });
+        if (filesMedia) {
+          const listHeading = attachments.querySelector('h3')!;
+          const layout = () => {
+            const desktop = filesMedia.matches;
+            const active = actions.contains(doc.activeElement) ? doc.activeElement as HTMLElement : undefined;
+            filesWorkspace.toggleAttribute('data-yours-asset-files-desktop', desktop);
+            listHeading.textContent = desktop ? 'Attached files' : 'Files';
+            if (desktop) { search.append(actions); attach.open = true; }
+            else browser.after(actions);
+            active?.focus({ preventScroll: true });
+          };
+          filesMedia.addEventListener('change', layout);
+          navigationDisposers.push(() => filesMedia.removeEventListener('change', layout));
+          layout();
+        }
       }
-      const history = section(panels.activity, 'History'); if (!timeline?.entries.length && !snapshot.observation_handoffs?.length) yoursEmpty(history, 'No timeline entries.');
+      const events = timeline?.entries ?? [];
+      const handoffs = snapshot.observation_handoffs ?? [];
+      const activityWorkspace = view === 'activity' && !pursuitPage && events.length && handoffs.length
+        ? el('div', undefined, panels.activity) : undefined;
+      if (activityWorkspace) activityWorkspace.dataset.yoursAssetActivityWorkspace = '';
+      const history = section(activityWorkspace ?? panels.activity, 'History');
+      if (!events.length && !handoffs.length) yoursEmpty(history, 'No timeline entries.');
       let timelineDay = ''; let dayList: HTMLOListElement | undefined;
-      for (const entry of timeline?.entries ?? []) {
+      for (const entry of events) {
         const at = new Date(entry.ts); const day = at.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
         if (day !== timelineDay) { timelineDay = day; const group = el('section', undefined, history); group.className = 'yours-history-day';
           el('h4', day, group); dayList = el('ol', undefined, group); dayList.className = 'yours-timeline'; }
@@ -3048,11 +3240,16 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
         const details = yoursDisclosure(row, 'Source details'); details.classList.add('yours-source'); details.dataset.yoursDisclosure = JSON.stringify(['timeline', asset.id, entry.ts, entry.source, entry.kind]);
         el('p', `${yoursDateTime(entry.ts)} · ${entry.source} · ${entry.kind}`, details);
       }
-      for (const entry of snapshot.observation_handoffs ?? []) {
+      const handoffHistory = activityWorkspace ? section(activityWorkspace, 'Automatic update handoffs') : history;
+      if (activityWorkspace) {
+        handoffHistory.dataset.yoursAssetActivityHandoffs = '';
+        handoffHistory.setAttribute('aria-label', 'Automatic update handoffs');
+      }
+      for (const entry of handoffs) {
         const value = entry.value; const title = assetObservationFieldName(entry.path.split('.')[1]!);
-        const item = card(history, `Automatic updates allowed · ${title}`); item.dataset.yoursHandoff = entry.id;
+        const item = card(handoffHistory, `Automatic updates allowed · ${title}`); item.dataset.yoursHandoff = entry.id;
         el('p', yoursDateTime(entry.at), item);
-        el('p', `Previous manual entry: ${value === null ? 'Unknown' : 'value' in value ? `${value.value} ${value.unit}` : `${value.active ? 'Present' : 'Clear'} · ${value.certainty}`}`, item);
+        el('p', `Previous manual entry: ${value === null ? 'Unknown' : 'value' in value ? `${value.value} ${value.unit}` : `${value.active ? 'Present' : 'Clear'} · ${value.certainty}`}`, item).className = 'yours-handoff-value';
         el('p', `Recorded by you · ${yoursDateTime(entry.source.at)}${value ? ` · observed ${yoursDateTime(value.as_of)}` : ''}`, item);
       }
     } else if (tab === 'assets') {
@@ -3557,7 +3754,12 @@ export const bootstrapYoursRoute = (options: YoursRouteOptions) => {
   // also recovers a failed read; refresh keeps active drafts intact.
   if (options.subscribeReady) unsubscribe.push(options.subscribeReady(() => { void refresh(); }));
   const onDesktopMediaChange = () => {
-    if (disposed || editor || busy || !snapshot) return;
+    if (disposed || editor || !snapshot) return;
+    if (desktopAssetDetail && snapshot.assets.some(asset => asset.id === selected && isPursuit(asset))) {
+      layoutPursuitProgress?.();
+      return;
+    }
+    if (busy) return;
     if (desktopQueue()) {
       const card = doc.activeElement?.closest<HTMLElement>(queueCardSelector);
       const id = queueItemId(card ?? null);

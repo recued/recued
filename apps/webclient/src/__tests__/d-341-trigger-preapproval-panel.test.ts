@@ -18,9 +18,11 @@ import {
   TRIGGER_PREAPPROVAL_PANEL_AI_ATTR,
   TRIGGER_PREAPPROVAL_PANEL_CONFIRM_ATTR,
   TRIGGER_PREAPPROVAL_PANEL_END_ATTR,
+  TRIGGER_PREAPPROVAL_PANEL_NOTE_ATTR,
   TRIGGER_PREAPPROVAL_PANEL_ERROR_ATTR,
   TRIGGER_PREAPPROVAL_PANEL_GRANT_ATTR,
   TRIGGER_PREAPPROVAL_PANEL_PER_RUN_ATTR,
+  TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR,
   TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR,
   TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR,
   TRIGGER_PREAPPROVAL_LIVE_REFRESH_MS,
@@ -163,7 +165,7 @@ describe('D-341 slice B2b — what a trigger\'s page shows', () => {
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR).map((row) => row.getAttribute(TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR)))
       .toEqual(['tpa_1', 'tpa_out']);
     expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, 'tpa_1'))).toContain('Without asking: Post a note to the team');
-    expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, 'tpa_1'))).toContain('Once a run · used 4 times · until you end it');
+    expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, 'tpa_1'))).toContain('Once a run · used 4 times · until you turn it off');
     expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, 'tpa_out'))).toContain('Not in use: the recipe changed since.');
     // The live one covers the note, so only the email is offered: an outdated one covers nothing.
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR).map((box) => box.getAttribute(TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR)))
@@ -174,7 +176,7 @@ describe('D-341 slice B2b — what a trigger\'s page shows', () => {
     expect(PER_RUN(root).value).toBe('1');
     expect(all(root, 'data-recued-trigger-preapproval-uses')).toHaveLength(0);
     expect(all(root, 'data-recued-trigger-preapproval-days')).toHaveLength(0);
-    expect(text(root)).toContain('It stays on until you end it.');
+    expect(text(root)).toContain('It stays on until you turn it off.');
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_AI_ATTR)).toHaveLength(0);
   });
 
@@ -345,7 +347,7 @@ describe('D-402 ruling 5 — from a server that grants every write of the recipe
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR).map((line) => [line.getAttribute(TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR), line.tagName]))
       .toEqual([[POST, 'P'], [SEND, 'P']]);
     expect(text(root)).toContain('Always asks: Delete one daily reading. It deletes or can\'t be undone.');
-    expect(text(root)).toContain('Every time it runs, until you end it. A change to the recipe asks you again.');
+    expect(text(root)).toContain('Every time it runs, until you turn it off. A change to the recipe asks you again.');
     one(root, TRIGGER_PREAPPROVAL_PANEL_GRANT_ATTR).click();
     expect(callers.grant).toHaveBeenCalledWith({ trigger: SCHEDULE, recipe_id: 'daily-brief', writes: ['*'] });
     // Granted: nothing is left to offer, and what still asks is still said.
@@ -366,13 +368,14 @@ describe('D-402 ruling 5 — from a server that grants every write of the recipe
   });
 });
 
-describe('D-341 slice B2b — "End it"', () => {
-  it('asks once more, then ends it; Cancel puts focus back on "End it"', async () => {
+describe('D-341 slice B2b — "Turn off Always allow" (D-409 rulings 13, 14)', () => {
+  it('asks once more, saying what it does, then turns it off and says so; Cancel puts focus back on its button', async () => {
     let listed = [choice({ preapprovals: [view()] })];
     const { root, callers, doc } = mount(async () => ({ recipes: listed }));
     await tick();
     one(root, TRIGGER_PREAPPROVAL_PANEL_END_ATTR, '').click();
-    expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, 'tpa_1'))).toContain('It asks again from now on.');
+    expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, 'tpa_1')))
+      .toContain('Its schedule keeps running it. From now on it asks you before these changes. Turn off Always allow Cancel');
     expect(doc.activeElement).toBe(one(root, TRIGGER_PREAPPROVAL_PANEL_CONFIRM_ATTR));
     one(root, 'data-recued-trigger-preapproval-cancel').click();
     expect(callers.revoke).not.toHaveBeenCalled();
@@ -383,6 +386,8 @@ describe('D-341 slice B2b — "End it"', () => {
     expect(callers.revoke).toHaveBeenCalledWith({ id: 'tpa_1' });
     await tick();
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR)).toHaveLength(0);
+    expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_NOTE_ATTR)))
+      .toContain('Always allow is off. Its schedule keeps running it, and asks you before these changes.');
     // The note is on offer again, and focus waits on the panel.
     expect(all(root, TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR, POST)).toHaveLength(1);
     expect(doc.activeElement).toBe(root);
@@ -573,5 +578,87 @@ describe('D-402 — a trigger\'s page reads its pre-approvals again when one cha
 
   it('the kinds it reads again on are ones the web client names (one it does not name never arrives)', () => {
     for (const kind of TRIGGER_PREAPPROVAL_PANEL_BROADCAST_KINDS) expect(WEBCLIENT_DEFAULT_SUBSCRIPTIONS).toContain(kind);
+  });
+});
+
+describe('D-409 ruling 12 — an automation\'s "Always allow" shows without a click', () => {
+  const tooOld = (): Error => Object.assign(new Error('collection.contract.triggerPreapprovalChoices: unknown method'),
+    { code: 'unknown_method' });
+
+  it('opens its section once its trigger has one in force; not one with none, nor one that did not ask', async () => {
+    const doc = fakeDocument();
+    const choices = vi.fn(async ({ trigger }: { trigger: TriggerPreapprovalTrigger }) => ({
+      recipes: [choice({ preapprovals: [trigger.kind === 'schedule' ? view() : view({ state: 'revoked', revoked_at: NOW })] })],
+    }));
+    const support = createTriggerPreapprovalSupport(choices);
+    const on = doc.createElement('details') as FakeEl & { open?: boolean };
+    const ended = doc.createElement('details') as FakeEl & { open?: boolean };
+    const unasked = doc.createElement('details') as FakeEl & { open?: boolean };
+    support.show(on as never, SCHEDULE, { openWhenOn: true });
+    support.show(ended as never, { kind: 'webhook', ingress_id: 'whi_1' }, { openWhenOn: true });
+    support.show(unasked as never, SCHEDULE);
+    await tick();
+    expect([on.open, ended.open, unasked.open]).toEqual([true, undefined, undefined]);
+    // The page asks once whether there are any; each section that opts in asks about its own trigger.
+    expect(choices.mock.calls.map(([args]) => args.trigger.kind)).toEqual(['schedule', 'webhook']);
+    const later = doc.createElement('details') as FakeEl & { open?: boolean };
+    support.show(later as never, SCHEDULE, { openWhenOn: true });
+    await tick();
+    expect(later.open).toBe(true);
+    expect(choices).toHaveBeenCalledTimes(3);
+  });
+
+  it('a section the page let go of stays closed, and a server from before them opens nothing', async () => {
+    const doc = fakeDocument();
+    const gone = doc.createElement('details') as FakeEl & { open?: boolean; isConnected?: boolean };
+    gone.isConnected = false;
+    const support = createTriggerPreapprovalSupport(async () => ({ recipes: [choice({ preapprovals: [view()] })] }));
+    support.show(gone as never, SCHEDULE, { openWhenOn: true });
+    await tick();
+    expect(gone.open).toBeUndefined();
+
+    const old = createTriggerPreapprovalSupport(async () => { throw tooOld(); });
+    const section = doc.createElement('details') as FakeEl & { open?: boolean };
+    old.show(section as never, SCHEDULE, { openWhenOn: true });
+    await tick();
+    expect(section.hidden).toBe(true);
+    expect(section.open).toBeUndefined();
+  });
+});
+
+describe('D-409 slice 4 — the trigger\'s page says whom each write reaches', () => {
+  const EVENT: TriggerPreapprovalTrigger = { kind: 'event_trigger', trigger_id: 'trg_1' };
+  const reaching = choice({ grants_whole_recipe: true, writes: [
+    { op: POST, label: 'Post a note to the team', offerable: true },
+    { op: SEND, label: 'Send an email', offerable: true, recipients: { sources: ['sender'], fixed: [] } },
+  ] });
+
+  it('under the send, in the words its trigger gives it; nothing under a write that reaches no one', async () => {
+    const { root } = mount([reaching], {}, EVENT);
+    await tick();
+    expect(all(root, TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR).map((line) => [line.getAttribute(TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR), line.textContent]))
+      .toEqual([[SEND, 'Who it reaches: whoever writes to you.']]);
+    // It sits right under its write.
+    const lines = all(root, TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR).concat(all(root, TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR));
+    const order = lines[0]!.parent!.children;
+    expect(order.indexOf(one(root, TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR, SEND)))
+      .toBe(order.indexOf(one(root, TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR, SEND)) + 1);
+  });
+
+  it('a page from a server before whole-recipe grants says it under the box to tick', async () => {
+    const { root } = mount([{ ...reaching, grants_whole_recipe: undefined } as never], {}, EVENT);
+    await tick();
+    expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR, SEND))).toBe('Who it reaches: whoever writes to you.');
+  });
+
+  it('once allowed, its card says whom its writes reach; a card from a server before it says nothing of it', async () => {
+    const granted = (over: Partial<TriggerPreapprovalView>) => choice({ grants_whole_recipe: true,
+      preapprovals: [view({ id: 'tpa_on', trigger: EVENT, writes: ['*'], max_per_run: 0, write_labels: ['Send an email'], ...over })] });
+    const { root } = mount([granted({ reach: [{ label: 'Send an email', recipients: { sources: ['fixed'], fixed: ['anna@example.com'] } }] })], {}, EVENT);
+    await tick();
+    expect(text(one(root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, 'tpa_on'))).toContain('Who it reaches: anna@example.com.');
+    const old = mount([granted({})], {}, EVENT);
+    await tick();
+    expect(text(one(old.root, TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, 'tpa_on'))).not.toContain('Who it reaches');
   });
 });

@@ -21,9 +21,8 @@ export const GET_TEXT_CHARS = 40_000;
 export const READ_PART_CHARS = 40_000;
 const PAGE_TIMEOUT_MS = 45_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
-/** 2026-11-23 — how long a download waits with nothing new from the site, however long it may take in all: a site that
- *  stalled is let go in 20 s, not held to the end of its two minutes, while a large file still arriving keeps its time
- *  (`publicFetch`'s `idleTimeoutMs`; the owner, after task L's fix: "Same idle limit for the HTTP Toolkit's own download"). */
+/** Both download paths stop after 20 seconds without data. A transfer that keeps
+ *  making progress can continue up to its overall deadline. */
 export const DOWNLOAD_IDLE_MS = 20_000;
 
 /** What every action is given besides its input: tests stand a local server in for a site. */
@@ -177,11 +176,9 @@ export type PublicFileOutcome =
   | { readonly kind: 'refused'; readonly reason: string };
 export type PublicFileFetch = (address: string) => Promise<PublicFileOutcome>;
 
-/** How long a step that saves a file waits, in all, for the server's own fetch before the Bridge fetches it. 120 s since
- *  2026-11-23, as the HTTP Toolkit's own download, where it was 60 s: task L's 12.5 MB file took 12 to 17 s on the owner's
- *  network, and a machine under load gave it up at 60 s while it was still arriving, leaving it to a Bridge that hands
- *  over 2.5 MB at most. */
-export const SERVER_FIRST_TIMEOUT_MS = 120_000;
+/** The server's total deadline before a browser save falls back to the Bridge.
+ *  Slow transfers can continue as long as they make progress within the idle limit. */
+export const SERVER_FIRST_TIMEOUT_MS = 300_000;
 /** 2026-11-23 — and how long with nothing new from the site, as the HTTP Toolkit's own download: a fetch that stalled
  *  still falls to the Bridge quickly. */
 export const SERVER_FIRST_IDLE_MS = DOWNLOAD_IDLE_MS;

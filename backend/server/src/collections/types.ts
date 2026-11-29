@@ -132,6 +132,10 @@ export interface Collection {
    *  cascade callers go through `CollectionRetention.run()` so they
    *  can distinguish the skipped-reason variants. */
   runRetention(): Promise<CollectionPruneResult>;
+  /** D-403 slice 4 — delete the copies from before `cutoff`, the owner's purge, through the same
+   *  steps as retention (what is derived from them goes too). Absent ⇒ this kind cannot be purged
+   *  by date. The caller deletes the freed blobs. */
+  pruneBefore?(cutoff: number): Promise<CollectionPruneResult>;
   /** Stop sync loops, close connections, release timers. Called
    *  from the `pause_collections` drain step via
    *  `CollectionRegistry.dispose()`. Idempotent. */

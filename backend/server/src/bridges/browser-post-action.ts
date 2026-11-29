@@ -1,12 +1,14 @@
 import { BROWSER_POST_ACTION_CHARS, isBrowserControlEvidence, isBrowserFieldEvidence, isBrowserExtractionTargets, isBrowserInteractionTargets, isBrowserPostActionState, isBrowserFailureObservation, isBrowserReadState,
   type BrowserPostActionState, type BrowserFailureObservation, type BrowserCurrentView } from '@recued/contracts';
+import { outlineForPreview } from './page-outline.js';
 
 /** Exact fresh view only. Coverage is reduced whenever display text is trimmed. */
 const currentView = (read: Record<string, unknown>, page: string | undefined): BrowserCurrentView | undefined => {
-  if (read.page !== page || typeof page !== 'string' || typeof read.outline !== 'string' || !isBrowserReadState(read.read_state)
+  const source = outlineForPreview(read);
+  if (read.page !== page || typeof page !== 'string' || source === undefined || !isBrowserReadState(read.read_state)
     || read.read_state.source !== 'bridge_read' || read.read_state.scope.form !== 'outline') return;
-  const outline = read.outline.slice(0, 3_000);
-  return { page, outline, read_state: { ...read.read_state, ...(outline.length < read.outline.length ? { truncated: true, complete: false } : {}) },
+  const outline = source.slice(0, 3_000);
+  return { page, outline, read_state: { ...read.read_state, ...(outline.length < source.length ? { truncated: true, complete: false } : {}) },
     ...(typeof read.url === 'string' && read.url.length <= 2_048 ? { url: read.url } : {}),
     ...(typeof read.title === 'string' ? { title: read.title.slice(0, 200) } : {}),
     ...(isBrowserControlEvidence(read.control_evidence) ? { control_evidence: read.control_evidence } : {}),

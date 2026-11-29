@@ -442,6 +442,102 @@ describe('the folder watcher over the watch process', () => {
     expect(await watcher.rescan()).toEqual({ complete: false });
   });
 
+  // Boot waits on each folder's start before the server listens; a second
+  // folder's attach waits for macOS to rebuild its event stream, which took
+  // minutes under load. So `start` waits only `attachWaitMs` (2026-11-26).
+  const slowHandle = (ready: Promise<void>, onClose: () => void = () => {}): FsWatchHandle => {
+    const handle: FsWatchHandle = { close: onClose, on: () => handle, removeListener: () => handle, ready };
+    ready.catch(() => {});
+    return handle;
+  };
+  const watchedFolder = (handle: FsWatchHandle, limits: { attachWaitMs: number; attachGiveUpMs: number }) => {
+    const dir = folder();
+    writeFileSync(join(dir, 'a.txt'), 'a');
+    const seen = { events: [] as string[], rescans: 0, unavailable: [] as unknown[] };
+    const watcher = createFsWatcher({
+      root: dir, ignore: [], settleMs: -1, ...limits, watchFactory: () => handle,
+      onEvent: (event) => { seen.events.push(`${event.type}:${relative(dir, event.path)}`); },
+      onRescanNeeded: () => { seen.rescans += 1; },
+      onUnavailable: (error) => { seen.unavailable.push(error); },
+    });
+    return { watcher, seen };
+  };
+
+  it('starts with what its walk found when the watch has not attached in time, and walks again once it does', async () => {
+    let attach!: () => void;
+    let closes = 0;
+    const { watcher, seen } = watchedFolder(slowHandle(new Promise<void>((resolve) => { attach = resolve; }), () => { closes += 1; }),
+      { attachWaitMs: 50, attachGiveUpMs: 60_000 });
+    const before = performance.now();
+    await watcher.start();
+    expect(performance.now() - before).toBeLessThan(5_000);
+    expect(seen.events).toEqual(['present:a.txt']);
+    expect(seen.rescans).toBe(0);
+    attach();
+    expect(await until(() => seen.rescans === 1)).toBe(true);
+    expect(seen.unavailable).toEqual([]);
+    expect(closes).toBe(0);
+    await watcher.stop();
+  });
+
+  it('lets go of a watch that never attaches, and reports the folder unavailable', async () => {
+    let closes = 0;
+    const { watcher, seen } = watchedFolder(slowHandle(new Promise<void>(() => {}), () => { closes += 1; }),
+      { attachWaitMs: 20, attachGiveUpMs: 150 });
+    await watcher.start();
+    expect(seen.unavailable).toEqual([]);
+    expect(await until(() => seen.unavailable.length === 1)).toBe(true);
+    expect(seen.unavailable[0]).toBeInstanceOf(FsWatchUnavailableError);
+    expect(closes).toBe(1);
+    expect(seen.rescans).toBe(0);
+    await watcher.stop();
+  });
+
+  it('reports the folder unavailable when the watch fails after the wait', async () => {
+    const { watcher, seen } = watchedFolder(slowHandle(new Promise<void>((_resolve, reject) => {
+      setTimeout(() => reject(Object.assign(new Error('watch failed'), { code: 'EMFILE' })), 100);
+    })), { attachWaitMs: 20, attachGiveUpMs: 60_000 });
+    await watcher.start();
+    expect(await until(() => seen.unavailable.length === 1)).toBe(true);
+    expect(seen.unavailable[0]).toBeInstanceOf(FsWatchUnavailableError);
+    expect(seen.rescans).toBe(0);
+    await watcher.stop();
+  });
+
+  it('a stop while the watch attaches lets it go, and a late attach then walks nothing', async () => {
+    let attach!: () => void;
+    let closes = 0;
+    const { watcher, seen } = watchedFolder(slowHandle(new Promise<void>((resolve) => { attach = resolve; }), () => { closes += 1; }),
+      { attachWaitMs: 20, attachGiveUpMs: 60_000 });
+    await watcher.start();
+    await watcher.stop();
+    attach();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(closes).toBe(1);
+    expect(seen.rescans).toBe(0);
+    expect(seen.unavailable).toEqual([]);
+  });
+
+  it('a real watch process that attaches late: the folder starts first, then walks again', async () => {
+    const late = host(`
+process.on('message', (msg) => {
+  if (msg.op === 'watch') setTimeout(() => process.send({ id: msg.id, kind: 'attached' }), 600);
+});
+process.on('disconnect', () => process.exit(0));
+`);
+    const dir = folder();
+    writeFileSync(join(dir, 'a.txt'), 'a');
+    let rescans = 0;
+    const watcher = createFsWatcher({
+      root: dir, ignore: [], settleMs: -1, attachWaitMs: 100, attachGiveUpMs: 60_000, onEvent: () => {},
+      onRescanNeeded: () => { rescans += 1; }, watchFactory: (root, listener) => late.watch(root, listener),
+    });
+    await watcher.start();
+    expect(rescans).toBe(0);
+    expect(await until(() => rescans === 1, 60_000)).toBe(true);
+    await watcher.stop();
+  }, 120_000);
+
   it('fails `start` when a watch cannot attach, however late it says so', async () => {
     // A hosted watch reports from its process, more than one event-loop turn
     // after it is opened; `start` must wait for that, not call it attached.

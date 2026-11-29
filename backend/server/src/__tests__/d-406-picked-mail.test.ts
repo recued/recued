@@ -17,12 +17,53 @@ import type {
 } from '@recued/contracts';
 
 import { handleSend } from '../chat-handler.js';
+import { captureMailReplyDraft, type ReadLinkedMailThreads } from '../chat-linked-mail.js';
 import { createChatOrchestrator, type ChatTurnInput } from '../chat-orchestrator.js';
 import { pickedMailNote, pickedMailReads } from '../chat-picked-mail.js';
-import type { ChatToolHandlerDeps } from '../chat-tool-handlers.js';
+import { buildChatTier1Handlers, type ChatToolHandlerDeps } from '../chat-tool-handlers.js';
+import { buildRecord } from '../collections/mail/mail-collection.js';
 import { createCollectionTable } from '../collections/table.js';
 import { createMailReadHandler } from '../mail-read-tool.js';
+import { createMailWorkService } from '../mail-work-service.js';
 import { createChatStore, ensureChatSchema, type ChatStore } from '../storage/chat-store.js';
+import { createMailWorkStore } from '../storage/mail-work-store.js';
+import { createPreapprovalCodec } from '../storage/preapproval-codec.js';
+
+it('requires a current read of an exact received email before offering a draft, in any Chat (D-408)', async () => {
+  const output: AIOutput = { response: 'I will send the updated terms tomorrow.', events: [], tool_calls: [],
+    mail_reply_draft: { slug: 'work', record_id: 'selected' } };
+  const args = { slug: 'work', record_id: 'selected' };
+  const read = {
+    tool_name: 'mail.read', args, result: { ok: true, result: { status: 'read', ...args, received_at: 10,
+      hot_fields: { direction: 'inbound', thread_id: 'wanted-thread', rfc_message_id: 'target@example.test' } } },
+  };
+  const linked: ReadLinkedMailThreads = async () =>
+    [{ slug: 'work', thread_id: 'wanted-thread', seed_record_id: 'other-email', mailbox_incarnation: 'work-v1' }];
+  const otherMailbox: ReadLinkedMailThreads = async () =>
+    [{ slug: 'other', thread_id: 'wanted-thread', seed_record_id: 'selected', mailbox_incarnation: 'other-v1' }];
+  const changed = { ...read, result: { ok: true, result: { status: 'changed' } } };
+  const sent = { ...read, result: { ok: true, result: { ...read.result.result,
+    hot_fields: { ...read.result.result.hot_fields, direction: 'outbound' } } } };
+  const enrolled = (slug: string): string | null => (slug === 'work' ? 'work-v2' : null);
+  const draft = { ...args, original_message_id: '<target@example.test>' };
+  // Any Chat: the mailbox's enrollment now, whether or not a thread is linked, and whichever.
+  for (const threads of [undefined, otherMailbox, linked]) {
+    await expect(captureMailReplyDraft(threads, enrolled, output, output.response, [read])).resolves.toMatchObject({
+      ...draft, conversation: { thread_id: 'wanted-thread', incarnation: 'work-v2' },
+    });
+  }
+  // Not for a mailbox enrolled no longer, an email the owner sent, a read that did not succeed, or no read.
+  await expect(captureMailReplyDraft(undefined, () => null, output, output.response, [read])).resolves.toBeUndefined();
+  await expect(captureMailReplyDraft(undefined, enrolled, output, output.response, [sent])).resolves.toBeUndefined();
+  await expect(captureMailReplyDraft(undefined, enrolled, output, output.response, [read, changed])).resolves.toBeUndefined();
+  await expect(captureMailReplyDraft(undefined, enrolled, output, output.response, [])).resolves.toBeUndefined();
+  // With no lookup wired, a linked thread's enrollment stands in, and only for an email in it.
+  await expect(captureMailReplyDraft(linked, undefined, output, output.response, [read])).resolves.toMatchObject({
+    ...draft, conversation: { thread_id: 'wanted-thread', incarnation: 'work-v1' },
+  });
+  await expect(captureMailReplyDraft(undefined, undefined, output, output.response, [read])).resolves.toBeUndefined();
+  await expect(captureMailReplyDraft(otherMailbox, undefined, output, output.response, [read])).resolves.toBeUndefined();
+});
 
 const signature: RecuedServerSignature = { server_kind: 'recued', version: '1.0.0', instance_id: 'inst-test' };
 const ownerCtx = { channel: 'internal_function_call', session_id: 's', turn_id: 't',
@@ -77,6 +118,42 @@ describe('a message\'s place in its thread', () => {
     const plain = await read({ slug: 'plain', record_id: 't-2a' }, ownerCtx) as { ok: true; result: Record<string, unknown> };
     expect(plain.result.status).toBe('read');
     expect(plain.result).not.toHaveProperty('thread');
+  });
+
+  it('checks a legacy row’s reply header only on request and verifies the provider identity', async () => {
+    const { gmail } = tables();
+    const legacy = gmail.get('t-3')!;
+    gmail.upsert({ ...legacy, hot_fields: { ...legacy.hot_fields, rfc_message_id: 'new@example.test' } });
+    const fetchMessage = vi.fn(async () => ({
+      source_id: legacy.source_id, rfc_message_id: '<new@example.test>',
+      headers: { 'in-reply-to': '<original@example.test>' },
+    }));
+    const original = gmail.get('t-1')!;
+    const mailbox = { ...gmail, provider: { fetchMessage },
+      findReplyOriginal: (id: string) => id === 'original@example.test' ? original : null };
+    const registry = { get: () => mailbox };
+    const read = createMailReadHandler({ getCollectionRegistry: () => registry } as unknown as ChatToolHandlerDeps);
+    const args = { slug: 'gmail', record_id: 't-3' };
+    const stored = await read(args, ownerCtx);
+    expect(stored).toMatchObject({ ok: true, result: { status: 'read' } });
+    expect(fetchMessage).not.toHaveBeenCalled();
+    await expect(read({ ...args, resolve_reply_parent: true }, ownerCtx))
+      .resolves.toMatchObject({ ok: true, result: { reply_parent: { record_id: 't-1' } } });
+    fetchMessage.mockResolvedValueOnce({ source_id: legacy.source_id, rfc_message_id: '<unrelated@example.test>',
+      headers: { 'in-reply-to': '<original@example.test>' } });
+    const replaced = await read({ ...args, resolve_reply_parent: true }, ownerCtx);
+    expect(replaced).not.toHaveProperty('result.reply_parent');
+  });
+});
+
+describe('D-408 slice 7b — a messenger turn\'s picks', () => {
+  it('are read only for the connection\'s enrolled owner', () => {
+    const turn = { picker_target: 'self', execution_source: { channel: 'messenger', actor: 'user_self' },
+      mail_refs: [{ slug: 'gmail', record_id: 'r' }] };
+    expect(pickedMailReads(turn)).toEqual([]);
+    expect(pickedMailReads({ ...turn, messenger_owner: true })).toEqual([{ slug: 'gmail', record_id: 'r' }]);
+    // The mark is the messenger's: it opens nothing for a turn from anywhere else.
+    expect(pickedMailReads({ ...turn, execution_source: { channel: 'schedule', actor: 'system' }, messenger_owner: true })).toEqual([]);
   });
 });
 
@@ -201,6 +278,101 @@ describe('D-406 slice 1 — a picked email, read before the turn\'s first round'
     expect(user).not.toHaveProperty('mail_refs');
     expect(inputs[0]).not.toContain('The owner picked');
   });
+});
+
+it('resumes a saved mail Chat and reads a new reply and its exact parent on demand', async () => {
+  const db = new Database(':memory:');
+  try {
+    ensureChatSchema(db);
+    const chatStore = createChatStore(db);
+    const table = createCollectionTable({ db, platform: 'mail', slug: 'gmail' });
+    const gmail = { ...table, platform: 'mail' as const, slug: 'gmail', findReplyOriginal: (id: string) => {
+      const [first, duplicate] = table.findByHotFieldIn('rfc_message_id', [id]);
+      return duplicate ? null : first ?? null;
+    } };
+    const other = { ...createCollectionTable({ db, platform: 'mail', slug: 'other' }), platform: 'mail' as const, slug: 'other' };
+    const mailboxes = { get: (platform: string, slug: string) =>
+      platform === 'mail' ? [gmail, other].find(mailbox => mailbox.slug === slug) : undefined,
+    list: () => [gmail, other] };
+    const codec = createPreapprovalCodec(() => new Uint8Array(32).fill(12));
+    const service = () => createMailWorkService({
+      store: createMailWorkStore(db, codec), registry: mailboxes, mailboxIncarnation: slug => `enrolled:${slug}`,
+      body: async record => record.body_inline ?? null,
+    });
+    const original = mail('original', 10, 'T');
+    table.upsert({ ...original, hot_fields: { ...original.hot_fields, rfc_message_id: 'original@example.test' } });
+    table.upsert(mail('interleaved', 20, 'T'));
+    table.upsert(mail('other-thread', 40, 'U'));
+    other.upsert(mail('other-mailbox-same-thread', 50, 'T'));
+    const link = await service().threadChat({ email: { slug: 'gmail', record_id: original.record_id } });
+    if (link.state !== 'ready') throw new Error('Expected a linked Chat');
+    const sessionId = link.chat_session_id;
+    chatStore.createSession({ id: sessionId, now: 1_000 });
+    await chatStore.appendMessage({ id: 'prior', session_id: sessionId, role: 'user', content: 'We discussed the original offer.',
+      ts: 1_001, target_server: 'self', picker_at_send: { display_name: 'Self', signature }, model_used: { provider: 'test', model_id: 'test' } });
+
+    const { record: arrival } = buildRecord({ source_id: 'new-reply', rfc_message_id: '<new@example.test>',
+      headers: { 'in-reply-to': '<original@example.test>', references: '<different@example.test> <interleaved@example.test>' },
+      from: 'anna@example.com', to: ['owner@example.com'], cc: [], subject: 'Lease renewal', thread_id: 'T',
+      folder_or_label: 'INBOX', is_read: false, is_flagged: false, has_attachments: false, received_at: 30,
+      body_text: 'Checking the terms of your original offer.' }, () => 30);
+    table.upsert({ ...arrival, body_inline: 'Checking the terms of your original offer.' });
+
+    const handlers = buildChatTier1Handlers({ getCollectionRegistry: () => mailboxes } as unknown as ChatToolHandlerDeps);
+    const dispatches: string[] = [];
+    const inputs: Array<Record<string, unknown>> = [];
+    const registry: InternalToolRegistry = {
+      list: () => TOOLS, listByTier: tier => tier === 1 ? TOOLS : [],
+      getByName: name => TOOLS.find(tool => tool.name === name) ?? null,
+      subscribeRefresh: () => () => undefined,
+      dispatch: async (name, args, ctx) => {
+        if (!handlers[name]) throw new Error(`Unexpected tool ${name}`);
+        dispatches.push(name);
+        return handlers[name](args, ctx);
+      },
+    };
+    const script: AIOutput['tool_calls'][] = [
+      [{ tool: 'mail.search', args: { linked_thread: true } }],
+      [{ tool: 'mail.read', args: { slug: 'gmail', record_id: arrival.record_id } }],
+      [{ tool: 'mail.read', args: { slug: 'gmail', record_id: original.record_id } }],
+    ];
+    const real = createChatOrchestrator({ chatStore, registry, selfSignature: signature, broadcast: { emit() {} },
+      resolveLinkedMailThreads: service().linkedChatThreadReader,
+      executeAiCall: async (_manifest, input) => {
+        const packet = JSON.parse(String(input['llm.prompt'])) as Record<string, unknown>;
+        if (!Array.isArray(packet.available_tools)) return { body: {} };
+        if (inputs.length === 0) expect(dispatches).toEqual([]);
+        inputs.push(packet);
+        const next = script.shift();
+        return { body: { response: next ? '' : 'Here is a draft based on the original offer.', events: [], tool_calls: next ?? [] } };
+      },
+    });
+    const turns: Array<Promise<unknown>> = [];
+    const orchestrator = { ...real, runTurn: (input: ChatTurnInput) => {
+      const turn = real.runTurn(input); turns.push(turn); return turn;
+    } };
+    await handleSend({ store: chatStore, orchestrator, selfSignature: signature } as never,
+      { session_id: sessionId, picker_state: { current: 'self' }, message: 'Draft a response to the latest email about that offer.' });
+    await Promise.all(turns);
+    expect(inputs[0]?.in_flight_context).toContain('linked_thread');
+    expect(dispatches).toEqual(['mail.search', 'mail.read', 'mail.read']);
+    const observed = inputs.flatMap(input => Array.isArray(input.prior_tool_calls) ? input.prior_tool_calls : []);
+    expect(observed).toContainEqual(expect.objectContaining({ tool_name: 'mail.search', result: expect.objectContaining({
+      matches: [arrival.record_id, 'interleaved', 'original'].map(record_id => expect.objectContaining({ record_id, collection_slug: 'gmail' })),
+    }) }));
+    expect(observed).toContainEqual(expect.objectContaining({ tool_name: 'mail.read', result: expect.objectContaining({
+      record_id: arrival.record_id, thread: { index: 3, total: 3 },
+      reply_parent: { rfc_message_id: 'original@example.test', slug: 'gmail', record_id: 'original' },
+    }) }));
+    expect(observed).toContainEqual(expect.objectContaining({ tool_name: 'mail.read', result: expect.objectContaining({
+      record_id: 'original', body: 'Body of original',
+    }) }));
+    // The same tool argument outside its linked turn cannot fall back to searching all mail.
+    await expect(handlers['mail.search']!({ linked_thread: true }, ownerCtx))
+      .resolves.toMatchObject({ ok: true, result: { status: 'unavailable', matches: [] } });
+  } finally {
+    db.close();
+  }
 });
 
 describe('who may pick', () => {

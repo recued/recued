@@ -35,6 +35,10 @@ import {
   RECEPTION_INBOX_HEADING_ATTR,
   RECEPTION_INBOX_REFRESH_ATTR,
   RECEPTION_INBOX_ROW_ATTR,
+  RECEPTION_INBOX_KEEP_ATTR,
+  RECEPTION_INBOX_EXPORT_ATTR,
+  RECEPTION_INBOX_CLEANUP_ATTR,
+  RECEPTION_INBOX_REMOVE_ATTR,
   RECEPTION_INBOX_STYLES,
   RECEPTION_INBOX_VIEW_ATTR,
   mountReceptionInboxPanel,
@@ -187,6 +191,7 @@ const makeEl = (tag: string, onFocus?: (el: FakeEl) => void): FakeEl => {
       c.parent = null;
       return c;
     },
+    click() {},
     remove() {
       if (el.parent !== null) el.parent.removeChild(el);
     },
@@ -342,6 +347,9 @@ const setup = (opts: {
   headingLevel?: 2 | 3;
   initialTargetId?:string;
   rejectFailure?: { code: string; message: string };
+  /** D-173 D10 — the new methods (keep, export, the clearing setting). The fake REMEMBERS through `store`. */
+  extra?: (op: string, payload: unknown, store: { items: InboxItem[]; set(next: InboxItem[]): void }) => Promise<unknown> | undefined;
+  defaultView?: unknown;
 }): Harness => {
   const calls: ConnCall[] = [];
   let items = [...opts.items];
@@ -404,13 +412,17 @@ const setup = (opts: {
             status: 'dismissed',
           };
         });
-      default:
+      default: {
+        const handled = opts.extra?.(op, payload, { get items() { return items; }, set: (next) => { items = next; } });
+        if (handled !== undefined) return handled;
         return Promise.reject(new Error(`unexpected op ${op}`));
+      }
     }
   }) as unknown as ReceptionInboxConn;
 
   const host = makeEl('div');
   const document = makeDoc();
+  if (opts.defaultView !== undefined) Object.assign(document, { defaultView: opts.defaultView });
   const mount = mountReceptionInboxPanel({
     host: host as unknown as HTMLElement,
     conn,
@@ -1393,3 +1405,278 @@ describe('Customer work review handoffs',()=>{
   const h=setup({initialTargetId:'gone',items:[item({hold_id:'unrelated',arg_schema:{fields:[]}})]});await flush();expect(h.mount.getState().selected_hold_id).toBeNull();expect(h.mount.getState().error).toContain('requested review');expect(h.approveCalls()).toHaveLength(0);h.mount.dispose();
  });
 });
+
+// D-173 D10 (2026-11-28, the owner: "Build all four, with cleanup off by default. For export, one JSON file
+// fine") — the turned-away requests: keep one, export them all, and when Recued may clear them.
+const treeText = (root: FakeEl): string => allNodes(root).map((node) => node.textContent).join('\n');
+
+describe('2026-11-28 — Remove one turned-away request, and with it, when the owner chooses, its file', () => {
+  const turnedAway = (over: Partial<InboxItem> = {}) => item({ status: 'dismissed', operation_id: '', arg_schema: { fields: [] },
+    preview: { title: 'Dismissed request' }, proposed_action: 'not for us', ...over });
+  const openRequest = async (h: Harness, hold_id: string) => {
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_VIEW_ATTR}="subview"]`)!, 'click');
+    await flush();
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="${hold_id}"]`)!, 'click');
+    await flush();
+  };
+  const usage = (over: Record<string, unknown> = {}) => ({ record_id: 'file-1', filename: 'contract.pdf', revision: 'rev-1', archived: false,
+    deleted: false, message_count: 0, conversation_count: 0, queued_count: 0, delivery_count: 0, in_use: false, usages: [],
+    usages_truncated: false, ...over });
+  const fileError = (message: string) => Object.assign(new Error(message), { code: 'bad_request' });
+  /** A server that remembers: Remove takes the request out of its list. */
+  const server = (preview: Record<string, unknown>, file?: { usage?: () => Promise<unknown>; mutate?: () => Promise<unknown> }) =>
+    (op: string, payload: unknown, store: { items: InboxItem[]; set(next: InboxItem[]): void }) => {
+      if (op === 'reception.inbox.remove') {
+        const { hold_id, preview: dry } = payload as { hold_id: string; preview?: boolean };
+        if (dry === true) return Promise.resolve({ hold_id, removed: false, ...preview });
+        store.set(store.items.filter((it) => it.hold_id !== hold_id));
+        return Promise.resolve({ hold_id, removed: true, ...preview });
+      }
+      if (op === 'data.file.usage') return file?.usage?.() ?? Promise.resolve(usage());
+      if (op === 'data.file.mutate') return file?.mutate?.() ?? Promise.resolve({ ...usage(), deleted: true });
+      return undefined;
+    };
+  const remove = (h: Harness, value: string) => h.root.querySelector(`[${RECEPTION_INBOX_REMOVE_ATTR}="${value}"]`);
+  const ops = (h: Harness) => h.calls.map((c) => c.op).filter((op) => op === 'reception.inbox.remove' || op.startsWith('data.file.'));
+
+  it('a drop: asks first, then deletes its file through Data → Files, then removes the request', async () => {
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' }), turnedAway({ hold_id: 'h-2' })],
+      extra: server({ details: { kind: 'drop', goes: true }, file: { record_id: 'file-1', filename: 'contract.pdf' } }, {
+        usage: () => Promise.resolve(usage({ message_count: 2, conversation_count: 1, held_by: [{ label: 'a task', blocks: false }] })),
+      }) });
+    await flush();
+    await openRequest(h, 'h-1');
+    dispatch(remove(h, 'start')!, 'click');
+    await flush();
+    // The preview changes nothing; the file's uses are Data → Files' own.
+    expect(h.calls.filter((c) => c.op === 'reception.inbox.remove').map((c) => c.payload)).toEqual([{ hold_id: 'h-1', preview: true }]);
+    expect(h.calls.filter((c) => c.op === 'data.file.usage').map((c) => c.payload)).toEqual([{ record_id: 'file-1' }]);
+    const box = treeText(remove(h, 'confirm') as FakeEl);
+    expect(box).toContain('Remove this request?');
+    expect(box).toContain('The visitor’s email, name and note go with it.');
+    expect(box).toContain('Its file, “contract.pdf”, is in Data → Files.');
+    expect(box).toContain('It is in 2 messages in 1 conversation.');
+    expect(box).toContain('Also used by a task: removing the file leaves each without it.');
+    expect(h.document.activeElement).toBe(remove(h, 'with-file'));
+    expect(remove(h, 'request-only')!.textContent).toContain('Remove the request, keep the file');
+    dispatch(remove(h, 'with-file')!, 'click');
+    await flush();
+    // ⛔ The file first, through Data → Files' own delete with the revision it showed; the request after.
+    expect(ops(h)).toEqual(['reception.inbox.remove', 'data.file.usage', 'data.file.mutate', 'reception.inbox.remove']);
+    expect(h.calls.find((c) => c.op === 'data.file.mutate')!.payload).toEqual({ record_id: 'file-1', action: 'delete', revision: 'rev-1' });
+    expect(h.calls.filter((c) => c.op === 'reception.inbox.remove').at(-1)!.payload).toEqual({ hold_id: 'h-1' });
+    expect(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-1"]`)).toBeNull();
+    expect(treeText(h.root)).toContain('Removed the request and its file.');
+    expect(h.document.activeElement).toBe(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-2"]`));
+    h.mount.dispose();
+  });
+
+  it('keeping the file removes the request only', async () => {
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' })],
+      extra: server({ details: { kind: 'drop', goes: true }, file: { record_id: 'file-1', filename: 'contract.pdf' } }) });
+    await flush();
+    await openRequest(h, 'h-1');
+    dispatch(remove(h, 'start')!, 'click');
+    await flush();
+    dispatch(remove(h, 'request-only')!, 'click');
+    await flush();
+    expect(ops(h)).toEqual(['reception.inbox.remove', 'data.file.usage', 'reception.inbox.remove']);
+    expect(treeText(h.root)).toContain('Removed the request.');
+    h.mount.dispose();
+  });
+
+  it('⛔ a file in use stays: only the request is offered', async () => {
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' })],
+      extra: server({ details: { kind: 'drop', goes: true }, file: { record_id: 'file-1', filename: 'contract.pdf' } }, {
+        usage: () => Promise.resolve(usage({ in_use: true, held_by: [{ label: 'a send not done yet', blocks: true }] })),
+      }) });
+    await flush();
+    await openRequest(h, 'h-1');
+    dispatch(remove(h, 'start')!, 'click');
+    await flush();
+    expect(treeText(remove(h, 'confirm') as FakeEl)).toContain('is in use right now, so it stays in Data → Files');
+    expect(remove(h, 'with-file')).toBeNull();
+    expect(remove(h, 'request-only')!.textContent).toContain('Remove the request');
+    dispatch(remove(h, 'request-only')!, 'click');
+    await flush();
+    expect(ops(h)).toEqual(['reception.inbox.remove', 'data.file.usage', 'reception.inbox.remove']);
+    h.mount.dispose();
+  });
+
+  it('⛔ when Data → Files refuses, the request stays and its words are shown; a retry removes the request only', async () => {
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' })],
+      extra: server({ details: { kind: 'drop', goes: true }, file: { record_id: 'file-1', filename: 'contract.pdf' } }, {
+        mutate: () => Promise.reject(fileError('The file was not deleted while this still needs it: a run waiting for you.')),
+      }) });
+    await flush();
+    await openRequest(h, 'h-1');
+    dispatch(remove(h, 'start')!, 'click');
+    await flush();
+    dispatch(remove(h, 'with-file')!, 'click');
+    await flush();
+    expect(ops(h)).toEqual(['reception.inbox.remove', 'data.file.usage', 'data.file.mutate']);
+    expect(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-1"]`)).not.toBeNull();
+    expect(treeText(remove(h, 'confirm') as FakeEl)).toContain('The file was not deleted while this still needs it: a run waiting for you.');
+    // Still offered both: nothing changed. Choosing to keep the file removes the request.
+    dispatch(remove(h, 'request-only')!, 'click');
+    await flush();
+    expect(ops(h).at(-1)).toBe('reception.inbox.remove');
+    expect(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-1"]`)).toBeNull();
+    h.mount.dispose();
+  });
+
+  it('a file Data → Files no longer has reads as gone; a check that did not run says the file stays', async () => {
+    let answer: () => Promise<unknown> = () => Promise.reject(Object.assign(new Error('File no longer available.'), { code: 'file_not_found' }));
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' })],
+      extra: server({ details: { kind: 'drop', goes: true }, file: { record_id: 'file-1', filename: 'contract.pdf' } }, { usage: () => answer() }) });
+    await flush();
+    await openRequest(h, 'h-1');
+    dispatch(remove(h, 'start')!, 'click');
+    await flush();
+    expect(treeText(remove(h, 'confirm') as FakeEl)).toContain('Its file is no longer in Data → Files.');
+    expect(remove(h, 'with-file')).toBeNull();
+    dispatch(remove(h, 'cancel')!, 'click');
+    await flush();
+    answer = () => Promise.reject(Object.assign(new Error('busy'), { code: 'storage_busy' }));
+    dispatch(remove(h, 'start')!, 'click');
+    await flush();
+    expect(treeText(remove(h, 'confirm') as FakeEl)).toContain('Recued could not check where its file is used, so the file stays in Data → Files.');
+    expect(remove(h, 'with-file')).toBeNull();
+    h.mount.dispose();
+  });
+
+  it('a form post says what goes or why it stays; Cancel changes nothing; a kept request offers no Remove', async () => {
+    let preview: Record<string, unknown> = { details: { kind: 'form_post', goes: false, stays_because: 'used' }, file: null };
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' }), turnedAway({ hold_id: 'h-2' }), { ...turnedAway({ hold_id: 'h-kept' }), kept_at: NOW }],
+      extra: (op, payload, store) => server(preview)(op, payload, store) });
+    await flush();
+    await openRequest(h, 'h-1');
+    dispatch(remove(h, 'start')!, 'click');
+    await flush();
+    expect(treeText(remove(h, 'confirm') as FakeEl)).toContain('What the visitor sent stays, because something was made from it.');
+    expect(h.calls.some((c) => c.op === 'data.file.usage')).toBe(false);
+    dispatch(remove(h, 'cancel')!, 'click');
+    await flush();
+    expect(remove(h, 'confirm')).toBeNull();
+    expect(h.document.activeElement).toBe(remove(h, 'start'));
+    expect(h.calls.filter((c) => c.op === 'reception.inbox.remove')).toHaveLength(1);
+    preview = { details: { kind: 'form_post', goes: true }, file: null };
+    dispatch(remove(h, 'start')!, 'click');
+    await flush();
+    expect(treeText(remove(h, 'confirm') as FakeEl)).toContain('What the visitor sent goes with it.');
+    // Another request, then back: the confirmation stays closed.
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-2"]`)!, 'click');
+    await flush();
+    expect(remove(h, 'confirm')).toBeNull();
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-1"]`)!, 'click');
+    await flush();
+    expect(remove(h, 'confirm')).toBeNull();
+    expect(remove(h, 'start')).not.toBeNull();
+    // A kept request offers no Remove.
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-kept"]`)!, 'click');
+    await flush();
+    expect(remove(h, 'confirm')).toBeNull();
+    expect(remove(h, 'start')).toBeNull();
+    expect(treeText(h.root)).toContain('Stop keeping it to remove it.');
+    h.mount.dispose();
+  });
+});
+
+describe('D-173 D10 — turned-away requests: keep, export, when to clear', () => {
+  const turnedAway = (over: Partial<InboxItem> = {}) => item({ status: 'dismissed', operation_id: '', arg_schema: { fields: [] },
+    preview: { title: 'Dismissed request' }, proposed_action: 'not for us', ...over });
+  const openSubview = async (h: Harness) => {
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_VIEW_ATTR}="subview"]`)!, 'click');
+    await flush();
+  };
+
+  it('a turned-away request offers Keep in place of a decision; kept, it says so and can be let go', async () => {
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' })], extra: (op, payload, store) => {
+      if (op !== 'reception.inbox.keep') return undefined;
+      const { hold_id, keep } = payload as { hold_id: string; keep: boolean };
+      store.set(store.items.map((it) => {
+        if (it.hold_id !== hold_id) return it;
+        const { kept_at: _was, ...rest } = it;
+        void _was;
+        return keep ? { ...rest, kept_at: NOW } : rest;
+      }));
+      return Promise.resolve({ hold_id, kept_at: keep ? NOW : null });
+    } });
+    await flush();
+    await openSubview(h);
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-1"]`)!, 'click');
+    await flush();
+    const keep = () => h.root.querySelector(`[${RECEPTION_INBOX_KEEP_ATTR}]`)!;
+    expect(keep().textContent).toContain('Keep this request');
+    expect(keep().getAttribute('aria-pressed')).toBe('false');
+    // No decision on a request already turned away.
+    expect(h.root.querySelector('[data-recued-reception-inbox-reason]')).toBeNull();
+    dispatch(keep(), 'click');
+    await flush();
+    expect(h.calls.filter((c) => c.op === 'reception.inbox.keep').map((c) => c.payload)).toEqual([{ hold_id: 'h-1', keep: true }]);
+    expect(keep().textContent).toContain('Stop keeping it');
+    expect(keep().getAttribute('aria-pressed')).toBe('true');
+    expect(treeText(h.root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}="h-1"]`)! as FakeEl)).toContain('Kept');
+    dispatch(keep(), 'click');
+    await flush();
+    expect(h.calls.filter((c) => c.op === 'reception.inbox.keep').at(-1)?.payload).toEqual({ hold_id: 'h-1', keep: false });
+    expect(keep().textContent).toContain('Keep this request');
+    h.mount.dispose();
+  });
+
+  it('exports every turned-away request in one JSON file', async () => {
+    const blobs: Array<{ parts: unknown[]; type: string }> = [];
+    const defaultView = {
+      URL: { createObjectURL: (blob: { parts: unknown[]; type: string }) => { blobs.push(blob); return 'blob:x'; }, revokeObjectURL: () => {} },
+      Blob: class { constructor(public parts: unknown[], public opts: { type: string }) { (this as unknown as { type: string }).type = opts.type; } },
+      setTimeout: (fn: () => void) => { fn(); return 0; },
+    };
+    const exported = { exported_at: NOW, items: [{ hold_id: 'h-1' }, { hold_id: 'h-2' }] };
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' }), turnedAway({ hold_id: 'h-2' })], defaultView,
+      extra: (op) => (op === 'reception.inbox.export' ? Promise.resolve(exported) : undefined) });
+    await flush();
+    await openSubview(h);
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_EXPORT_ATTR}]`)!, 'click');
+    await flush();
+    expect(h.calls.filter((c) => c.op === 'reception.inbox.export')).toHaveLength(1);
+    expect(blobs).toHaveLength(1);
+    expect(blobs[0]!.type).toBe('application/json');
+    expect(JSON.parse(String(blobs[0]!.parts[0]))).toEqual(exported);
+    expect(treeText(h.root)).toContain('Exported 2 requests.');
+    h.mount.dispose();
+  });
+
+  it('when to clear: reads the setting only when asked, shows what it is, and saves a number of days', async () => {
+    // Not 0: a setting read under the wrong name would read as 0 too.
+    let days = 30;
+    const h = setup({ items: [turnedAway({ hold_id: 'h-1' })], extra: (op, payload) => {
+      if (op === 'server.getConfigSchema') return Promise.resolve({ schema: [{ key: 'reception.inbox.auto_cleanup_days', value: days }] });
+      if (op === 'server.setConfigField') { days = (payload as { value: number }).value; return Promise.resolve({ ok: true }); }
+      return undefined;
+    } });
+    await flush();
+    await openSubview(h);
+    expect(h.calls.some((c) => c.op === 'server.getConfigSchema')).toBe(false);
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_CLEANUP_ATTR}="toggle"]`)!, 'click');
+    await flush();
+    expect(treeText(h.root)).toContain('On: Recued clears a turned-away request 30 days after');
+    const input = h.root.querySelector(`[${RECEPTION_INBOX_CLEANUP_ATTR}="days"]`)! as unknown as { value: string };
+    expect(input.value).toBe('30');
+    input.value = '0';
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_CLEANUP_ATTR}="days"]`)!, 'input');
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_CLEANUP_ATTR}="save"]`)!, 'click');
+    await flush();
+    expect(treeText(h.root)).toContain('Off: Recued keeps every request you turned away');
+    const again = h.root.querySelector(`[${RECEPTION_INBOX_CLEANUP_ATTR}="days"]`)! as unknown as { value: string };
+    again.value = '90';
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_CLEANUP_ATTR}="days"]`)!, 'input');
+    dispatch(h.root.querySelector(`[${RECEPTION_INBOX_CLEANUP_ATTR}="save"]`)!, 'click');
+    await flush();
+    expect(h.calls.filter((c) => c.op === 'server.setConfigField').map((c) => c.payload))
+      .toEqual([{ key: 'reception.inbox.auto_cleanup_days', value: 0 }, { key: 'reception.inbox.auto_cleanup_days', value: 90 }]);
+    expect(treeText(h.root)).toContain('On: Recued clears a turned-away request 90 days after');
+    expect(treeText(h.root)).toContain('Saved.');
+    h.mount.dispose();
+  });
+});
+

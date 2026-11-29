@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions, openMailAi, openMailOptions } from './helpers/mail-compose.js';
 import type { CollectionListQuery, MailDraft, MailMessageSnapshot, MailMessageStateChange, MailMessageAttachmentsSnapshot } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installSearchEverywhereFixture } from './helpers/search-everywhere-fixture.js';
@@ -9,14 +10,15 @@ const field = (page: Page, name: string) => page.locator(`[data-form-field="${na
 const brief = (page: Page) => page.locator('[data-mail-compose-ai-brief]');
 const dialog = (page: Page) => page.getByRole('dialog', { name: /Reply|Forward|New mail/ });
 
-const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; historyFails?: boolean; messageCount?: number; group?: boolean; forwarding?: boolean; triage?: 'writable' | 'read_only'; attachments?: boolean; durableProfile?: boolean; inbox?: boolean } = {}): Promise<void> => {
+const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; historyFails?: boolean; messageCount?: number; group?: boolean; forwarding?: boolean; triage?: 'writable' | 'read_only'; attachments?: boolean; durableProfile?: boolean; inbox?: boolean; draftDiscovery?: boolean } = {}): Promise<void> => {
   const { sending = true, thread = false, historyFails = false, messageCount = 3, group = false, forwarding = true, attachments = false } = opts;
-  await page.addInitScript(({ sending, thread, historyFails, messageCount, group, forwarding, triage, attachments, inbox }) => {
+  await page.addInitScript(({ sending, thread, historyFails, messageCount, group, forwarding, triage, attachments, inbox, draftDiscovery }) => {
     let canSend = sending, held = false, fail = false, sendHeld = false;
     let groupReply = group, copyRecipient = 'copy@example.test', replyMailbox = 'owner@example.test';
     let senderMailbox = 'owner@example.test';
     let sendOutcome: 'held' | 'sent' | 'lost' | 'incomplete' = 'held';
     let forwardAvailable = forwarding, partialBody = false, originalAttachments = attachments;
+    let originalMissing = false;
     let originalBody = 'Please review the revised scope. Can you confirm the delivery date?';
     const recipients = () => groupReply ? ['owner@example.test', 'colleague@example.test', 'DESK@example.test'] : ['owner@example.test'];
     const copies = () => groupReply ? [copyRecipient, 'COLLEAGUE@example.test', 'OWNER@example.test'] : ['copy@example.test'];
@@ -24,6 +26,17 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
     let releaseSend: (() => void) | undefined;
     let holdMailbox = false, mailboxReplies = 0, releaseMailbox: (() => void) | undefined;
     let saved: MailDraft | null = null;
+    const seedDraft = (index: number, subject: string, mailbox: string, messageId: string): MailDraft => ({
+      draft_id: `mad_00000000-0000-4000-8000-00000000000${index}`, incarnation: `draft-${index}`, revision: 1,
+      content: { sender_mail_instance: mailbox, in_reply_to: messageId, to: ['lead@example.test'], subject,
+        body: `Draft text for ${subject}.`, body_format: 'text' },
+      origin_contract_id: null, created_at: 1_700_000_000_000, updated_at: 1_700_000_000_000 + index,
+    });
+    const seeded = draftDiscovery ? [
+      seedDraft(2, 'First reply draft', 'work', '<mail-64@example.test>'),
+      seedDraft(3, 'Updated reply draft', 'work', '<mail-64@example.test>'),
+      seedDraft(4, 'Other mailbox draft', 'other', '<mail-64@example.test>'),
+    ] : [];
     const executions: Array<{ recipe_id: string; config: Record<string, unknown> }> = [];
     const stateChanges: MailMessageStateChange[] = [];
     const remoteFlags = new Map<string, { is_read: boolean; is_flagged: boolean }>();
@@ -49,7 +62,7 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
         id: '<request@example.test>', from: 'lead@example.test', subject: 'Delivery date',
         reply_to: ['desk@example.test'], references: ['<root@example.test>'],
         ...(groupReply ? { to: recipients(), cc: copies() } : {}),
-        body: originalBody,
+        body: originalBody, body_truncated: partialBody,
       } } : null,
       ...(!canSend ? { reply_unavailable_reason: 'Sending is unavailable for this mailbox. Enable sending in Connections to reply.' } : {}),
     });
@@ -67,7 +80,8 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       };
       if (inbox) selected = { ...selected, subject: `Inbox message ${Number(id.slice(5))}`,
         received_at: base.received_at + Math.floor(Number(id.slice(5)) / 4) };
-      return { ...selected, ...(triage ? { state: messageState(id) } : {}), ...(forwardAvailable ? {
+      return { ...selected, ...(draftDiscovery ? { reply_draft_message_id: `<${id}@example.test>` } : {}),
+        ...(triage ? { state: messageState(id) } : {}), ...(forwardAvailable ? {
         forward: canSend && !partialBody ? { original_source_id: 'work', mailbox_address: replyMailbox,
           original_message: { from: selected.from, to: selected.to, cc: selected.cc, subject: selected.subject,
             received_at: selected.received_at, body: selected.body!, body_truncated: false, has_attachments: originalAttachments },
@@ -86,13 +100,14 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       remoteFlags.set(id, flags); confirmedFlags.set(id, flags);
       return { ...record, record_id: id, source_id: `provider-${id}`,
         received_at: record.received_at + Math.floor(n / 4), hot_fields: { ...record.hot_fields, ...flags,
-          subject: `Inbox message ${n}`, direction: n % 5 === 0 ? 'outbound' : 'inbound', has_attachments: n % 4 === 0 } };
+          subject: `Inbox message ${n}`, direction: n % 5 === 0 ? 'outbound' : 'inbound', has_attachments: n % 4 === 0,
+          ...(draftDiscovery ? { rfc_message_id: `${id}@example.test` } : {}) } };
     }) : [record, ...(thread ? [...Array.from({ length: messageCount - 1 }, (_, index) => `mail-${index + 2}`), 'mail-0'].map(id => {
       const message = snapshot(id);
       return { ...record, record_id: id, source_id: `provider-${id}`, received_at: message.received_at,
         body_inline: message.body, hot_fields: { ...record.hot_fields, from: message.from, to: message.to, subject: message.subject,
           direction: id === 'mail-2' ? 'outbound' : 'inbound', folder: id === 'mail-2' ? 'Sent' : 'INBOX',
-          thread_id: 'delivery-thread', is_read: id !== 'mail-3' } };
+          thread_id: 'delivery-thread', is_read: id !== 'mail-3', rfc_message_id: `${id}@example.test` } };
     }) : [])];
     const listRequests: CollectionListQuery[] = [];
     let listFail = false, listHold = false, ignoredPaging = false;
@@ -102,7 +117,7 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       pending() { return releaseList !== undefined; },
       release() { if (!releaseList) throw new Error('No list is waiting'); const done = releaseList; releaseList = undefined; done(); },
     } });
-    const reads: Array<{ record_id: string; conversation?: unknown }> = [];
+    const reads: Array<{ record_id: string; conversation?: unknown; rfc_message_id?: string; slug?: string }> = [];
     const heldReads = new Set<string>();
     const releases = new Map<string, () => void>();
     let failOlder = false, historyFailure = historyFails, holdConversation = false;
@@ -144,6 +159,7 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       setForwarding(value: boolean) { forwardAvailable = value; },
       setPartialBody(value: boolean) { partialBody = value; },
       setOriginalBody(value: string) { originalBody = value; },
+      setOriginalMissing(value: boolean) { originalMissing = value; },
       setOriginalAttachments(value: boolean) { originalAttachments = value; },
       holdAI() { held = true; },
       holdSend() { sendHeld = true; },
@@ -222,9 +238,20 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
         } };
       }
       if (method === 'collection.mail.message.get') {
-        const id = args?.record_id as string; reads.push(structuredClone(args) as { record_id: string });
+        const rfcId = args?.rfc_message_id;
+        let id = args?.record_id as string;
+        if (typeof rfcId === 'string') {
+          const matches = records.filter(row => row.hot_fields.rfc_message_id === rfcId.replace(/^<|>$/g, ''));
+          if (originalMissing || args?.slug !== 'work' || matches.length !== 1) {
+            return { error: { code: 'not_found', message: 'The original email is unavailable in this mailbox.' } };
+          }
+          id = matches[0]!.record_id;
+        }
+        reads.push({ ...structuredClone(args), record_id: id });
         if (heldReads.delete(id)) await new Promise<void>(done => { releases.set(id, done); });
-        return { result: snapshot(id) };
+        const selected = snapshot(id);
+        if (rfcId && selected.reply) selected.reply = { ...selected.reply, mailbox_address: replyMailbox };
+        return { result: selected };
       }
       if (method === 'collection.mail.list') {
         if (holdMailbox) { holdMailbox = false; await new Promise<void>(done => { releaseMailbox = done; }); }
@@ -237,15 +264,19 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       ] } }; }
       if (method === 'mail_fact.email.get') return { result: { fact_count: 0, security_notice: false } };
       if (method === 'data.timeline') return { result: { entries: [] } };
-      if (method === 'mail.drafts.list') return { result: { drafts: saved ? [{ ...saved,
-        subject: saved.content.subject, sender_mail_instance: saved.content.sender_mail_instance }] : [], next_cursor: null } };
+      if (method === 'mail.drafts.list') return { result: { drafts: [...seeded, ...(saved ? [saved] : [])]
+        .filter(draft => (!args?.sender_mail_instance || draft.content.sender_mail_instance === args.sender_mail_instance)
+          && (!args?.in_reply_to || draft.content.in_reply_to === args.in_reply_to)
+          && (!args?.query || [draft.content.subject, ...draft.content.to].some(text => text.toLowerCase().includes(String(args.query).toLowerCase()))))
+        .map(({ content, ...draft }) => ({ ...draft, subject: content.subject, sender_mail_instance: content.sender_mail_instance })),
+      next_cursor: null } };
       if (method === 'mail.drafts.create' || method === 'mail.drafts.update') {
         saved = { draft_id: 'mad_00000000-0000-4000-8000-000000000001', incarnation: 'draft-incarnation',
           revision: (saved?.revision ?? 0) + 1, content: structuredClone(args?.content) as MailDraft['content'],
           origin_contract_id: null, created_at: 1_700_000_000_000, updated_at: 1_700_000_000_001 };
         return { result: structuredClone(saved) };
       }
-      if (method === 'mail.drafts.get') return { result: structuredClone(saved) };
+      if (method === 'mail.drafts.get') return { result: structuredClone(seeded.find(draft => draft.draft_id === args?.draft_id) ?? saved) };
       if (method === 'data.mirror.search' && args?.kind === 'files') return { result: { results: [
         { entity_id: 'file:file:' + '1'.repeat(32), label: 'Scope notes.txt' },
       ] } };
@@ -266,7 +297,8 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
       }
       return undefined;
     } });
-  }, { sending, thread, historyFails, messageCount, group, forwarding, triage: opts.triage, attachments, inbox: opts.inbox });
+  }, { sending, thread, historyFails, messageCount, group, forwarding, triage: opts.triage, attachments, inbox: opts.inbox,
+    draftDiscovery: opts.draftDiscovery });
   await page.goto(`${HARNESS_URL}?connection=source-answer&recipes=installed${opts.durableProfile ? '&server_profiles=multiple' : ''}`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/mail'));
@@ -277,6 +309,52 @@ const boot = async (page: Page, opts: { sending?: boolean; thread?: boolean; his
   await page.locator('[data-collection-record="mail-1"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Can you confirm the delivery date?');
 };
+
+test('mailbox Drafts and the exact email open the same saved replies', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await boot(page, { inbox: true, draftDiscovery: true });
+  const navigation = page.getByRole('navigation', { name: 'Mailbox navigation', exact: true });
+  await navigation.getByRole('link', { name: 'Drafts', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Drafts', exact: true })).toBeVisible();
+  await page.getByRole('searchbox', { name: 'Search saved drafts', exact: true }).fill('Updated');
+  await expect(page.getByRole('button', { name: 'First reply draft', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Clear search', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'First reply draft', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Other mailbox draft', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Updated reply draft', exact: true }).click();
+  await expect(field(page, 'body')).toHaveValue('Draft text for Updated reply draft.');
+  await expect(brief(page)).toBeHidden();
+  await dialog(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByRole('link', { name: 'Back to mailbox', exact: true }).click();
+
+  await page.locator('[data-collection-record="mail-64"]').click();
+  const email = page.getByRole('article', { name: 'Email message', exact: true });
+  await expect(email.getByRole('button', { name: 'Reply', exact: true })).toHaveCount(0);
+  await expect(email.getByRole('link', { name: 'Follow this work', exact: true })).toHaveCount(0);
+  await openMailActions(page);
+  await expect(email.getByRole('link', { name: 'Follow this work', exact: true })).toBeVisible();
+  await expect(email.getByRole('button', { name: 'Start another reply', exact: true })).toBeVisible();
+  await email.getByRole('button', { name: 'Open draft', exact: true }).click();
+  const choices = email.getByRole('group', { name: 'Saved replies to this email', exact: true });
+  await expect(choices.getByRole('button')).toHaveCount(2);
+  await choices.getByRole('button', { name: /Updated reply draft/ }).click();
+  await expect(field(page, 'body')).toHaveValue('Draft text for Updated reply draft.');
+  await openMailAi(dialog(page));
+  await expect(dialog(page).getByRole('button', { name: 'Revise with AI', exact: true })).toBeVisible();
+  await dialog(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(email.getByRole('button', { name: 'Open draft', exact: true })).toBeFocused();
+  await page.evaluate(() => window.__app.setHash('#data/mail/record/work/mail-63'));
+  await expect(email.getByRole('button', { name: 'Reply', exact: true })).toBeVisible();
+  await expect(email.getByRole('button', { name: 'Open draft', exact: true })).toHaveCount(0);
+  await email.getByRole('button', { name: 'Reply', exact: true }).click();
+  await field(page, 'body').fill('Saved from this message.');
+  await dialog(page).getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(dialog(page).locator('[data-mail-draft-status]')).toHaveText('Draft saved.');
+  await dialog(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+  await email.getByRole('button', { name: 'Open draft', exact: true }).click();
+  await expect(field(page, 'body')).toHaveValue('Saved from this message.');
+  expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
+});
 
 test.describe('Bulk inbox triage', () => {
   const selection = (page: Page) => page.getByRole('region', { name: 'Email selection', exact: true });
@@ -409,7 +487,7 @@ test.describe('Find in the Mail reader', () => {
   const status = (page: Page) => finder(page).getByRole('status');
   const refreshBody = async (page: Page, body: string) => {
     await page.evaluate(body => window.__mailCompose.setOriginalBody(body), body);
-    await email(page).getByRole('button', { name: 'Refresh email', exact: true }).click();
+    await openMailActions(page); await email(page).getByRole('button', { name: 'Refresh email', exact: true }).click();
     await expect(text(page)).toHaveText(body || '(Empty message)');
   };
 
@@ -450,7 +528,7 @@ test.describe('Find in the Mail reader', () => {
   test('keeps query, caret and match selection through a status reply and refresh, while isolating newer message selections', async ({ page }) => {
     await boot(page, { thread: true, triage: 'writable' }); await refreshBody(page, 'needle one\nneedle two\nneedle three');
     await email(page).getByRole('button', { name: 'Find in email', exact: true }).click(); await query(page).fill('needle'); await query(page).press('Enter');
-    await page.evaluate(() => window.__mailCompose.holdState()); await email(page).getByRole('button', { name: 'More', exact: true }).click();
+    await page.evaluate(() => window.__mailCompose.holdState()); await openMailActions(page);
     await email(page).getByRole('button', { name: 'Star email', exact: true }).click();
     await query(page).focus(); await query(page).evaluate((element: HTMLInputElement) => element.setSelectionRange(1, 4, 'backward'));
     await page.evaluate(() => window.__mailCompose.releaseState()); await expect(email(page)).toContainText('Email starred.');
@@ -498,7 +576,7 @@ test.describe('Find in the Mail reader', () => {
   test('keeps forwarded original text unmarked and leaves editor keyboard shortcuts to the compose dialog', async ({ page }) => {
     await boot(page); const body = 'A literal [a.*] and <img src=x>\nCafé 🧾'; await refreshBody(page, body);
     await email(page).getByRole('button', { name: 'Find in email', exact: true }).click(); await query(page).fill('[a.*]');
-    await email(page).getByRole('button', { name: 'Forward', exact: true }).click();
+    await openMailActions(page); await email(page).getByRole('button', { name: 'Forward', exact: true }).click();
     await expect(dialog(page)).toBeVisible();
     const original = await field(page, 'body').inputValue(); expect(original).toContain('[a.*]'); expect(original).toContain('<img src=x>'); expect(original).not.toContain('<mark');
     await field(page, 'body').fill('Keep my reply draft');
@@ -603,7 +681,7 @@ test('a newer email refresh retires a pending attachment open before its old res
   await expect.poll(() => page.evaluate(() => window.__mailAttachments.pending())).toBe(true);
   await expect(panel).toContainText('Checking attachment…');
   await page.evaluate(() => window.__mailAttachments.rename());
-  await page.getByRole('button', { name: 'Refresh email', exact: true }).click();
+  await openMailActions(page); await page.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await expect(panel).toContainText('Revised.txt');
   await page.evaluate(() => window.__mailAttachments.release());
   await expect(panel).not.toContainText('Invoice.txt');
@@ -616,6 +694,7 @@ test('a newer email refresh retires a pending attachment open before its old res
 test('Reply all checks fresh participants and carries the reviewed To/Cc through draft storage and approval on a phone', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await boot(page, { group: true });
+  await openMailActions(page);
   const all = page.getByRole('button', { name: 'Reply all', exact: true });
   await expect(all).toBeVisible();
   await page.evaluate(() => window.__mailCompose.setCopyRecipient('fresh-copy@example.test'));
@@ -657,6 +736,7 @@ test('Reply all checks fresh participants and carries the reviewed To/Cc through
 for (const change of ['participants', 'sending capability', 'mailbox identity'] as const) {
   test(`Reply all refuses a fresh read with changed ${change} without falling back to Reply`, async ({ page }) => {
     await boot(page, { group: true });
+    await openMailActions(page);
     const all = page.getByRole('button', { name: 'Reply all', exact: true });
     await expect(all).toBeVisible();
     if (change === 'participants') await page.evaluate(() => window.__mailCompose.setGroup(false));
@@ -672,6 +752,7 @@ for (const change of ['participants', 'sending capability', 'mailbox identity'] 
 
 test('ordinary Reply keeps only Reply-To even when Reply all is available', async ({ page }) => {
   await boot(page, { group: true });
+  await openMailActions(page);
   await expect(page.getByRole('button', { name: 'Reply all', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Reply', exact: true })).toBeVisible();
@@ -683,6 +764,7 @@ test('ordinary Reply keeps only Reply-To even when Reply all is available', asyn
 
 test('older message metadata keeps ordinary Reply without offering an unverified Reply all', async ({ page }) => {
   await boot(page, { forwarding: false });
+  await openMailActions(page);
   await expect(page.getByRole('button', { name: 'Reply all', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Forward', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
@@ -698,7 +780,7 @@ test('Forward quotes fresh original text, keeps recipients empty and carries rev
     window.__mailCompose.setCopyRecipient('fresh-copy@example.test');
     window.__mailCompose.setOriginalAttachments(true);
   });
-  await page.getByRole('button', { name: 'Forward', exact: true }).click();
+  await openMailActions(page); await page.getByRole('button', { name: 'Forward', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Forward', exact: true })).toBeVisible();
   await expect(page.locator('[data-form-array-item="to"]')).toHaveCount(0);
   await expect(page.locator('[data-form-array-item="cc"]')).toHaveCount(0);
@@ -747,7 +829,7 @@ test('Forward uses the selected sent email and lets the owner explicitly choose 
   await page.getByRole('navigation', { name: 'Messages in this conversation' }).locator('[data-mail-record="mail-2"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('sent a proposed date');
   await expect(page.getByRole('button', { name: 'Reply', exact: true })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Forward', exact: true }).click();
+  await openMailActions(page); await page.getByRole('button', { name: 'Forward', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'Forward', exact: true })).toBeVisible();
   const quoted = await field(page, 'body').inputValue();
   expect(quoted).toContain('From: owner@example.test');
@@ -771,6 +853,7 @@ test('Forward uses the selected sent email and lets the owner explicitly choose 
 for (const change of ['metadata', 'partial body', 'sending capability', 'mailbox identity'] as const) {
   test(`Forward refuses a fresh read with changed ${change}`, async ({ page }) => {
     await boot(page);
+    await openMailActions(page);
     const forward = page.getByRole('button', { name: 'Forward', exact: true });
     await expect(forward).toBeVisible();
     if (change === 'metadata') await page.evaluate(() => window.__mailCompose.setForwarding(false));
@@ -788,7 +871,7 @@ for (const change of ['metadata', 'partial body', 'sending capability', 'mailbox
 test('Forward remains unavailable with an explanation for a partial original', async ({ page }) => {
   await boot(page);
   await page.evaluate(() => window.__mailCompose.setPartialBody(true));
-  await page.getByRole('button', { name: 'Refresh email', exact: true }).click();
+  await openMailActions(page); await page.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Forward requires the full email text.');
   await expect(page.getByRole('button', { name: 'Forward', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Reply', exact: true })).toBeVisible();
@@ -797,7 +880,7 @@ test('Forward remains unavailable with an explanation for a partial original', a
 test('closing the reader cancels a pending Forward check', async ({ page }) => {
   await boot(page);
   await page.evaluate(() => window.__mailCompose.holdMessage('mail-1'));
-  await page.getByRole('button', { name: 'Forward', exact: true }).click();
+  await openMailActions(page); await page.getByRole('button', { name: 'Forward', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Checking email…', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '← Back', exact: true }).click();
   await expect(page.getByRole('article', { name: 'Email message' })).toHaveCount(0);
@@ -814,6 +897,7 @@ for (const mode of ['Reply all', 'Forward'] as const) {
   for (const action of ['Send', 'Save to mailbox', 'Schedule'] as const) {
     test(`${mode} refuses ${action} after the sending mailbox changes`, async ({ page }) => {
       await boot(page, { group: true });
+      await openMailActions(page);
       await page.getByRole('button', { name: mode, exact: true }).click();
       if (mode === 'Forward') {
         await page.locator('[data-form-array-add="to"]').click();
@@ -821,6 +905,7 @@ for (const mode of ['Reply all', 'Forward'] as const) {
       }
       await field(page, 'body').fill('Keep this reviewed message.');
       await page.evaluate(() => window.__mailCompose.setSenderMailbox('replacement@example.test'));
+      if (action !== 'Send') await openMailOptions(dialog(page));
       if (action === 'Schedule') {
         await page.getByRole('button', { name: 'Schedule…', exact: true }).click();
         await page.locator('[data-mail-draft-time]').fill('2099-12-01T12:00');
@@ -849,18 +934,20 @@ test('Mail action glyphs keep their names and native clicks on SVG paths reach t
     });
     await page.mouse.click(point.x, point.y);
   };
+  await openMailActions(page);
   const refresh = page.getByRole('button', { name: 'Refresh email', exact: true });
-  await expect(refresh).toHaveAttribute('title', 'Refresh email');
   await expect(refresh.locator('svg')).toHaveAttribute('aria-hidden', 'true');
   await page.evaluate(() => window.__mailCompose.setOriginalBody('Refreshed original text.'));
   await clickGlyph('Refresh email');
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Refreshed original text.');
   await page.screenshot({ path: testInfo.outputPath('mail-actions-mobile.png'), fullPage: true });
+  await openMailActions(page);
   await clickGlyph('Reply all');
   await expect(page.getByRole('dialog', { name: 'Reply all', exact: true })).toBeVisible();
   await clickGlyph('Close');
   await page.getByRole('button', { name: 'Discard draft', exact: true }).click();
   await expect(dialog(page)).toHaveCount(0);
+  await openMailActions(page);
   await clickGlyph('Forward');
   await expect(page.getByRole('dialog', { name: 'Forward', exact: true })).toBeVisible();
   expect(await field(page, 'body').inputValue()).toContain('Refreshed original text.');
@@ -871,7 +958,26 @@ test('drafts and refines a reply, preserves its mailbox and RFC headers in stora
   await boot(page);
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(dialog(page)).toBeVisible();
-  await expect(brief(page)).toBeFocused();
+  await expect(field(page, 'body')).toBeFocused();
+  await openMailAi(dialog(page));
+  const refine = dialog(page).getByText('Refine draft', { exact: true });
+  const original = dialog(page).getByText('View original email', { exact: true });
+  const viewOriginal = dialog(page).locator('.mail-compose-original-body');
+  const draftWithAi = dialog(page).getByRole('button', { name: 'Draft with AI', exact: true });
+  const reviseWithAi = dialog(page).getByRole('button', { name: 'Revise with AI', exact: true });
+  await expect(viewOriginal).toBeHidden();
+  await original.press('Enter');
+  await expect(viewOriginal).toContainText('Can you confirm the delivery date?');
+  await original.press('Enter');
+  await expect(refine).toBeHidden();
+  await expect(dialog(page).getByRole('button', { name: 'Schedule…', exact: true })).toHaveCount(0);
+  await expect(dialog(page).getByRole('button', { name: 'Save draft', exact: true })).toBeVisible();
+  await field(page, 'body').fill('A manual start.');
+  await expect(refine).toBeVisible();
+  await expect(reviseWithAi).toBeEnabled();
+  await field(page, 'body').fill('');
+  await expect(refine).toBeHidden();
+  await expect(draftWithAi).toBeEnabled();
   await expect(field(page, 'subject')).toHaveValue('Re: Delivery date');
   await expect(page.locator('[data-form-array-item="to"]')).toHaveValue('desk@example.test');
   await expect(page.locator('[data-action="select-mail-compose-sender"]')).toHaveCount(0);
@@ -882,8 +988,8 @@ test('drafts and refines a reply, preserves its mailbox and RFC headers in stora
   await copies.locator('[data-form-array-add="bcc"]').click();
   await copies.locator('[data-form-array-item="bcc"]').fill('private@example.test');
   await copies.locator('summary').click();
-  await brief(page).fill('Say I will review the scope before confirming the date.');
-  await page.getByRole('button', { name: 'Draft with AI', exact: true }).click();
+  await openMailAi(dialog(page)); await brief(page).fill('Say I will review the scope before confirming the date.');
+  await draftWithAi.click();
   await expect(field(page, 'body')).toHaveValue('I will review the revised scope before confirming a delivery date.');
   expect(await page.evaluate(() => window.__mailCompose.executions.map(call => call.recipe_id))).toEqual(['draft-composed-mail']);
   const ai = await page.evaluate(() => window.__mailCompose.executions[0]!.config);
@@ -891,6 +997,8 @@ test('drafts and refines a reply, preserves its mailbox and RFC headers in stora
   expect(ai.cc).toEqual(['copy@example.test']);
   expect(ai.bcc).toEqual(['private@example.test']);
   expect(ai).not.toHaveProperty('in_reply_to');
+  await expect(page.getByRole('button', { name: 'Polish', exact: true })).toHaveCount(0);
+  await refine.click();
   await page.getByRole('button', { name: 'Polish', exact: true }).click();
   await expect(field(page, 'body')).toHaveValue('Polished draft body.');
   await page.getByRole('button', { name: 'Undo last AI change', exact: true }).click();
@@ -915,20 +1023,81 @@ test('drafts and refines a reply, preserves its mailbox and RFC headers in stora
   expect(sent).toMatchObject({ recipe_id: 'send-composed-mail', config: {
     sender_mail_instance: 'work', in_reply_to: '<request@example.test>', references: ['<root@example.test>', '<request@example.test>'],
   } });
-  await page.evaluate(() => window.__app.setHash('#mail'));
+  await page.evaluate(() => {
+    window.__mailCompose.holdMessage('mail-1');
+    window.__app.setHash('#mail');
+  });
   await page.getByRole('button', { name: 'Re: Delivery date', exact: true }).click();
   await expect(field(page, 'body')).toBeFocused();
   await expect(copies.locator('[data-form-array-item="cc"]')).toBeVisible();
   await expect(copies.locator('[data-form-array-item="bcc"]')).toHaveValue('private@example.test');
-  await expect(page.getByRole('button', { name: 'Draft with AI', exact: true })).toBeDisabled();
   await expect(field(page, 'body')).toHaveValue('I will review the revised scope before confirming a delivery date.');
+  await expect(viewOriginal).toBeHidden();
+  await original.press('Enter');
+  await expect(dialog(page).getByText('Loading the original email…', { exact: true })).toBeVisible();
+  await openMailAi(dialog(page));
+  await expect(reviseWithAi).toBeDisabled();
+  await expect.poll(() => page.evaluate(() => window.__mailCompose.reads.at(-1))).toMatchObject({
+    slug: 'work', rfc_message_id: '<request@example.test>', record_id: 'mail-1',
+  });
+  await field(page, 'body').fill('My edits after reopening the saved reply.');
+  const save = dialog(page).getByRole('button', { name: 'Save draft', exact: true });
+  await save.click();
+  await expect.poll(() => page.evaluate(() => window.__mailCompose.saved()?.content.body))
+    .toBe('My edits after reopening the saved reply.');
+  await expect(save).toBeEnabled();
+  await page.evaluate(() => window.__mailCompose.releaseMessage('mail-1'));
+  await expect(viewOriginal).toContainText('Can you confirm the delivery date?');
+  await expect(reviseWithAi).toBeEnabled();
+  await openMailAi(dialog(page)); await brief(page).fill('Shorten this reply and keep the date unconfirmed.');
+  await reviseWithAi.click();
+  await expect.poll(() => page.evaluate(() => window.__mailCompose.executions.at(-1)?.config)).toMatchObject({
+    body: 'My edits after reopening the saved reply.',
+    original_body: expect.stringContaining('Can you confirm the delivery date?'),
+    brief: 'Shorten this reply and keep the date unconfirmed.',
+  });
+});
+
+test('a missing original leaves a saved reply editable while a retry restores its source', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 600 });
+  await boot(page);
+  await page.getByRole('button', { name: 'Reply', exact: true }).click();
+  await field(page, 'body').fill('Saved reply.');
+  await dialog(page).getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(dialog(page).locator('[data-mail-draft-status]')).toHaveText('Draft saved.');
+  await dialog(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.evaluate(() => {
+    window.__mailCompose.setOriginalMissing(true);
+    window.__app.setHash('#mail');
+  });
+  await page.getByRole('button', { name: 'Re: Delivery date', exact: true }).click();
+  const original = dialog(page).getByText('View original email', { exact: true });
+  await openMailAi(dialog(page));
+  const revise = dialog(page).getByRole('button', { name: 'Revise with AI', exact: true });
+  await original.press('Enter');
+  await expect(dialog(page).getByText('The original email could not be loaded.', { exact: true })).toBeVisible();
+  await expect(revise).toBeDisabled();
+  await page.evaluate(() => {
+    window.__mailCompose.setOriginalMissing(false);
+    window.__mailCompose.holdMessage('mail-1');
+    window.__mailCompose.setOriginalBody('The date is <Friday>.');
+  });
+  await dialog(page).getByRole('button', { name: 'Retry loading original email', exact: true }).click();
+  await expect(dialog(page).getByText('Loading the original email…', { exact: true })).toBeVisible();
+  await field(page, 'body').fill('My edits while loading.');
+  await page.evaluate(() => window.__mailCompose.releaseMessage('mail-1'));
+  await expect(dialog(page).getByText('The date is <Friday>.', { exact: true })).toBeVisible();
+  await expect(field(page, 'body')).toHaveValue('My edits while loading.');
+  await expect(field(page, 'body')).toBeFocused();
+  await expect(revise).toBeEnabled();
+  expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
 });
 
 test('drafts new mail from a brief and preserves newer typing and undo boundaries during delayed or failed AI calls', async ({ page }) => {
   await boot(page);
   await page.evaluate(() => window.__app.setHash('#mail'));
   await page.getByRole('button', { name: 'New mail', exact: true }).click();
-  await brief(page).fill('Ask for the revised scope.');
+  await openMailAi(dialog(page)); await brief(page).fill('Ask for the revised scope.');
   await field(page, 'subject').fill('Scope question');
   await field(page, 'subject').press('Enter');
   await expect(brief(page)).toHaveValue('Ask for the revised scope.');
@@ -939,7 +1108,9 @@ test('drafts new mail from a brief and preserves newer typing and undo boundarie
   await page.evaluate(() => window.__mailCompose.releaseAI());
   await expect(page.getByRole('alert')).toContainText('newer text untouched');
   await expect(field(page, 'body')).toHaveValue('My newer words.');
-  await page.getByRole('button', { name: 'Draft with AI', exact: true }).click();
+  await openMailAi(dialog(page));
+  const revise = dialog(page).getByRole('button', { name: 'Revise with AI', exact: true });
+  await revise.click();
   await expect(field(page, 'body')).toHaveValue('I will review the revised scope before confirming a delivery date.');
   expect(await page.evaluate(() => window.__mailCompose.executions[0]!.config.original_body)).toBe('');
   await field(page, 'body').fill('My edited draft.');
@@ -947,13 +1118,13 @@ test('drafts new mail from a brief and preserves newer typing and undo boundarie
   await expect(field(page, 'body')).toHaveValue('My edited draft.');
   await expect(page.getByRole('alert')).toContainText('message changed');
   await page.evaluate(() => window.__mailCompose.failAI());
-  await page.getByRole('button', { name: 'Draft with AI', exact: true }).click();
+  await revise.click();
   await expect(page.getByRole('alert')).toContainText('unavailable');
   await expect(field(page, 'body')).toHaveValue('My edited draft.');
   await expect(brief(page)).toHaveValue('Ask for the revised scope.');
   await page.evaluate(() => window.__mailCompose.holdAI());
-  await page.getByRole('button', { name: 'Draft with AI', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Drafting…', exact: true })).toBeVisible();
+  await revise.click();
+  await expect(page.getByRole('button', { name: 'Revising…', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Close', exact: true }).click();
   await page.getByRole('button', { name: 'Discard draft', exact: true }).click();
   await page.getByRole('button', { name: 'New mail', exact: true }).click();
@@ -967,14 +1138,14 @@ test('requires the original mailbox to send, rechecks before opening and sending
   await expect(page.getByRole('button', { name: 'Reply', exact: true })).toHaveCount(0);
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Sending is unavailable');
   await page.evaluate(() => window.__mailCompose.setSending(true));
-  await page.getByRole('button', { name: 'Refresh email', exact: true }).click();
+  await openMailActions(page); await page.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Reply', exact: true })).toBeEnabled();
   await page.evaluate(() => window.__mailCompose.setSending(false));
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(dialog(page)).toHaveCount(0);
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Sending is unavailable');
   await page.evaluate(() => window.__mailCompose.setSending(true));
-  await page.getByRole('button', { name: 'Refresh email', exact: true }).click();
+  await openMailActions(page); await page.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await field(page, 'body').fill('Manually written reply.');
   await page.evaluate(() => window.__mailCompose.setSending(false));
@@ -989,7 +1160,7 @@ test('keeps a phone reply inside the dialog, guards unsaved instructions, and re
   await page.setViewportSize({ width: 390, height: 844 });
   await boot(page);
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
-  await brief(page).fill('Ask for more detail.');
+  await openMailAi(dialog(page)); await brief(page).fill('Ask for more detail.');
   await page.getByRole('button', { name: 'Close', exact: true }).focus();
   await page.keyboard.press('Shift+Tab');
   const send = dialog(page).getByRole('button', { name: 'Send', exact: true });
@@ -1015,13 +1186,15 @@ test('browses received and sent conversation messages on desktop and replies to 
   await index.locator('[data-mail-record="mail-2"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('sent a proposed date');
   await expect(page.getByRole('button', { name: 'Reply', exact: true })).toHaveCount(0);
+  await openMailActions(page);
   await expect(page.getByRole('link', { name: 'Follow this work' })).toHaveAttribute('href', /mail-2/);
   await index.locator('[data-mail-record="mail-3"]').click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('revised date is Friday');
+  await openMailActions(page);
   await expect(page.getByRole('link', { name: 'Follow this work' })).toHaveAttribute('href', /mail-3/);
   await page.screenshot({ path: testInfo.outputPath('conversation-desktop.png'), fullPage: true });
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
-  await brief(page).fill('Confirm Friday.');
+  await openMailAi(dialog(page)); await brief(page).fill('Confirm Friday.');
   await page.getByRole('button', { name: 'Draft with AI', exact: true }).click();
   expect(await page.evaluate(() => window.__mailCompose.executions.at(-1)?.config.original_body)).toContain('revised date is Friday');
   await page.getByRole('button', { name: 'Save draft', exact: true }).click();
@@ -1065,6 +1238,7 @@ test('keeps phone conversation selection correct through delayed reads and retry
   await expect(page.getByRole('button', { name: 'Refresh conversation', exact: true })).toBeEnabled();
   await expect(card('mail-0')).toHaveAttribute('aria-expanded', 'true');
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Original conversation context');
+  await openMailActions(page);
   await expect(page.getByRole('link', { name: 'Follow this work' })).toHaveAttribute('href', /mail-0/);
   await page.getByRole('button', { name: 'Refresh conversation', exact: true }).click();
   await expect(page.getByRole('article', { name: 'Email message' })).toContainText('Original conversation context');
@@ -1100,6 +1274,7 @@ test('keeps the current message visible in a long conversation index while readi
   await expect(current).toBeFocused();
   await expect(current).toBeInViewport();
   await page.evaluate(() => window.__mailCompose.holdMessage('mail-30'));
+  await openMailActions(page);
   const refresh = page.getByRole('button', { name: 'Refresh email', exact: true });
   await refresh.focus();
   await refresh.press('Enter');
@@ -1172,10 +1347,10 @@ test('mail triage requires a successful check after a lost response and reconcil
   await expect(article.getByRole('alert')).toContainText('Refresh this email before trying another change.');
   await more.click(); await expect(article.getByRole('button', { name: 'Star email', exact: true })).toBeDisabled();
   await page.evaluate(() => window.__mailCompose.failStateRead(true));
-  await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
+  await openMailActions(page); await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await expect(article.getByRole('button', { name: 'Star email', exact: true })).toBeDisabled();
   await page.evaluate(() => window.__mailCompose.failStateRead(false));
-  await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
+  await openMailActions(page); await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await expect(article.getByRole('button', { name: 'Remove star', exact: true })).toBeEnabled();
   await expect(page.getByRole('navigation', { name: 'Messages in this conversation' }).locator('[data-mail-record="mail-1"]')).toContainText('Starred');
   expect(await page.evaluate(() => window.__mailCompose.stateChanges.length)).toBe(1);
@@ -1189,7 +1364,7 @@ test('mail triage checks keep the mailbox list current when conversation history
   await more.click(); await article.getByRole('button', { name: 'Mark as read', exact: true }).click();
   await expect(article).toContainText('Marked as read.');
   await page.evaluate(() => window.__mailCompose.setRemoteFlags('mail-1', { is_read: false, is_flagged: false }));
-  await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
+  await openMailActions(page); await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await expect(status).toHaveText('Unread');
   await expect(article).not.toContainText('Marked as read.');
   await page.getByRole('button', { name: '← Back', exact: true }).click();
@@ -1200,7 +1375,7 @@ test('mail triage checks keep the mailbox list current when conversation history
   await more.click(); await article.getByRole('button', { name: 'Mark as read', exact: true }).click();
   await expect(article.getByRole('alert')).toContainText('Refresh this email');
   await expect(status).toHaveText('Last confirmed: Unread');
-  await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
+  await openMailActions(page); await article.getByRole('button', { name: 'Refresh email', exact: true }).click();
   await expect(status).toHaveText('Read');
   await page.getByRole('button', { name: '← Back', exact: true }).click();
   await expect(page.locator('[data-collection-record="mail-1"] .col-explorer-mail-status')).not.toContainText('Unread');
@@ -1235,7 +1410,7 @@ const reopenMail = async (page: Page, reload = false): Promise<void> => {
 test('recovery restores incomplete reply fields, instructions, attachments and RFC context after reload', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await boot(page, { group: true, durableProfile: true });
-  await page.getByRole('button', { name: 'Reply all', exact: true }).click();
+  await openMailActions(page); await page.getByRole('button', { name: 'Reply all', exact: true }).click();
   await page.locator('[data-form-array-item="to"]').first().fill('  unfinished@');
   await page.locator('[data-form-array-add="to"]').click();
   const copies = page.locator('[data-mail-compose-copy-recipients]');
@@ -1244,7 +1419,7 @@ test('recovery restores incomplete reply fields, instructions, attachments and R
   await page.locator('[data-form-array-item="bcc"]').fill('private@');
   await field(page, 'subject').fill('Unfinished scope question');
   await field(page, 'body').fill('My reply 👋\nStill in progress.\n');
-  await brief(page).fill('Ask about the revised scope.');
+  await openMailAi(dialog(page)); await brief(page).fill('Ask about the revised scope.');
   await page.getByRole('button', { name: 'Attach a file', exact: true }).click();
   const picker = page.getByRole('dialog', { name: 'Attach files', exact: true });
   await picker.getByRole('checkbox', { name: 'Scope notes.txt' }).check();
@@ -1267,7 +1442,8 @@ test('recovery restores incomplete reply fields, instructions, attachments and R
   expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
   await page.locator('[data-form-array-item="to"]').first().fill('desk@example.test');
   await page.locator('[data-form-array-item="bcc"]').fill('private@example.test');
-  await page.getByRole('button', { name: 'Draft with AI', exact: true }).click();
+  await openMailAi(dialog(page));
+  await page.getByRole('button', { name: 'Revise with AI', exact: true }).click();
   await expect(field(page, 'body')).toHaveValue('I will review the revised scope before confirming a delivery date.');
   expect(await page.evaluate(() => window.__mailCompose.executions[0]!.config.original_body)).toContain('Can you confirm the delivery date?');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
@@ -1399,7 +1575,7 @@ test('recovery also keeps unfinished mail created from Chat', async ({ page }) =
   await page.goto(`${HARNESS_URL}?recipes=installed&server_profiles=multiple&chat=session#chat/session/chat_1`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.getByRole('button', { name: 'New mail', exact: true }).click();
-  await field(page, 'body').fill('Started from Chat.'); await brief(page).fill('An unfinished Chat instruction.');
+  await field(page, 'body').fill('Started from Chat.'); await openMailAi(dialog(page)); await brief(page).fill('An unfinished Chat instruction.');
   await reopenMail(page, true);
   await recoveries(page).getByRole('button', { name: 'Restore message', exact: true }).click();
   await expect(field(page, 'body')).toHaveValue('Started from Chat.');
@@ -1744,10 +1920,10 @@ declare global { interface Window { __mailCompose: {
   setSenderMailbox(value: string): void;
   setSendOutcome(value: 'held' | 'sent' | 'lost' | 'incomplete'): void; reviseSaved(): void;
   setForwarding(value: boolean): void; setPartialBody(value: boolean): void;
-  setOriginalBody(value: string): void; setOriginalAttachments(value: boolean): void;
+  setOriginalBody(value: string): void; setOriginalMissing(value: boolean): void; setOriginalAttachments(value: boolean): void;
   holdSend(): void; releaseSend(): void;
   holdMailbox(): void; mailboxPending(): boolean; mailboxReplies(): number; releaseMailbox(): void;
-  reads: Array<{ record_id: string; conversation?: unknown }>;
+  reads: Array<{ record_id: string; conversation?: unknown; rfc_message_id?: string; slug?: string }>;
   stateChanges: MailMessageStateChange[];
   setMessageAccess(id: string, value: { mark: boolean; star: boolean }): void;
   setMessageIdentity(id: string, value: string): void;
@@ -1797,14 +1973,14 @@ test.describe('Keep and find unfinished mail', () => {
   }, body);
 
   test('keeps a reply with unfinished recipients, files, AI instructions and RFC context, traverses every leave choice and resumes from search', async ({ page }) => {
-    await boot(page, { group: true, durableProfile: true }); await page.getByRole('button', { name: 'Reply all', exact: true }).click();
+    await boot(page, { group: true, durableProfile: true }); await openMailActions(page); await page.getByRole('button', { name: 'Reply all', exact: true }).click();
     await page.locator('[data-form-array-item="to"]').first().fill('  unfinished@');
     await page.locator('[data-form-array-add="to"]').click();
     const copies = page.locator('[data-mail-compose-copy-recipients]');
     if (!(await copies.evaluate(node => (node as HTMLDetailsElement).open))) await copies.locator('summary').click();
     await page.locator('[data-form-array-add="bcc"]').click(); await page.locator('[data-form-array-item="bcc"]').fill('private@');
     await field(page, 'subject').fill('Kestrel reply'); await field(page, 'body').fill('Café 👋\nLatest reply notes.\n');
-    await brief(page).fill('Kestrel AI instructions'); await page.getByRole('button', { name: 'Attach a file', exact: true }).click();
+    await openMailAi(dialog(page)); await brief(page).fill('Kestrel AI instructions'); await page.getByRole('button', { name: 'Attach a file', exact: true }).click();
     const picker = page.getByRole('dialog', { name: 'Attach files', exact: true });
     await picker.getByRole('checkbox', { name: 'Scope notes.txt' }).check(); await picker.getByRole('button', { name: 'Attach', exact: true }).click();
     await page.getByRole('button', { name: 'Close', exact: true }).click();
@@ -1821,7 +1997,8 @@ test.describe('Keep and find unfinished mail', () => {
     await expect(page.locator('[data-form-array-item="to"]').first()).toHaveValue('  unfinished@');
     await expect(page.locator('[data-form-array-item="bcc"]')).toHaveValue('private@'); expect(await page.evaluate(() => window.__mailCompose.executions)).toEqual([]);
     await page.locator('[data-form-array-item="to"]').first().fill('desk@example.test'); await page.locator('[data-form-array-item="bcc"]').fill('private@example.test');
-    await page.getByRole('button', { name: 'Draft with AI', exact: true }).click(); await expect(field(page, 'body')).toHaveValue('I will review the revised scope before confirming a delivery date.');
+    await openMailAi(dialog(page));
+  await page.getByRole('button', { name: 'Revise with AI', exact: true }).click(); await expect(field(page, 'body')).toHaveValue('I will review the revised scope before confirming a delivery date.');
     expect(await page.evaluate(() => window.__mailCompose.executions[0]?.config.original_body)).toContain('Can you confirm the delivery date?');
     await keep(page); await expect(input).toHaveValue('Kestrel AI instructions'); await expect(result(page)).toBeFocused();
   });
@@ -1846,7 +2023,7 @@ test.describe('Keep and find unfinished mail', () => {
   });
 
   test('keeps a forward with its quoted original and attachment warning without sending or copying original recipients', async ({ page }) => {
-    await boot(page, { durableProfile: true, attachments: true }); await page.getByRole('button', { name: 'Forward', exact: true }).click();
+    await boot(page, { durableProfile: true, attachments: true }); await openMailActions(page); await page.getByRole('button', { name: 'Forward', exact: true }).click();
     await field(page, 'subject').fill('Kestrel forwarded context'); const body = await field(page, 'body').inputValue(); await keep(page);
     await search(page, 'Kestrel'); await result(page).click(); await expect(page.getByRole('dialog', { name: 'Forward', exact: true })).toBeVisible();
     await expect(field(page, 'body')).toHaveValue(body); await expect(dialog(page)).toContainText('Original attachments are not added automatically');

@@ -342,6 +342,11 @@ describe('D-402 slice F3b — what the owner already granted covers the run: no 
     expect((await f.open()).map((ask) => ask.handler_kind)).toEqual([]);
     expect(inJob.awaiting_approval, JSON.stringify(inJob.errors)).toBeFalsy();
     expect(f.clicks()).toBe(1);
+    // 2026-11-26 (the owner: "do add 'for this job'") — the app is told the pass is for this job.
+    expect(inJob.let_through).toEqual({ caller: { kind: 'ai_app', contract_id: 'k-claude' }, writes: [{ by: 'job_pass', count: 1 }] });
+    expect((projectRunResultForAgent(inJob) as { ran_without_asking?: string }).ran_without_asking)
+      .toBe('What it changed ran without asking the user, since the user gave this recipe a site pass for that site, for this job.'
+        + ' If the user asks you to check with them first again, recued_stopAllowing gives that up.');
     f.jobs.end(app);
     expect((await f.run('n2', APP_SOURCE)).awaiting_approval).toBe(true);
     expect((await f.open())[0]!.handler_kind).toBe(RUN_QUESTION_ASK_KIND);

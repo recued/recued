@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { AutoRunStatusEntry, EventTrigger, ServerSchedule } from '@recued/contracts';
+import type { AutoRunStatusEntry, EventTrigger, PromptSchedule, PromptScheduleInput, ServerSchedule } from '@recued/contracts';
 import { FIXED_NOW, HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 
 /**
@@ -196,6 +196,133 @@ const scheduleWorkspace = (page: Page) => page.locator('[data-recued-schedule-wo
 const scheduleWorkspaceRow = (page: Page, id: number) =>
   scheduleWorkspace(page).locator(`[${AUTOMATION_ROW}="schedule:desk-schedule-${id}"]`);
 const scheduleInspector = (page: Page) => scheduleWorkspace(page).getByRole('region', { name: 'Schedule details', exact: true });
+
+test('Automation keeps new prompt actions in reach through resize, delayed timing and save retry', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => {
+    const released = (event: string) => new Promise<void>(resolve => {
+      window.addEventListener(event, () => resolve(), { once: true });
+    });
+    const delayedPreview = released('release-new-prompt-preview');
+    const refused = released('release-new-prompt-refusal');
+    const confirm = released('release-new-prompt-success');
+    let saved: PromptSchedule | undefined;
+    const writes: PromptScheduleInput[] = [];
+    window.__connectionsFixture = async (method, raw) => {
+      if (method === 'chat.schedules.list') return { result: saved ? [saved] : [] };
+      if (method === 'chat.schedule.preview') {
+        const { mode, time_zone } = raw as PromptScheduleInput;
+        if (time_zone === 'America/New_York') {
+          sessionStorage.setItem('new-prompt-preview-pending', 'true');
+          await delayedPreview;
+        }
+        const now = Date.now();
+        const next = Math.ceil(now / 60_000) * 60_000 + 86_400_000;
+        return { result: { mode, time_zone, calculated_at: now,
+          next_runs: mode === 'recurring' ? [next, next + 2 * 86_400_000, next + 7 * 86_400_000] : [next] } };
+      }
+      if (method !== 'chat.schedule.create') return undefined;
+      const input = raw as PromptScheduleInput;
+      writes.push(input);
+      sessionStorage.setItem('new-prompt-writes', JSON.stringify(writes));
+      if (writes.length === 1) {
+        await refused;
+        return { error: { code: 'bad_request', message: 'The schedule was not saved.' } };
+      }
+      await confirm;
+      const { run_at, ...settings } = input;
+      saved = { ...settings, ...(run_at ? { run_at: Date.parse(run_at) } : {}),
+        schedule_id: 'saved-desktop-prompt', session_id: 'desktop-prompt-chat', enabled: true, revision: 1,
+        created_at: Date.now(), next_run_at: Date.now() + 86_400_000, last_run_at: null, last_turn_id: null, last_status: null };
+      return { result: saved };
+    };
+  });
+  await page.goto(`${HARNESS_URL}?automation=rules#automation/schedules`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const workspace = scheduleWorkspace(page);
+  const add = workspace.getByRole('button', { name: 'Add schedule', exact: true });
+  const open = async () => {
+    await add.press('Enter');
+    await page.getByLabel('Schedule type', { exact: true }).selectOption('prompt');
+  };
+  const pane = workspace.getByRole('region', { name: 'New scheduled prompt', exact: true });
+  const panel = page.locator('[data-recued-automation-route] [data-prompt-schedules]');
+  const title = panel.getByLabel('Title', { exact: true });
+  const cancel = panel.getByRole('button', { name: 'Cancel', exact: true });
+  const create = panel.getByRole('button', { name: 'Create schedule', exact: true });
+  await open();
+  await expect(pane.getByLabel('Title', { exact: true })).toBeFocused();
+  await expect(workspace.locator('.automation-rule-select').first()).toBeInViewport();
+  await expect(cancel).toBeInViewport({ ratio: 1 });
+  await cancel.press('Enter');
+  await expect(pane).toHaveCount(0);
+  await expect(add).toBeFocused();
+
+  await open();
+  await title.fill('Morning inbox briefing');
+  const request = panel.getByLabel('Request to run', { exact: true });
+  const draft = 'Summarize unread work mail and flag urgent threads.';
+  await request.fill(draft);
+  await panel.getByLabel('Run', { exact: true }).selectOption('recurring');
+  await panel.getByLabel('Repeat', { exact: true }).selectOption('selected_days');
+  await panel.getByLabel('Time', { exact: true }).fill('08:30');
+  await panel.getByLabel('Monday', { exact: true }).check();
+  await panel.getByLabel('Wednesday', { exact: true }).check();
+  const zone = panel.getByLabel('Recurring timezone', { exact: true });
+  await zone.fill('New York');
+  await panel.getByRole('option', { name: 'America/New_York', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('new-prompt-preview-pending'))).toBe('true');
+  await expect.poll(() => pane.locator('.prompt-schedule-fields').evaluate(body => body.scrollTop)).toBeGreaterThan(0);
+  await expect(create).toBeInViewport({ ratio: 1 });
+  await expect(panel.getByRole('button', { name: 'Keep draft for later' })).toBeInViewport({ ratio: 1 });
+  await request.evaluate(element => {
+    const field = element as HTMLTextAreaElement;
+    field.focus();
+    field.setSelectionRange(10, 16);
+  });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(pane).toHaveCount(0);
+  await expect(request).toBeFocused();
+  await page.evaluate(() => window.dispatchEvent(new Event('release-new-prompt-preview')));
+  const preview = panel.getByRole('region', { name: 'Schedule preview' });
+  await expect(preview.getByRole('heading')).toContainText('America/New_York');
+  await expect(request).toHaveValue(draft);
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(pane.getByLabel('Request to run', { exact: true })).toBeFocused();
+  expect(await request.evaluate(element => {
+    const field = element as HTMLTextAreaElement;
+    return [field.selectionStart, field.selectionEnd];
+  })).toEqual([10, 16]);
+  await expect(create).toBeInViewport({ ratio: 1 });
+
+  const writes = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('new-prompt-writes') ?? '[]') as PromptScheduleInput[]);
+  const pending = panel.getByRole('button', { name: 'Creating schedule…', exact: true });
+  await create.press('Enter');
+  await expect(pending).toBeDisabled();
+  await expect(pending).toBeInViewport({ ratio: 1 });
+  await expect(cancel).toBeDisabled();
+  await pending.dispatchEvent('click');
+  await expect.poll(async () => (await writes()).length).toBe(1);
+  await page.evaluate(() => window.dispatchEvent(new Event('release-new-prompt-refusal')));
+  await expect(panel.getByRole('alert')).toContainText('Your draft is kept');
+  await expect(panel.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  await expect(create).toBeFocused();
+  await expect(request).toHaveValue(draft);
+
+  await create.press('Enter');
+  await expect(pending).toBeInViewport({ ratio: 1 });
+  await expect.poll(async () => (await writes()).length).toBe(2);
+  const [first, retried] = await writes();
+  expect(retried).toEqual(first);
+  expect(retried).toMatchObject({ title: 'Morning inbox briefing', prompt: draft,
+    cron_expression: '30 8 * * 1,3', time_zone: 'America/New_York' });
+  await page.evaluate(() => window.dispatchEvent(new Event('release-new-prompt-success')));
+  await expect(pane).toHaveCount(0);
+  await expect(panel.getByRole('article', { name: 'Morning inbox briefing', exact: true })).toBeVisible();
+  await expect(add).toBeFocused();
+  expect(await writes()).toHaveLength(2);
+});
 
 test('Automation desktop schedule review keeps the filtered list and exact selected row through switching and Back', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 720 });

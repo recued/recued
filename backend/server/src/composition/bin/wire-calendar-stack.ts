@@ -85,6 +85,8 @@ export interface ComposeCalendarStackBootDeps {
   isVaultUnlocked?: () => boolean;
   /** D-188 — the master pause: the poll loops are deferred while it holds, as while sealed. */
   isPaused?: () => boolean;
+  /** D-403 — the disk at its floor: the poll loops are deferred while it holds, as while paused. */
+  isStorageHeld?: () => boolean;
 }
 
 export const composeCalendarBoot = (
@@ -101,6 +103,7 @@ export const composeCalendarBoot = (
     resolveOAuthConfig,
     isVaultUnlocked,
     isPaused,
+    isStorageHeld,
     getCollectionRegistry,
   } = deps;
 
@@ -142,7 +145,10 @@ export const composeCalendarBoot = (
       ...(auditLog ? { auditLog } : {}),
       ...(contactStore
         ? {
-            onEventUpserted: (payload, prev) => {
+            onEventUpserted: (payload, prev, ctx) => {
+              // D-403 — fetched again after the owner moved the start date back: its people were
+              // counted when it first came, and the purge took nothing back.
+              if (ctx?.relisted) return;
               // D-121 Phase 1 — derive contacts from organizer +
               // attendees. Errors swallowed inside the collection's
               // try/catch so a bad row never rolls back ingest.
@@ -164,13 +170,9 @@ export const composeCalendarBoot = (
         if (gateRegistry) {
           const existing = gateRegistry.get(name);
           if (existing) return existing;
-          // 512 MB default — matches the calendar spec's per-instance
-          // quota. Users widen via TOML.
-          return gateRegistry.register(name, {
-            quota: 512 * 1024 * 1024,
-            reservePct: 10,
-            initialUsage: 0,
-          });
+          // D-403 — no quota of its own, as a mailbox: a calendar takes what the disk allows
+          // above the floor. Its 512 MB was a number nothing acted on.
+          return gateRegistry.register(name, { limit: 'disk', initialUsage: 0 });
         }
         // Practically unreachable: bin.ts only constructs the stack
         // when `db` is present, and gateRegistry tracks `db`. Defensive
@@ -189,6 +191,7 @@ export const composeCalendarBoot = (
       ...(deps.managedOAuth ? { managedOAuth: deps.managedOAuth } : {}),
       ...(isVaultUnlocked ? { isVaultUnlocked } : {}),
       ...(isPaused ? { isPaused } : {}),
+      ...(isStorageHeld ? { isStorageHeld } : {}),
       // `calendar-list` reads a day on the owner's clock, all-day events too.
       ownerTimeZone,
       factories: [

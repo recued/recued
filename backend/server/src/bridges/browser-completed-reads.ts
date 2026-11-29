@@ -1,6 +1,7 @@
 import { BROWSER_COMPLETED_READS_CHARS, BROWSER_COMPLETED_DATA_CHARS, isBrowserFieldEvidence,
   type BrowserCompletedData, type BrowserCompletedRead, type BrowserFailureDetails, type BrowserPageObservation } from '@recued/contracts';
 import { limitPageObservation } from './browser-page-observation.js';
+import { outlineForPreview } from './page-outline.js';
 
 export interface CompletedBrowserRead {
   step: number; page: string; url?: string; title?: string; data: Record<string, unknown>;
@@ -39,7 +40,7 @@ export const completedBrowserReads = (reads: readonly CompletedBrowserRead[], fa
     const form = typeof read.data.outline === 'string' ? 'outline' : typeof read.data.text === 'string' ? 'text'
       : typeof read.data.lines === 'string' ? 'lines' : undefined;
     if (!form) { truncated = true; continue; }
-    const content = read.data[form] as string;
+    const content = form === 'outline' ? outlineForPreview(read.data)! : read.data[form] as string;
     const loading = read.data.loading === true;
     const observation: BrowserPageObservation = { state: 'snapshot', page: read.page,
       ...(read.url && read.url.length <= 2_048 ? { url: read.url } : {}),

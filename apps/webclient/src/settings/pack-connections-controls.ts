@@ -59,6 +59,8 @@ export const PACK_CONNECTIONS_ATTR = 'data-recued-pack-connections';
 export const PACK_CONNECTIONS_ROW_ATTR = 'data-recued-pack-connection';
 /** On a row's action buttons: `make-default` / `remove` / `confirm-remove` / `keep`. */
 export const PACK_CONNECTIONS_ACTION_ATTR = 'data-recued-pack-connection-action';
+/** Identifies the Make default button and the status that replaces it. */
+export const PACK_CONNECTIONS_DEFAULT_FOCUS_ATTR = 'data-recued-pack-connection-default-focus';
 /** The Add another select and its button. */
 export const PACK_CONNECTIONS_ADD_SELECT_ATTR = 'data-recued-pack-connection-add-select';
 export const PACK_CONNECTIONS_ADD_ATTR = 'data-recued-pack-connection-add';
@@ -379,7 +381,11 @@ export const createPackConnectionsController = (
       row.setAttribute(PACK_CONNECTIONS_ROW_ATTR, connection.connection_name);
       const name = el(row, 'span', 'pc-name', connection.display_name);
       name.title = connection.connection_name;
-      if (connection.is_default) el(row, 'span', 'pc-badge', COPY.default_badge);
+      if (connection.is_default) {
+        const badge = el(row, 'span', 'pc-badge', COPY.default_badge);
+        badge.tabIndex = -1;
+        badge.setAttribute(PACK_CONNECTIONS_DEFAULT_FOCUS_ATTR, key);
+      }
       if (!connection.enrolled) {
         el(row, 'span', 'pc-note', heldBy !== undefined ? COPY.not_set_up_held : COPY.not_set_up);
         // The holder's list is changed on the holder; this pack's own gets the
@@ -438,7 +444,12 @@ export const createPackConnectionsController = (
         continue;
       }
       if (!connection.is_default && connection.enrolled) {
-        button(actions, COPY.make_default, 'make-default', false, isBusy, () => write(callers!.setDefault, change));
+        // Keep the action focusable while write() guards against a second submit.
+        const makeDefault = button(actions, COPY.make_default, 'make-default', false, false, () => {
+          write(callers!.setDefault, change);
+        });
+        makeDefault.setAttribute(PACK_CONNECTIONS_DEFAULT_FOCUS_ATTR, key);
+        if (isBusy) makeDefault.setAttribute('aria-disabled', 'true');
       }
       button(actions, COPY.remove, 'remove', false, isBusy, () => {
         access.refresh();

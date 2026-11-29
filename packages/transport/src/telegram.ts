@@ -70,7 +70,7 @@ const TELEGRAM_TEXT_LIMIT = 4096;
  *  they might not (astral-plane characters in an arg value). Losing ~96
  *  characters of detail costs the reader nothing; losing the whole
  *  notification costs them the decision. */
-const TELEGRAM_TEXT_BUDGET = TELEGRAM_TEXT_LIMIT - 96;
+export const TELEGRAM_TEXT_BUDGET = TELEGRAM_TEXT_LIMIT - 96;
 
 /** Fit any outbound Telegram text to the budget. Applied at every send
  *  site, not just the composed ones — `closePrompt` re-sends the message

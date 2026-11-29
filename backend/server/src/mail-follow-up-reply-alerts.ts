@@ -57,6 +57,9 @@ const message = (watch: MailFollowUp, state: ReplyNoticeState, base?: string | n
       : state === 'stopped' ? 'Reply alerts are off for this watch. You can still review its conversation in Mail.'
       : 'The received reply could not be confirmed. Open the watch to review the conversation.',
     ...(base ? { link_url: base.replace(/\/+$/, '') + '/' + hash } : {}),
+    // D-408 slice 7b — the reply, by its ids: the owner's Telegram or Slack reply to this alert reads it.
+    ...(state === 'ready' && watch.reply_ref
+      ? { mail_ref: { slug: watch.reply_ref.slug, record_id: watch.reply_ref.record_id } } : {}),
   };
 };
 

@@ -17,6 +17,7 @@ import type { ChatOrchestrator } from '../../chat-orchestrator.js';
 import { detectMailAttachmentMimeType } from '../../collections/mail/provider.js';
 import { looksLikeAudio } from '../../collections/file/audio-magic.js';
 import type { InboundFileCollection } from '../../collections/file/inbound-file-collection.js';
+import { isSaveReplyDraftCommand, type ChatReplyDraftSaver } from '../../chat-reply-draft-save.js';
 import type { KeyManager } from '../../key-manager.js';
 import type { ConnectionStoreSqlite } from '../../storage/connection-store.js';
 import {
@@ -49,6 +50,8 @@ export const messengerSessionId = (
 ): string => `messenger:${vendor}:${recipient}`;
 
 export interface ComposeMessengerTurnIngestDeps {
+  /** D-408 slice 7c — keep a Chat reply as a formal draft when the enrolled owner replies "Save" to it. */
+  saveReplyDraft?: ChatReplyDraftSaver;
   /** The chat orchestrator — `runMessengerTurn` + the shared session
    *  store. Absent (dbless / pre-LLM boot) ⇒ composer returns
    *  undefined. */
@@ -78,6 +81,13 @@ export interface ComposeMessengerTurnIngestDeps {
 }
 
 export const credentialKey = (token: string): string => createHash('sha256').update(token).digest('hex');
+
+/** D-408 slice 7c — the Chat answer whose reply the owner keeps as a formal draft: the enrolled owner's exact "Save",
+ *  replying to one of Recued's answers. Anyone else's "Save", a reply to the owner's own message or to a notice, and
+ *  any other words go to the model as usual. */
+export const replyDraftSaveTarget = (ownerVerified: boolean,
+  replyContext: { readonly message_id: string; readonly role: string } | undefined, text: string): string | undefined =>
+  (ownerVerified && replyContext?.role === 'assistant' && isSaveReplyDraftCommand(text) ? replyContext.message_id : undefined);
 
 // D-192 CORE #6 — the per-vendor conversation-shape extraction moved onto the
 // `Transport.parseConversationId` method (Slack `event.channel`, Telegram
@@ -204,8 +214,9 @@ export const composeMessengerTurnIngest = (
     connection_name: string,
     payload: unknown,
     stage: 'accept' | 'run',
-  ): Promise<{ token: string; recipient: string } | null> => {
-    let credential: { token: string; recipient: string } | null = null;
+  ): Promise<{ token: string; recipient: string; expected_sender?: string } | null> => {
+    // D-238's enrolled owner rides along (D-408 slice 7 reads it at run).
+    let credential: { token: string; recipient: string; expected_sender?: string } | null = null;
     try {
       credential = await resolveCredential[vendor]();
     } catch (e) {
@@ -270,14 +281,26 @@ export const composeMessengerTurnIngest = (
       // Slack can include its own thread timestamp on a root message. That
       // identifies the destination thread, not a reply to itself.
       const replyTo = parsed?.reply_to_message_id !== parsed?.vendor_message_id ? parsed?.reply_to_message_id : undefined;
+      // D-408 slice 7 — only the connection's enrolled owner (D-238) may be answered with a reply draft. A
+      // conversation is not a person: anyone else in a group, or a connection that bound no owner, is not offered one.
+      const ownerVerified = credential.expected_sender !== undefined && parsed?.from === credential.expected_sender;
+      const replyContext = replyTo
+        ? (await bridge?.nativeReply(command.session_id, vendor, replyTo))
+          ?? await queue.nativeReply(command.session_id, vendor, replyTo) : undefined;
+      // D-408 slice 7c — the enrolled owner's "Save", replying to a Chat answer, keeps its reply as a formal draft.
+      // The owner's own step, as the app's button is: no model runs, and the answer says what was saved.
+      const saveTarget = deps.saveReplyDraft ? replyDraftSaveTarget(ownerVerified, replyContext, inbound.text) : undefined;
+      const saved = saveTarget !== undefined
+        ? await deps.saveReplyDraft!({ session_id: command.session_id, message_id: saveTarget, source: inbound.source })
+        : undefined;
       await orchestrator.runMessengerTurn({ channel: executionChannel, sessionStore: orchestrator.sessionStore,
         inbound, queue_turn_id: turn, assert_active: assertActive, complete_turn: complete,
         model_routing_snapshot: command.input.model_routing_snapshot as ReturnType<typeof queue.routing>,
         ...(replyTo ? { native_reply_to: replyTo, native_reply_vendor: vendor } : {}),
-        native_reply_context: replyTo
-          ? (await bridge?.nativeReply(command.session_id, vendor, replyTo))
-            ?? await queue.nativeReply(command.session_id, vendor, replyTo) : undefined,
+        native_reply_context: replyContext,
+        ...(saved !== undefined ? { fixed_answer: saved } : {}),
         ...(parsed?.thread_id ? { native_thread_id: parsed.thread_id } : {}),
+        ...(ownerVerified ? { owner_verified: true as const } : {}),
       });
     });
     try { await channel.ingest(payload); }

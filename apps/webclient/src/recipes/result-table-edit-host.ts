@@ -60,6 +60,61 @@ export const restoreResultTableEditSubmitFocus = (
   return true;
 };
 
+interface ResultTableEditCellFocus {
+  readonly gridKey: string;
+  readonly address: string;
+  readonly id: string | null;
+  readonly selectionStart: number | null;
+  readonly selectionEnd: number | null;
+  readonly selectionDirection: HTMLInputElement['selectionDirection'];
+  readonly scrollTop: number;
+  readonly scrollLeft: number;
+}
+
+/** Remember a cell editor during a repaint of the same result. */
+export const captureResultTableEditCellFocus = (
+  activeElement: Element | null | undefined,
+): ResultTableEditCellFocus | null => {
+  const control = activeElement as HTMLInputElement | null | undefined;
+  if (typeof control?.value !== 'string') return null;
+  const address = control.getAttribute(RECIPES_ROUTE_RESULT_GRID_CELL_ATTR);
+  const gridKey = control.closest?.(`[${RECIPES_ROUTE_RESULT_GRID_ATTR}]`)
+    ?.getAttribute(RECIPES_ROUTE_RESULT_GRID_ATTR) ?? null;
+  if (address === null || gridKey === null) return null;
+  const rail = control.closest?.<HTMLElement>('.recipes-result-table-wrap');
+  return {
+    gridKey, address, id: control.getAttribute('id'),
+    selectionStart: control.selectionStart ?? null,
+    selectionEnd: control.selectionEnd ?? null,
+    selectionDirection: control.selectionDirection ?? null,
+    scrollTop: rail?.scrollTop ?? 0,
+    scrollLeft: rail?.scrollLeft ?? 0,
+  };
+};
+
+export const restoreResultTableEditCellFocus = (
+  root: ParentNode,
+  focused: ResultTableEditCellFocus | null,
+): boolean => {
+  if (focused === null) return false;
+  const grid = Array.from(root.querySelectorAll(`.recipes-result-grid[${RECIPES_ROUTE_RESULT_GRID_ATTR}]`))
+    .find(candidate => candidate.getAttribute(RECIPES_ROUTE_RESULT_GRID_ATTR) === focused.gridKey);
+  const control = Array.from(grid?.querySelectorAll<HTMLInputElement>(`[${RECIPES_ROUTE_RESULT_GRID_CELL_ATTR}]`) ?? [])
+    .find(candidate => candidate.getAttribute(RECIPES_ROUTE_RESULT_GRID_CELL_ATTR) === focused.address
+      && candidate.getAttribute('id') === focused.id);
+  if (control === undefined || control.disabled) return false;
+  const rail = control.closest<HTMLElement>('.recipes-result-table-wrap');
+  if (rail !== null) {
+    rail.scrollTop = focused.scrollTop;
+    rail.scrollLeft = focused.scrollLeft;
+  }
+  control.focus({ preventScroll: true });
+  if (focused.selectionStart !== null && focused.selectionEnd !== null) {
+    control.setSelectionRange?.(focused.selectionStart, focused.selectionEnd, focused.selectionDirection ?? undefined);
+  }
+  return true;
+};
+
 export interface ResultFilterActionFocus {
   readonly filterKey: string;
   readonly action: RecipesResultFilterAction;

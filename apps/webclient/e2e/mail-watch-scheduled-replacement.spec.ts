@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
+import { openMailOptions } from './helpers/mail-compose.js';
 import type { PreparePreapproval, PreapprovalResult } from '@recued/contracts';
 import { createMailScheduledFollowUpFixture } from '../../../backend/server/src/__tests__/fixtures/mail-scheduled-follow-up-fixture.js';
 import { canonicalizeGmail } from '../../../backend/server/src/collections/mail/gmail-provider.js';
@@ -41,6 +42,7 @@ const boot = async (page: Page, support = true) => {
   await page.waitForFunction(() => window.__app?.ready === true);
   await manager(page).getByRole('button', { name: 'Draft replacement', exact: true }).click();
   await editor(page).locator('[data-form-array-item="to"]').fill('new-alex@example.test');
+  await openMailOptions(editor(page));
   await editor(page).getByRole('checkbox', { name: 'Watch for a reply', exact: true }).check();
   await editor(page).getByRole('checkbox', { name: 'Keep tracking “Get revised estimate”', exact: true }).check();
   return { ...f, taskFixture: f.taskFixture, source, report: record, requests, prepared };
@@ -102,6 +104,7 @@ test('an older server keeps the selected task and draft intact when scheduled re
   const f = await boot(page, false);
   try {
     const body = editor(page).getByRole('textbox', { name: 'Body', exact: true }); await body.fill('Keep these unfinished replacement edits.');
+    await openMailOptions(editor(page));
     await editor(page).getByRole('button', { name: 'Schedule…', exact: true }).click();
     await expect(editor(page).getByRole('alert')).toContainText('Turn off task tracking before scheduling');
     await expect(editor(page).getByRole('checkbox', { name: 'Keep tracking “Get revised estimate”', exact: true })).toBeChecked();

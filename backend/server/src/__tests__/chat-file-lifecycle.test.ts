@@ -1,11 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createStorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
-import type { ChatMessageAttachment, FileLifecycleMutation } from '@recued/contracts';
+import { encodeUploadChunkFrame, MCP_RESERVED_RPC_PREFIXES, type ChatMessageAttachment, type FileLifecycleMutation, type FileOlderVersionScope, type FileVersionUpdateTarget } from '@recued/contracts';
 import { createChatStore, encodeChatContentForStorage, ensureChatSchema } from '../storage/chat-store.js';
 import { createChatTurnQueueStore, type QueuedChatCommand } from '../storage/chat-turn-queue-store.js';
 import { createInboundFileCollection } from '../collections/file/inbound-file-collection.js';
@@ -16,6 +17,10 @@ import { makeFileReadRpcHandlers } from '../file-read-rpc-handler.js';
 import { handleCollectionDeleteRecord } from '../collections/collection-handler.js';
 import { registerPreapprovalInvalidator } from '../storage/preapproval-lifecycle.js';
 import { createMessengerAttachmentSource } from '../chat-messenger-attachments.js';
+import { createWebclientUploadService } from '../upload/webclient-upload-service.js';
+import { makeChatHandlers } from '../chat-handler.js';
+import { buildChatTail, type ChatOrchestrator } from '../chat-orchestrator.js';
+import { sourceCitation } from '../chat-source-citations.js';
 import type { WsClient } from '../ws-server.js';
 
 const cleanups: Array<() => void> = [];
@@ -36,7 +41,8 @@ const fixture = (path?: string, directory?: string) => {
   const queue = createChatTurnQueueStore(db, key);
   const lifecycle = files.attachmentLifecycle!;
   const registry = createCollectionRegistry(); registry.register(files);
-  const handlers = makeFileReadRpcHandlers({ getFileReadDeps: () => ({ registry, blobs }) })!.handlers;
+  const changes = vi.fn();
+  const handlers = makeFileReadRpcHandlers({ getFileReadDeps: () => ({ registry, blobs }), changed: changes })!.handlers;
   const ingest = (text = 'original bytes', filename = 'Original.txt') => files.ingest({ bytes: Buffer.from(text), filename,
     mime_type: 'text/plain', origin: 'webclient_upload', source_id: 'same-upload', scan_status: 'clean' });
   const command = (file_id: string, message = 'Read this file', session_id = 's'): QueuedChatCommand => ({ family: 'chat', session_id, message,
@@ -46,9 +52,174 @@ const fixture = (path?: string, directory?: string) => {
     picker_at_send: { display_name: 'Self', signature }, model_used: { provider: 'fixture', model_id: 'fixture' },
     ...(turn_id ? { turn_id } : {}), ...(ts !== undefined ? { ts } : {}) });
   const mutate = (id: string, action: FileLifecycleMutation['action']) => files.mutateLifecycle!({ record_id: id, action, revision: lifecycle.preview(id).revision });
-  return { db, dir, key, store, blobs, files, bus, lifecycle, queue, handlers, registry, ingest, command, append, mutate };
+  return { db, dir, key, store, blobs, files, bus, lifecycle, queue, handlers, registry, ingest, command, append, mutate, changes };
 };
 const client = { instance_id: 'paired' } as WsClient;
+
+describe('saved file versions', () => {
+  const stage = async (f: ReturnType<typeof fixture>, id: string, mode: FileVersionUpdateTarget['mode'], name: string, body: string) => {
+    const service = createWebclientUploadService({ db: f.db, blobs: f.blobs, uploadsRoot: join(f.dir, 'uploads'), inboundFileCollection: f.files });
+    const bytes = Buffer.from(body);
+    const created = await service.create({ scope_key: 'owner', filename: name, declared_size: bytes.length, mime_reported: 'text/plain',
+      file_update: { record_id: id, revision: f.lifecycle.preview(id).version_history!.revision, mode } });
+    if (created.status !== 'created') throw new Error('Upload was not created.');
+    const frame = encodeUploadChunkFrame({ req_id: '1', upload_id: created.upload_id, offset: 0 }, bytes);
+    expect(await service.handleChunkFrame('owner', frame)).toMatchObject({ type: 'upload_ack', ok: true, complete: true });
+    return (scope_key = 'owner') => service.finalize({ upload_id: created.upload_id, scope_key });
+  };
+  const deleteOlder = async (f: ReturnType<typeof fixture>, id: string, delete_scope: FileOlderVersionScope) => {
+    const review = await f.handlers['data.file.usage']({ record_id: id, delete_scope }, client);
+    return f.handlers['data.file.mutate']({ record_id: id, action: 'delete', revision: review.revision, delete_scope }, client);
+  };
+
+  it('branches at the saved answer with its quotes, sources and exact file version', async () => {
+    const f = fixture();
+    const { record_id } = await f.ingest('v1 evidence');
+    const request = await f.append('a-question', [{ file_id: record_id, media_class: 'document' }], 's', undefined, 200);
+    const retained = request.attachments![0]!.file_id;
+    const saveNewVersion = await stage(f, record_id, 'add_version', 'Updated.txt', 'v2 changes');
+    expect(await saveNewVersion()).toMatchObject({ status: 'finalized' });
+    const citation = sourceCitation({ kind: 'file', collection_slug: 'received', file_ref: retained,
+      content_hash: f.files.get(retained)!.hot_fields.content_hash }, 'Original.txt', 'a'.repeat(64), 200);
+    const common = { session_id: 's', ts: 200, target_server: 'self' as const,
+      picker_at_send: { display_name: 'Self', signature }, model_used: { provider: 'fixture', model_id: 'fixture' } };
+    await f.store.appendMessage({ ...common, id: 'b-tool', role: 'tool', content: 'Original execution details' });
+    await f.store.appendMessage({ ...common, id: 'c-answer', role: 'assistant', content: 'Answer using v1',
+      source_citations: [citation], reply_to: { message_id: request.id } });
+    // Same timestamp as the anchor. The history cursor must break the tie.
+    await f.store.appendMessage({ ...common, id: 'd-later', role: 'user', content: 'A later decision using v2' });
+    await f.store.writeSessionBrief('s', JSON.stringify({ intent: 'Later decision' }));
+    f.db.prepare(`INSERT INTO chat_plans (plan_id,session_id,turn_id,message_id,tool,tier,classification,
+      args_encrypted,args_hash,status,created_at) VALUES ('original-plan','s','turn','c-answer','test.write',1,
+      'C','','hash','proposed',200)`).run();
+
+    const command = { session_id: 's', message_id: 'c-answer', creation_id: randomUUID() };
+    const [created, retried] = await Promise.all([
+      f.store.branchSession!(command, 300), f.store.branchSession!(command, 301),
+    ]);
+    const branch = created.session_id;
+    expect(branch).not.toBe('s');
+    expect(retried.session_id).toBe(branch);
+    expect([created.created, retried.created].filter(Boolean)).toHaveLength(1);
+    expect(f.store.getSession(branch)?.branch_origin).toEqual({ session_id: 's', message_id: 'c-answer' });
+    const copied = await f.store.listMessages(branch);
+    expect(copied.map(row => [row.role, row.content])).toEqual([
+      ['user', request.content], ['assistant', 'Answer using v1'],
+    ]);
+    expect(copied[0]).toMatchObject({ session_id: branch, attachments: [{ file_id: retained, filename: 'Original.txt' }] });
+    expect(copied[0]!.id).not.toBe(request.id);
+    expect(copied[1]).toMatchObject({ session_id: branch, source_citations: [citation],
+      reply_to: { message_id: copied[0]!.id } });
+    expect((await buildChatTail(f.store, branch)).item_ids).toEqual(copied.map(row => row.id));
+    expect(await f.store.readSessionBrief(branch)).toBeNull();
+    expect(f.db.prepare('SELECT session_id FROM chat_plans').all()).toEqual([{ session_id: 's' }]);
+    expect((await f.store.listMessages('s')).map(row => row.id)).toEqual(['a-question', 'b-tool', 'c-answer', 'd-later']);
+    expect(f.store.deleteSession('s')).toBe(true);
+    expect((await f.files.readBytes(retained)).bytes.toString()).toBe('v1 evidence');
+    expect((await f.files.readBytes(record_id)).bytes.toString()).toBe('v2 changes');
+    expect((await f.store.listMessages(branch)).map(row => row.id)).toEqual(copied.map(row => row.id));
+    expect(f.store.deleteSession(branch)).toBe(true);
+    await expect(f.store.branchSession!(command)).rejects.toMatchObject({ code: 'not_found' });
+    expect(f.store.listSessions()).toEqual([]);
+  });
+
+  it('allows only a paired webclient to branch from a finished answer in the given chat', async () => {
+    const f = fixture();
+    const deps = { store: f.store, selfSignature: signature, orchestrator: {} as ChatOrchestrator };
+    const { handlers } = makeChatHandlers(deps)!;
+    const { record_id } = await f.ingest();
+    const turn = await f.queue.admit(f.command(record_id), 'queued');
+    await f.store.appendMessage({ id: 'selected', session_id: 's', turn_id: turn.turn_id, role: 'assistant',
+      content: 'Still settling', target_server: 'self', picker_at_send: { display_name: 'Self', signature },
+      model_used: { provider: 'fixture', model_id: 'fixture' } });
+    f.store.createSession({ id: 'different' });
+    const command = { session_id: 's', message_id: 'selected', creation_id: randomUUID() };
+    const paired = { instance_id: 'paired', client_kind: 'webclient' } as WsClient;
+    expect(MCP_RESERVED_RPC_PREFIXES.some(prefix => 'chat.session.branch'.startsWith(prefix))).toBe(true);
+    await expect(handlers['chat.session.branch'](command, client)).rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(handlers['chat.session.branch']({ ...command, session_id: 'different' }, paired))
+      .rejects.toMatchObject({ code: 'not_found' });
+    await expect(handlers['chat.session.branch'](command, paired)).rejects.toMatchObject({ code: 'conflict' });
+    expect(f.store.listSessions().map(session => session.id).sort()).toEqual(['different', 's']);
+  });
+
+  it('keeps a stable library link, restores saved bytes and deletes only the selected versions and their Chat uses', async () => {
+    const f = fixture();
+    const { record_id: id } = await f.ingest('first');
+    const old = (await f.append('first', [{ file_id: id, media_class: 'document' }])).attachments![0]!.file_id;
+    const add = await stage(f, id, 'add_version', 'Next.txt', 'second');
+    const firstAck = await add();
+    expect(firstAck).toMatchObject({ status: 'finalized', record_id: id });
+    expect(await add()).toEqual(firstAck);
+    expect(await add('other')).toEqual({ status: 'gone', reason: 'not_found' });
+    expect(f.files.countRecords?.()).toBe(1);
+    expect((await f.files.readBytes(id)).bytes.toString()).toBe('second');
+    expect((await f.files.readBytes(old)).bytes.toString()).toBe('first');
+    const original = f.lifecycle.preview(id).version_history!.older[0]!;
+    expect(original).toMatchObject({ can_restore: true, filename: 'Original.txt' });
+
+    const second = (await f.append('second', [{ file_id: id, media_class: 'document' }])).attachments![0]!.file_id;
+    const queuedSecond = await f.queue.admit(f.command(id, 'Needs second version'), 'second-version');
+    const replace = await stage(f, id, 'replace_current', 'Replacement.txt', 'third');
+    expect(await replace()).toMatchObject({ status: 'finalized', record_id: id });
+    const versions = f.lifecycle.preview(id).version_history!;
+    expect(versions.older.map(row => [row.filename, row.can_restore])).toEqual([['Next.txt', false], ['Original.txt', true]]);
+    expect(await f.handlers['data.file.versions.restore']({ record_id: id, version_id: original.file_id, revision: versions.revision }, client))
+      .toMatchObject({ record_id: id, version_history: { current_version_key: original.version_key } });
+    expect((await f.files.readBytes(id)).bytes.toString()).toBe('first');
+    const queuedCurrent = await f.queue.admit(f.command(id, 'Needs current version'), 'current-version');
+    const scope = { kind: 'version', version_id: second } as const;
+    const olderReview = await f.handlers['data.file.usage']({ record_id: id, delete_scope: scope }, client);
+    await f.append('late-second-use', [{ file_id: second, media_class: 'document' }]);
+    await expect(f.handlers['data.file.mutate']({ record_id: id, action: 'delete', revision: olderReview.revision, delete_scope: scope }, client))
+      .rejects.toThrow('File usage changed');
+
+    const release = f.lifecycle.lease(id);
+    let updated;
+    try { updated = await deleteOlder(f, id, scope); }
+    finally { release(); }
+    expect(updated.version_history?.older).toEqual([expect.objectContaining({ filename: 'Replacement.txt', can_restore: true })]);
+    expect(f.changes).toHaveBeenCalledWith('s', second, true);
+    expect(f.changes).not.toHaveBeenCalledWith('s', id, true);
+    expect(f.queue.get(queuedSecond.turn_id)?.status).toBe('failed');
+    expect(f.queue.get(queuedCurrent.turn_id)?.status).toBe('queued');
+    expect(f.lifecycle.describe({ file_id: second, media_class: 'document' }).availability).toBe('deleted');
+    expect((await f.files.readBytes(old)).bytes.toString()).toBe('first');
+
+    const third = updated.version_history!.older[0]!;
+    expect((await f.files.readBytes(third.file_id)).bytes.toString()).toBe('third');
+    const thirdHash = f.files.get(third.file_id)!.hot_fields.content_hash;
+    expect(listCollectionReferencedBlobHashes(f.db).has(thirdHash)).toBe(true);
+    expect((await deleteOlder(f, id, { kind: 'older' })).version_history?.older).toEqual([]);
+    expect(listCollectionReferencedBlobHashes(f.db).has(thirdHash)).toBe(false);
+    expect((await f.files.readBytes(id)).bytes.toString()).toBe('first');
+    await (await stage(f, id, 'add_version', 'Last.txt', 'last'))();
+    const whole = f.lifecycle.preview(id);
+    expect(whole.version_count).toBe(2);
+    const preservedId = whole.version_history!.older[0]!.file_id;
+    expect(await f.handlers['data.file.mutate']({ record_id: id, action: 'delete', revision: whole.revision }, client)).toMatchObject({ deleted: true });
+    expect(f.files.get(id)).toBeNull();
+    expect(f.files.get(preservedId)).toBeNull();
+    expect(f.lifecycle.describe({ file_id: old, media_class: 'document' }).availability).toBe('deleted');
+  });
+
+  it('keeps saved history after Chat releases it and refuses uploads staged against stale library state', async () => {
+    const f = fixture();
+    const { record_id: id } = await f.ingest('first');
+    await f.append('first', [{ file_id: id, media_class: 'document' }]);
+    const stale = await stage(f, id, 'add_version', 'Stale.txt', 'stale');
+    const good = await stage(f, id, 'add_version', 'Current.txt', 'current');
+    await good();
+    await expect(stale()).rejects.toMatchObject({ code: 'resource_changed' });
+    f.store.deleteSession('s');
+    const versions = f.lifecycle.preview(id).version_history!;
+    expect(versions.older).toEqual([expect.objectContaining({ filename: 'Original.txt', can_restore: true })]);
+    expect((await f.files.readBytes(versions.older[0]!.file_id)).bytes.toString()).toBe('first');
+    await f.ingest('first');
+    expect((await f.files.readBytes(id)).bytes.toString()).toBe('current');
+    expect(f.files.countRecords?.()).toBe(1);
+  });
+});
 
 describe('conversation files', () => {
   it('groups shared immutable versions, excludes drafts and other conversations, and reuses exact historical bytes', async () => {

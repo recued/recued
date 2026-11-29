@@ -36,6 +36,7 @@ type CoreFieldShape =
   | 'situation_ref'
   | 'situation_refs'
   | 'situation_dimension'
+  | 'situation_people'
   | 'asset_context_request'
   | 'json_object';
 
@@ -95,7 +96,8 @@ const CORE_ENTITY_FIELDS: ReadonlyMap<
     ['private', 'boolean'],
     ['when_day', 'string'],
     ['where', 'situation_dimension'],
-    ['who', 'situation_dimension'],
+    // 2026-11-27 — with the contacts it names by id (`who.contacts`), each tagged by the schema.
+    ['who', 'situation_people'],
     ['reasons', 'string_array'],
     ['basis', 'string'],
     ['evidence', 'situation_refs'],
@@ -142,6 +144,22 @@ const isSituationDimension = (value: unknown): boolean =>
   && typeof value.basis === 'string'
   && Array.isArray(value.evidence)
   && value.evidence.every(isSituationRef);
+
+/** One contact a situation item's `who` names by id, closed to the id and the name the `situation_item` schema tags
+ *  (`who.contacts[].contact_id` and `.name`, `canonical-pii-schemas.ts`). */
+const isSituationContact = (value: unknown): boolean =>
+  isPlainRecord(value)
+  && Object.keys(value).every((key) => key === 'contact_id' || key === 'name')
+  && typeof value.contact_id === 'string'
+  && typeof value.name === 'string';
+
+/** A situation item's `who`: a dimension, and the contacts it names by id (`situationItemForModel`, 2026-11-27). */
+const isSituationPeople = (value: unknown): boolean => {
+  if (!isPlainRecord(value)) return false;
+  const { contacts, ...dimension } = value;
+  return isSituationDimension(dimension)
+    && (contacts === undefined || (Array.isArray(contacts) && contacts.every(isSituationContact)));
+};
 
 const isNamespacedEntity = (entity: string): boolean =>
   entity.includes('/') || entity.includes('.') || entity.includes(':');
@@ -238,6 +256,8 @@ const coreFieldMatches = (
       return Array.isArray(value) && value.every(isSituationRef);
     case 'situation_dimension':
       return isSituationDimension(value);
+    case 'situation_people':
+      return isSituationPeople(value);
     case 'asset_context_request':
       try { parseAssetFactContextRequest(value); return true; } catch { return false; }
     case 'json_object':

@@ -8,13 +8,14 @@ import { handleContactGet, handleContactList, handleContactResolve, handleContac
 import { createWorkEntityResolver } from '../../../../backend/server/src/work-entity-resolver.js';
 import { createWorkEntityDispatchers } from '../../../../backend/server/src/work-entity-ingredients.js';
 import { makeWorkEntityCrudHandlers, type WorkEntityCrudRpcDeps } from '../../../../backend/server/src/work-entity-crud-handler.js';
+import { handleWorkEntitySourceList } from '../../../../backend/server/src/work-entity-source-handler.js';
 import { createReminderStore } from '../../../../backend/server/src/storage/reminder-store.js';
 import { createReminderDispatchers } from '../../../../backend/server/src/reminders/reminder-service.js';
 import { makeReminderHandlers } from '../../../../backend/server/src/reminders/reminder-rpc-handler.js';
 
 /** Real task/contact/project handlers over SQLite; faults are injected at the
  * transport boundary. Related record labels deliberately contain markup. */
-export const installTaskReaderFixture = async (page: Page, options: { sourceRecords?: WorkEntityCrudRpcDeps['sourceRecords']; reminders?: boolean } = {}) => {
+export const installTaskReaderFixture = async (page: Page, options: { sourceRecords?: WorkEntityCrudRpcDeps['sourceRecords']; reminders?: boolean; taskRepeats?: boolean } = {}) => {
   const now = Date.parse('2026-10-31T18:00:00Z'); await page.clock.setFixedTime(new Date(now));
   const db = new Database(':memory:'); ensureWorkEntitySchema(db);
   const store = createWorkEntityStore(db), contacts = createContactStore(db), bus = createWarehouseEventBus();
@@ -65,8 +66,8 @@ export const installTaskReaderFixture = async (page: Page, options: { sourceReco
         const callbacks = releases.get(key) ?? new Set<() => void>(); callbacks.add(done); releases.set(key, callbacks);
       });
       if (failed.has(key)) throw new Error('This read was interrupted.');
-      if (['work_entity.upsert', 'work_entity.task.mark_done', 'contact.upsert'].includes(method)) writes.push({ method, args: structuredClone(args) });
-      if (method === 'work_entity.source.list') return { result: { sources: store.listSources() } };
+      if (['work_entity.upsert', 'work_entity.task.mark_done', 'work_entity.task.repeat.change', 'contact.upsert'].includes(method)) writes.push({ method, args: structuredClone(args) });
+      if (method === 'work_entity.source.list') return { result: await handleWorkEntitySourceList({ resolver, taskRepeatAvailable: options.taskRepeats }) };
       if (options.reminders && method === 'server.timezone.get') return { result: { resolved_zone: 'America/Los_Angeles' } };
       if (method === 'contact.get') return { result: contactReplies.has(id) ? { contact: contactReplies.get(id)! } : await handleContactGet(contactDeps, args as { email: string }) };
       if (method === 'contact.list' || method === 'contact.search.local') return { result: await handleContactList(contactDeps, args) };

@@ -30,8 +30,9 @@ export const savedViewSettingsSummary = (definition: SavedDataViewDefinition): s
     }
     if (definition.tab === 'task') {
       const filters = definition.task_filters;
-      parts.push(({ all: 'All tasks', open: 'Open tasks', completed: 'Completed tasks' })[filters?.completion ?? 'all']);
-      parts.push(({ all: 'Any time', overdue: 'Overdue', today: 'Today', next_7_days: 'Next seven days' })[filters?.due ?? 'all']);
+      parts.push(({ all: 'All tasks', open: 'Open tasks', completed: 'Completed tasks', paused_repeats: 'Paused repeats' })[filters?.completion ?? 'all']);
+      if (filters?.completion !== 'paused_repeats')
+        parts.push(({ all: 'Any time', overdue: 'Overdue', today: 'Today', next_7_days: 'Next seven days' })[filters?.due ?? 'all']);
       parts.push(filters?.sort === 'due_asc' ? 'Due date — earliest first' : 'Open first');
     }
   }

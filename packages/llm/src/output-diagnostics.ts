@@ -1,7 +1,7 @@
 import type { LLMFinishReason } from './types.js';
 
 const FIELDS = ['reasoning', 'response', 'events', 'tool_calls', 'nothing_outstanding',
-  'output_files', 'mail_work_plan', 'mail_work_recap', 'browser_task_progress', 'facts'] as const;
+  'output_files', 'mail_work_plan', 'mail_work_recap', 'mail_reply_draft', 'browser_task_progress', 'facts'] as const;
 type Field = typeof FIELDS[number] | 'other';
 const MAX_SCAN_CHARS = 2_000_000;
 

@@ -114,6 +114,7 @@ ${FILE_PICK_STYLES}
 `;
 
 export interface MailRouteOptions extends MailComposeDeps {
+  draftMailbox?: string;
   followUps?: MailFollowUpCallers;
   followUpTarget?: MailFollowUpAddress;
   invalidFollowUpTarget?: boolean;
@@ -156,6 +157,7 @@ const esc = (s: string): string =>
 export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
   const doc = options.document ?? options.root.ownerDocument;
   const root = options.root;
+  const draftMailbox = options.draftMailbox;
   if (doc.head.querySelector(`style[${MAIL_ROUTE_STYLES_MARKER}]`) === null) {
     const style = doc.createElement('style');
     style.setAttribute(MAIL_ROUTE_STYLES_MARKER, '');
@@ -166,14 +168,15 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
   root.innerHTML = `
     <section ${MAIL_ROUTE_HOST_ATTR}>
       <header class="mail-route-header">
-        <h1 class="mail-route-title">Mail</h1>
+        <h1 class="mail-route-title">${draftMailbox !== undefined ? 'Drafts' : 'Mail'}</h1>
+        ${draftMailbox !== undefined ? `<a class="wc-button" href="${esc(serializeShellRoute('data', 'mail', 'source', draftMailbox))}">Back to mailbox</a>` : `
         <a href="${serializeShellRoute('mail', 'work')}">Work you’re following</a>
         ${options.followUps ? '<button type="button" class="wc-button" data-mail-reply-watches-open>Reply watches</button>' : ''}
-        <button type="button" ${MAIL_ROUTE_COMPOSE_ATTR} class="wc-button mail-route-compose">New mail</button>
+        <button type="button" ${MAIL_ROUTE_COMPOSE_ATTR} class="wc-button mail-route-compose">New mail</button>`}
       </header>
       ${options.invalidFollowUpTarget ? '<p role="alert">This reply watch link is incomplete. Open Reply watches to choose a watch.</p>' : ''}
       <div class="mail-route-roster"></div>
-      <section data-mail-compose-recoveries></section>
+      <section data-mail-compose-recoveries${draftMailbox !== undefined ? ' hidden' : ''}></section>
       <div data-mail-saved-drafts></div>
       <div ${MAIL_ROUTE_DIALOG_ATTR}></div>
     </section>
@@ -181,19 +184,19 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
 
   const roster = root.querySelector<HTMLElement>('.mail-route-roster')!;
   const dialogHost = root.querySelector<HTMLElement>(`[${MAIL_ROUTE_DIALOG_ATTR}]`)!;
-  const composeButton = root.querySelector<HTMLButtonElement>(`[${MAIL_ROUTE_COMPOSE_ATTR}]`)!;
+  const composeButton = root.querySelector<HTMLButtonElement>(`[${MAIL_ROUTE_COMPOSE_ATTR}]`);
   const draftsHost = root.querySelector<HTMLElement>('[data-mail-saved-drafts]')!;
   const recoveryHost = root.querySelector<HTMLElement>('[data-mail-compose-recoveries]')!;
   let restoringRecovery = false, recoveryError = '', discardRecovery: string | null = null;
   let disposed = false;
   let draftGeneration = 0;
-  let draftQuery = '', draftSender = '';
+  let draftQuery = '', draftSender = draftMailbox ?? '';
   let draftSearchTimer: ReturnType<typeof setTimeout> | null = null;
-  if (options.drafts) draftsHost.innerHTML = `<h2>Saved drafts</h2>
+  if (options.drafts) draftsHost.innerHTML = `${draftMailbox === undefined ? '<h2>Saved drafts</h2>' : '<p data-mail-draft-mailbox></p>'}
     <form class="mail-route-draft-filters" data-mail-draft-filters>
       <label>Search saved drafts<input type="search" maxlength="200" autocomplete="off" placeholder="Subject or recipient" data-mail-draft-query></label>
-      <label>Sender mailbox<select data-mail-draft-sender><option value="">All mailboxes</option></select></label>
-      <button type="button" class="wc-button" data-mail-draft-clear>Clear filters</button>
+      ${draftMailbox === undefined ? '<label>Sender mailbox<select data-mail-draft-sender><option value="">All mailboxes</option></select></label>' : ''}
+      <button type="button" class="wc-button" data-mail-draft-clear>${draftMailbox === undefined ? 'Clear filters' : 'Clear search'}</button>
     </form><div data-mail-draft-results></div>`;
   const draftResults = draftsHost.querySelector<HTMLElement>('[data-mail-draft-results]');
   const draftQueryInput = draftsHost.querySelector<HTMLInputElement>('[data-mail-draft-query]');
@@ -258,7 +261,7 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
     },
   }) : null;
   function paintRecoveries(returnTo?: { id: string; action: string }): void {
-    if (disposed || !options.recovery) return;
+    if (disposed || !options.recovery || !composeButton) return;
     recoveryHost.hidden = compose.state().dialog !== null;
     if (recoveryHost.hidden) return;
     const active = doc.activeElement as HTMLElement | null;
@@ -349,6 +352,8 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
     const list = doc.createElement('ul'); list.className = 'mail-route-drafts-list'; draftResults!.append(list);
     const readiness = compose.readiness();
     const mailboxes = 'mailboxes' in readiness ? readiness.mailboxes : [];
+    const mailboxLabel = draftsHost.querySelector<HTMLElement>('[data-mail-draft-mailbox]');
+    if (mailboxLabel) mailboxLabel.textContent = mailboxes.find(mailbox => mailbox.mail_instance_slug === draftMailbox)?.account_email || draftMailbox || '';
     if (draftSenderSelect) {
       const senders = new Map(mailboxes.map(mailbox => [mailbox.mail_instance_slug, mailbox.account_email || mailbox.mail_instance_slug]));
       for (const row of draftRows) if (!senders.has(row.sender_mail_instance)) senders.set(row.sender_mail_instance, row.sender_mail_instance);
@@ -370,7 +375,8 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
         const generation = draftGeneration;
         const current = (): boolean => !disposed && generation === draftGeneration;
         try {
-          const opened = await compose.openSaved(row.draft_id, current);
+          const opened = await compose.openSaved(row.draft_id, current, draftMailbox === undefined ? undefined
+            : draft => draft.content.sender_mail_instance === draftMailbox);
           if (!opened && current()) throw new Error('Close the message you have open before you open another draft.');
         } catch (error) { if (current()) throw error; }
       });
@@ -405,7 +411,10 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
       list.append(item);
     }
     if (!draftRows.length && !draftListError && !draftActionError) {
-      const empty = doc.createElement('p'); empty.textContent = draftLoading ? 'Searching drafts…' : draftQuery || draftSender ? 'No saved drafts match these filters.' : 'No saved drafts.'; draftResults!.append(empty);
+      const empty = doc.createElement('p');
+      empty.textContent = draftLoading ? 'Searching drafts…' : draftQuery || draftSender && draftMailbox === undefined
+        ? 'No saved drafts match these filters.' : draftMailbox !== undefined ? 'No saved drafts for this mailbox.' : 'No saved drafts.';
+      draftResults!.append(empty);
     }
     if (draftCursor) draftResults!.append(button('More drafts', 'more', () => refreshDrafts(true)));
     if (origin) {
@@ -433,6 +442,9 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
         ...(draftSender ? { sender_mail_instance: draftSender } : {}),
       }, () => !disposed && generation === draftGeneration);
       if (!result || disposed || generation !== draftGeneration) return;
+      if (draftMailbox !== undefined && result.drafts.some(row => row.sender_mail_instance !== draftMailbox)) {
+        throw new Error('The saved drafts could not be confirmed for this mailbox.');
+      }
       const rows = more ? [...draftRows, ...result.drafts] : result.drafts;
       draftRows = [...new Map(rows.map(row => [row.draft_id, row])).values()]; draftCursor = result.next_cursor;
       if (deleteCandidate && deletingDraftId === null && !draftRows.some(row => sameDraft(row, deleteCandidate!))) {
@@ -449,7 +461,7 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
     if (disposed || deletingDraftId !== null) return;
     if (draftSearchTimer !== null) clearTimeout(draftSearchTimer);
     draftSearchTimer = null;
-    draftQuery = draftQueryInput?.value ?? ''; draftSender = draftSenderSelect?.value ?? '';
+    draftQuery = draftQueryInput?.value ?? ''; draftSender = draftMailbox ?? draftSenderSelect?.value ?? '';
     draftGeneration++; draftRows = []; draftCursor = null; draftLoading = true;
     deleteCandidate = null; draftListError = null; draftNotice = null;
     if (!deletionNeedsCheck) draftActionError = null;
@@ -500,6 +512,7 @@ export const bootstrapMailRoute = (options: MailRouteOptions): MailRoute => {
   draftsHost.addEventListener('keydown', cancelDraftDelete);
 
   const renderRoster = (): void => {
+    if (!composeButton) return;
     const readiness = compose.readiness();
     if (readiness.status === 'loading') {
       roster.innerHTML = '<p class="mail-route-empty" role="status">Checking mail sending…</p>';

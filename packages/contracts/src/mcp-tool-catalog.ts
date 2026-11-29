@@ -82,6 +82,7 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   'server.archive.',
   // Retained conversation text belongs to the paired owner's History UI.
   'chat.messages.',
+  'chat.session.branch',
   'chat.turn.',
   'chat.turns.',
   // Paired-client schedule controls. AI tools use the governed schedule.* handlers.
@@ -109,6 +110,8 @@ export const MCP_RESERVED_RPC_PREFIXES = [
   // repair are owner control-plane actions; external agents reach Records only
   // through installed, grant-gated Tier-P operations.
   'records.',
+  // D-408 slice 3 — a record's lasting Chat is the paired owner's, like a mail thread's (`mail.work.`).
+  'record_chat.',
   // D-403 — what takes space and the purge are the owner's own decisions about their server's data;
   // no agent lists them, and none deletes through them.
   'storage.',

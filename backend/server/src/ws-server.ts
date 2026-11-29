@@ -459,6 +459,7 @@ import { makePrefsHandlers } from './prefs-handler.js';
 import { makeSavedDataViewHandlers } from './saved-data-view-handler.js';
 import { makeMailFactRpcHandlers, type MailFactRpcDeps } from './mail-facts/mail-fact-rpc-handler.js';
 import { makeMailWorkRpcHandlers } from './mail-work-rpc-handler.js';
+import { makeRecordChatRpcHandlers } from './record-chat-service.js';
 import type { MailWorkService } from './mail-work-service.js';
 import { makePreapprovalHandlers, type PreapprovalHandlerDeps } from './preapproval-handler.js';
 import type { SavedDataViewStore } from './saved-data-view-store.js';
@@ -1469,6 +1470,8 @@ export interface AttachWebSocketOptions {
    *  MCP-reserved. */
   mailFactRpcDeps?: MailFactRpcDeps;
   mailWorkService?: MailWorkService;
+  /** D-408 slice 3 — a record's lasting Chat. Paired owner only. */
+  recordChatService?: import('./record-chat-service.js').RecordChatService;
   mailFollowUpDeps?: MailFollowUpRpcDeps;
   /** D-221 owner-only `records.*` explorer/lifecycle control plane. */
   recordsRpcDeps?: RecordsRpcDeps;
@@ -1670,7 +1673,7 @@ const buildWsBinding = (
     workEntityCrudDeps,
     formResponseDeps,
     mailFactRpcDeps,
-    mailWorkService, mailFollowUpDeps,
+    mailWorkService, mailFollowUpDeps, recordChatService,
     recordsRpcDeps,
     ownerStorageRpcDeps,
     savedDataViewStore,
@@ -2306,6 +2309,7 @@ const buildWsBinding = (
     // only, MCP-reserved.
     makeMailFactRpcHandlers(mailFactRpcDeps),
     makeMailWorkRpcHandlers(mailWorkService),
+    makeRecordChatRpcHandlers(recordChatService),
     makeMailFollowUpHandlers(mailFollowUpDeps),
     // D-221 — full-ref Records explorer and lifecycle controls. Every arrow
     // enforces a registered paired client and `records.` is MCP-reserved.

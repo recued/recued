@@ -20,7 +20,7 @@ import type { SituationDismissal, SourceRegistration } from '@recued/contracts';
 import { TASK_BLOCKERS_STYLES } from '@recued/ui-shared';
 import { createTaskBlockers } from '../data/task-blockers.js';
 import type { TaskBlockerNavigation } from '../data/task-blocker-navigation.js';
-import { renderToday, TODAY_CLOSE_DAY_ACTION, TODAY_CREATE_ACTION, TODAY_OCCASION_NEXT_NONE, TODAY_OCCASION_NEXT_SAVE, TODAY_STREAM_ACTION, TODAY_VIEW_STYLES } from '../data/today-view.js';
+import { renderToday, TODAY_CLOSE_DAY_ACTION, TODAY_CREATE_ACTION, TODAY_DESKTOP_MEDIA, TODAY_OCCASION_NEXT_NONE, TODAY_OCCASION_NEXT_SAVE, TODAY_STREAM_ACTION, TODAY_VIEW_STYLES } from '../data/today-view.js';
 import { openStreamDialog, STREAM_PANEL_STYLES } from './stream-panel.js';
 import type { TodaySphereFilter } from '../data/today-view.js';
 import {
@@ -237,8 +237,9 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       reminderRestorePending = false;
       if (!held && interaction === 0) {
         reminders.restoreFocus(root, reminderOrigin.focus);
-        if (doc.activeElement?.getAttribute(TODAY_REMINDER_FOCUS) === reminderOrigin.focus) opts.container.scrollTop = reminderOrigin.scrollTop;
-        else (doc.activeElement as HTMLElement | null)?.scrollIntoView?.({ block: 'nearest' });
+        const restored = doc.activeElement as HTMLElement | null;
+        if (restored?.getAttribute(TODAY_REMINDER_FOCUS) === reminderOrigin.focus) opts.container.scrollTop = reminderOrigin.scrollTop;
+        restored?.scrollIntoView?.({ block: 'nearest' });
       }
     }
     if (restorePending && returnOrigin && controller.snapshot()?.complete) {
@@ -296,10 +297,26 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
     actionAttr: TODAY_ROUTE_ACTION_ATTR,
     errMessage,
   });
+  const reminderLayout = opts.callers.reminderCallers?.list ? doc.defaultView?.matchMedia?.(TODAY_DESKTOP_MEDIA) : undefined;
   const reminders = createTodayReminders({ callers: opts.callers.reminderCallers,
     now: opts.now ?? Date.now,
     changed: render, blocked: () => controller.edit() !== null || controller.busy(),
+    compact: () => reminderLayout?.matches === true, initialActions: reminderOrigin?.reminderActions,
   });
+  const onReminderLayout = (): void => {
+    const panel = root.querySelector<HTMLElement>('[data-today-reminders]');
+    if (!panel) return;
+    const active = doc.activeElement;
+    const held = panel.contains(active) ? active?.getAttribute(TODAY_REMINDER_FOCUS) : undefined;
+    if (held && reminderLayout?.matches) {
+      const row = active?.closest('.today-reminder-action-panel')?.closest('[data-today-reminder-row]');
+      const id = row?.getAttribute('data-today-reminder-row');
+      if (id) reminders.showActions(id);
+    }
+    // Replace the reminder panel in place to keep focus in neighboring panels.
+    panel.outerHTML = reminders.render(TODAY_ROUTE_ACTION_ATTR);
+    if (held && reminders.restoreFocus(root, held)) (doc.activeElement as HTMLElement | null)?.scrollIntoView?.({ block: 'nearest' });
+  };
   const followUps = createTodayFollowUps({ list: opts.callers.followUpListCaller, now: opts.now ?? Date.now, changed: render });
   const customerReviews = createTodayCustomerDecisionReviews({ callers: opts.customerDecisionWatches, changed: render });
 
@@ -339,7 +356,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       const id = target?.getAttribute('data-today-reminder-id'), href = target?.getAttribute('href');
       if (!id || !href || !reminders.beforeOpen()) return;
       if (opts.reminderNavigation) opts.reminderNavigation.open({ id, focus: `open:${id}`, scrollTop: opts.container.scrollTop,
-        sphere: sphereFilter, sourcesOpen, expanded: taskBlockers.expanded() });
+        sphere: sphereFilter, sourcesOpen, expanded: taskBlockers.expanded(), reminderActions: reminders.expandedActions() });
       else if (doc.defaultView) doc.defaultView.location.hash = href;
       return;
     }
@@ -450,6 +467,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
   root.addEventListener('click', onClick);
   root.addEventListener('input', onInput);
   root.addEventListener('keydown', onKeyDown);
+  reminderLayout?.addEventListener('change', onReminderLayout);
   const interacted = () => { interaction++; };
   root.addEventListener('pointerdown', interacted);
   root.addEventListener('keydown', interacted);
@@ -503,6 +521,7 @@ export const bootstrapTodayRoute = (opts: BootstrapTodayRouteOptions): TodayRout
       taskBlockers.dispose();
       taskReplyWatches.dispose();
       reminders.dispose();
+      reminderLayout?.removeEventListener('change', onReminderLayout);
       followUps.dispose();
       customerReviews.dispose();
       for (const off of unsubscribers) off();

@@ -45,6 +45,15 @@ import {
   type ReceptionInboxListResult,
   type ReceptionInboxRejectInput,
   type ReceptionInboxRejectResult,
+  type ReceptionInboxKeepInput,
+  type ReceptionInboxKeepResult,
+  type ReceptionInboxExportItem,
+  type ReceptionInboxExportResult,
+  type ReceptionInboxExportDrop,
+  type ReceptionInboxRemoveInput,
+  type ReceptionInboxRemoveResult,
+  type ReceptionInboxDetailsStay,
+  type ReceptionRecordOpenResult,
   type ReceptionInboxRpcErrorCode,
   type ReceptionInboxScanStatus,
   type ReceptionInboxSourceKind,
@@ -218,10 +227,37 @@ export interface ReceptionInboxSubviewStore {
     source_record_ref: string;
     dismissed_at: number;
     door_contract_id?: string;
+    /** 2026-11-28 — when the owner kept it ("Keep this request"); absent when not kept. */
+    kept_at?: number;
   }>;
   /** D10 — purge subview rows older than `cutoff_ms` (+ their sealed
-   *  PII). Returns the count purged. */
+   *  PII). Returns the count purged. A kept row is never purged. */
   purgeOlderThan(cutoff_ms: number): number;
+  /** 2026-11-28 (the owner: "Build all four, with cleanup off by default") — keep one item past the
+   *  cleanup, as evidence, or stop keeping it. Keeping a kept item keeps its first date. Null when no item
+   *  has this hold. Absent on a store before it: `reception.inbox.keep` then answers `not_configured`. */
+  keep?(input: { hold_id: string; keep: boolean; by: string; now: number }): { hold_id: string; kept_at: number | null } | null;
+  /** The items dismissed before `cutoff_ms` that nobody keeps, oldest first: what the cleanup clears. */
+  listClearable?(cutoff_ms: number): ReadonlyArray<{ hold_id: string; source_record_ref: string }>;
+  /** How many items, kept or not, point at this record. */
+  countForRecord?(source_record_ref: string): number;
+  /** Remove these items, unless kept since. Returns how many went. */
+  remove?(hold_ids: readonly string[]): number;
+  /** 2026-11-28 — one item by its hold, as `list` shows it; null when there is none. */
+  find?(hold_id: string): ReturnType<ReceptionInboxSubviewStore['list']>[number] | null;
+}
+
+/** 2026-11-28 — what the visitor sent behind a turned-away request, for `reception.inbox.remove`: a form post or
+ *  booking request (`reception_form_submission`; `used` once something was made from it), or a drop
+ *  (`reception_drop_blob_metadata`, with its file in Data → Files when the drop link made one). */
+export interface ReceptionVisitorRecords {
+  find(record_id: string):
+    | { kind: 'form_post'; used: boolean }
+    | { kind: 'drop'; file: { record_id: string; filename: string } | null }
+    | null;
+  /** Delete it: a form post only while nothing was made from it; a drop's record but never its file in
+   *  Data → Files. True when it went. */
+  delete(record_id: string): boolean;
 }
 
 /** D-173 D7 — count what is already on the owner's calendar at a held booking's
@@ -326,6 +362,16 @@ export interface ReceptionInboxDeps {
   readonly readAskAlwaysAllow?: (ask_id: string) => Promise<boolean>;
   /** The subview store (D10). */
   readonly subviewStore: ReceptionInboxSubviewStore;
+  /** 2026-11-28 — opens one turned-away request's record for the owner's export, as
+   *  `reception.record.open` does (`openReceptionRecord`): null when the request pointed at no form post or
+   *  booking request; throws when it cannot be opened. Absent (no reception key): the export lists each
+   *  request without what the visitor sent. */
+  readonly openRecord?: (record_id: string) => Promise<ReceptionRecordOpenResult | null>;
+  /** 2026-11-28 — opens a drop for the export: the visitor's sealed email, name and note, and the file as
+   *  Data → Files holds it. Null when the record is not a drop; throws when it cannot be opened. */
+  readonly openDrop?: (record_id: string) => Promise<ReceptionInboxExportDrop | null>;
+  /** 2026-11-28 — what the visitor sent behind a request, for Remove. Absent: Remove takes the request only. */
+  readonly visitorRecords?: ReceptionVisitorRecords;
   /** D-173 D7 — "confirmed at approval": count what else is on the owner's
    *  calendar at a booking's proposed time, so they can judge. Absent ⇒ no
    *  count is surfaced. */
@@ -407,6 +453,8 @@ const ASK_DENY = 'deny';
  *  approve/reject of a held visitor request is a forensic event). */
 const ACTION_APPROVED = 'reception.inbox.approved' as ActivityAction;
 const ACTION_REJECTED = 'reception.inbox.rejected' as ActivityAction;
+const ACTION_EXPORTED = 'reception.inbox.exported' as ActivityAction;
+const ACTION_REMOVED = 'reception.inbox.removed' as ActivityAction;
 
 const rpcError = (
   code: ReceptionInboxRpcErrorCode,
@@ -1460,6 +1508,7 @@ export const handleReceptionInboxList = async (
       preview: { title: r.status === 'expired' ? 'Expired request' : 'Dismissed request' },
       proposed_action: r.reason ?? '',
       status: r.status,
+      ...(r.kept_at !== undefined ? { kept_at: r.kept_at } : {}),
     }));
     return { items };
   }
@@ -1933,7 +1982,163 @@ export interface ReceptionInboxHandlers<Ctx extends { instance_id?: string | nul
     args: ReceptionInboxRejectInput,
     client: Ctx | undefined,
   ) => Promise<ReceptionInboxRejectResult>;
+  'reception.inbox.keep': (
+    args: ReceptionInboxKeepInput,
+    client: Ctx | undefined,
+  ) => Promise<ReceptionInboxKeepResult>;
+  'reception.inbox.export': (
+    args: Record<string, never> | undefined,
+    client: Ctx | undefined,
+  ) => Promise<ReceptionInboxExportResult>;
+  'reception.inbox.remove': (
+    args: ReceptionInboxRemoveInput,
+    client: Ctx | undefined,
+  ) => Promise<ReceptionInboxRemoveResult>;
 }
+
+/** 2026-11-28 (D-173 D10, the owner: "Build all four, with cleanup off by default") — `reception.inbox.keep`:
+ *  keep one turned-away request past the cleanup, as evidence, or stop keeping it. Owner only. */
+export const handleReceptionInboxKeep = async (
+  deps: ReceptionInboxDeps,
+  args: ReceptionInboxKeepInput,
+  caller: { instance_id: string | null | undefined } | undefined,
+): Promise<ReceptionInboxKeepResult> => {
+  const method = 'reception.inbox.keep';
+  const by = requireAdmin(caller, method);
+  const hold_id = (args as { hold_id?: unknown } | undefined)?.hold_id;
+  const keep = (args as { keep?: unknown } | undefined)?.keep;
+  if (typeof hold_id !== 'string' || hold_id.length === 0 || hold_id.length > 200) {
+    throw rpcError('bad_request', `${method}: hold_id must be a non-empty string`, 400);
+  }
+  if (typeof keep !== 'boolean') throw rpcError('bad_request', `${method}: keep must be true or false`, 400);
+  if (deps.subviewStore.keep === undefined) {
+    throw rpcError('not_configured', `${method}: this server cannot keep a turned-away request`, 501);
+  }
+  const result = deps.subviewStore.keep({ hold_id, keep, by, now: deps.now() });
+  if (result === null) throw rpcError('hold_not_found', `${method}: no turned-away request '${hold_id}'`, 404);
+  // No broadcast: the inbox event's `op` is a closed pair (approved / rejected) on the wire, and the client
+  // that kept it shows the change itself; another reads it on its next load.
+  return result;
+};
+
+/** 2026-11-28 — `reception.inbox.export`: every turned-away request, newest first, in one file (the owner:
+ *  "For export, one JSON file fine"), each with what the visitor sent where it can be opened. Owner only;
+ *  it writes one activity saying how many went out, never what. */
+export const handleReceptionInboxExport = async (
+  deps: ReceptionInboxDeps,
+  _args: Record<string, never> | undefined,
+  caller: { instance_id: string | null | undefined } | undefined,
+): Promise<ReceptionInboxExportResult> => {
+  const method = 'reception.inbox.export';
+  requireAdmin(caller, method);
+  const rows = deps.subviewStore.list(EXPORT_LIMIT);
+  const items: ReceptionInboxExportItem[] = [];
+  for (const row of rows) {
+    let details: ReceptionInboxExportItem['details'] = null;
+    let drop: ReceptionInboxExportDrop | null = null;
+    let note: ReceptionInboxExportItem['details_note'] | undefined;
+    if (deps.openRecord === undefined) {
+      note = 'unreadable';
+    } else {
+      try {
+        details = await deps.openRecord(row.source_record_ref);
+        // 2026-11-28 — not a form post: perhaps a drop, with what the visitor sent and the file's name.
+        if (details === null && deps.openDrop !== undefined) drop = await deps.openDrop(row.source_record_ref);
+        if (details === null && drop === null) note = 'not_a_form_post';
+      } catch {
+        note = 'unreadable';
+      }
+    }
+    items.push({
+      hold_id: row.hold_id,
+      status: row.status,
+      top_tier_kind: row.top_tier_kind,
+      ...(row.reason !== undefined ? { reason: row.reason } : {}),
+      dismissed_at: row.dismissed_at,
+      ...(row.kept_at !== undefined ? { kept_at: row.kept_at } : {}),
+      record_ref: row.source_record_ref,
+      details,
+      ...(drop !== null ? { drop } : {}),
+      ...(note !== undefined ? { details_note: note } : {}),
+    });
+  }
+  const exported_at = deps.now();
+  await deps.auditLog.logActivity({
+    activity_id: `reception.inbox.exported-${exported_at}`,
+    timestamp: exported_at,
+    action: ACTION_EXPORTED,
+    target: 'reception:inbox',
+    detail: JSON.stringify({ requests: items.length }),
+  });
+  return { exported_at, items };
+};
+
+/** The export reads every turned-away request; this only bounds a corrupt table. */
+const EXPORT_LIMIT = 1_000_000;
+
+/** 2026-11-28 — `reception.inbox.remove`: the owner removes one turned-away request. The owner: *"if an inbox
+ *  file is already becoming a data->file, then it should not be removed along with the purge. though we can
+ *  offer per entry removal to remove the linked file together?"*
+ *
+ *  What the visitor sent goes with it, as the cleanup's guards allow: a form post or booking request while
+ *  nothing was made from it, a drop's record (their sealed email, name and note), and in either case only
+ *  when no other turned-away request and no request still waiting for the owner points at it. ⛔ A drop's
+ *  file in Data → Files never goes here: the result names it, and the webclient deletes it through Data →
+ *  Files' own delete, with its checks, BEFORE calling this, when the owner chooses to.
+ *
+ *  ⛔ What the visitor sent goes FIRST, the request after (the cleanup's order). The open requests are read
+ *  before anything else, so everything after is synchronous: the owner cannot keep the request between the
+ *  checks and the deletes. A kept request is refused. One activity per removal: whether what the visitor
+ *  sent went, never what it was. */
+export const handleReceptionInboxRemove = async (
+  deps: ReceptionInboxDeps,
+  args: ReceptionInboxRemoveInput | undefined,
+  caller: { instance_id: string | null | undefined } | undefined,
+): Promise<ReceptionInboxRemoveResult> => {
+  const method = 'reception.inbox.remove';
+  requireAdmin(caller, method);
+  const hold_id = args?.hold_id;
+  if (typeof hold_id !== 'string' || hold_id.length === 0 || hold_id.length > 200) {
+    throw rpcError('bad_request', `${method}: hold_id is required`, 400);
+  }
+  if (args?.preview !== undefined && typeof args.preview !== 'boolean') {
+    throw rpcError('bad_request', `${method}: preview is true or false`, 400);
+  }
+  const store = deps.subviewStore;
+  if (!store.find || !store.remove || !store.countForRecord) {
+    throw rpcError('not_configured', `${method}: this server cannot remove a turned-away request`, 501);
+  }
+  const open = (await deps.checkpointStore.list()).map((checkpoint) => JSON.stringify(checkpoint));
+  const row = store.find(hold_id);
+  if (row === null) throw rpcError('hold_not_found', `${method}: no turned-away request '${hold_id}'`, 404);
+  if (row.kept_at !== undefined) {
+    throw rpcError('request_kept', `${method}: you keep '${hold_id}'; stop keeping it before you remove it`, 409);
+  }
+  const ref = row.source_record_ref;
+  const record = deps.visitorRecords?.find(ref) ?? null;
+  let stays: ReceptionInboxDetailsStay | undefined;
+  if (record !== null) {
+    if (record.kind === 'form_post' && record.used) stays = 'used';
+    else if (store.countForRecord(ref) > 1) stays = 'another_request';
+    else if (open.some((state) => state.includes(ref))) stays = 'waiting';
+  }
+  const file = record?.kind === 'drop' ? record.file : null;
+  const details = (goes: boolean): ReceptionInboxRemoveResult['details'] =>
+    record === null ? null : { kind: record.kind, goes, ...(stays !== undefined ? { stays_because: stays } : {}) };
+  if (args?.preview === true) return { hold_id, removed: false, details: details(stays === undefined), file };
+  const detailsGone = record !== null && stays === undefined && deps.visitorRecords!.delete(ref);
+  const removed = store.remove([hold_id]) === 1;
+  const now = deps.now();
+  await deps.auditLog.logActivity({
+    activity_id: `reception.inbox.removed-${now}-${hold_id}`,
+    timestamp: now,
+    action: ACTION_REMOVED,
+    target: 'reception:inbox',
+    detail: JSON.stringify({ details_deleted: detailsGone }),
+    reserve: true,
+  });
+  return { hold_id, removed, details: details(detailsGone), file };
+};
 
 /** Build the `reception.inbox.*` handler map. Returns `undefined` when
  *  deps are absent (the integration step drops the slice — matching the
@@ -1955,7 +2160,8 @@ export const makeReceptionInboxHandlers = <
   const toCaller = (client: Ctx | undefined) =>
     client ? { instance_id: client.instance_id ?? null } : undefined;
   return {
-    methods: ['reception.inbox.list', 'reception.inbox.approve', 'reception.inbox.reject'],
+    methods: ['reception.inbox.list', 'reception.inbox.approve', 'reception.inbox.reject', 'reception.inbox.keep', 'reception.inbox.export',
+      'reception.inbox.remove'],
     handlers: {
       'reception.inbox.list': (args, client) =>
         handleReceptionInboxList(deps, args, toCaller(client)),
@@ -1963,6 +2169,12 @@ export const makeReceptionInboxHandlers = <
         handleReceptionInboxApprove(deps, args, toCaller(client)),
       'reception.inbox.reject': (args, client) =>
         handleReceptionInboxReject(deps, args, toCaller(client)),
+      'reception.inbox.keep': (args, client) =>
+        handleReceptionInboxKeep(deps, args, toCaller(client)),
+      'reception.inbox.export': (args, client) =>
+        handleReceptionInboxExport(deps, args, toCaller(client)),
+      'reception.inbox.remove': (args, client) =>
+        handleReceptionInboxRemove(deps, args, toCaller(client)),
     },
   };
 };

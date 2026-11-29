@@ -7,13 +7,16 @@
 
 import type {
   Conn,
+  FileLifecyclePreview,
   InboxItem,
+  ReceptionInboxRemoveResult,
   ReceptionInboxView,
   ServerRpcRegistry,
 } from '@recued/contracts';
 import { RefPicker, renderActionLabel, type IconName } from '@recued/ui-shared';
 
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
+import { classifyRpcError } from '../shell/rpc-error-copy.js';
 import {
   buildReceptionInboxApproveDispatch,
   buildReceptionInboxListDispatch,
@@ -86,11 +89,31 @@ export type ReceptionInboxConn = Conn<
     | 'reception.inbox.list'
     | 'reception.inbox.approve'
     | 'reception.inbox.reject'
+    // D-173 D10 (2026-11-28) — keep a turned-away request; export them all; and the setting that clears
+    // them (`reception.inbox.auto_cleanup_days`), read only when the owner opens it.
+    | 'reception.inbox.keep'
+    | 'reception.inbox.export'
+    | 'server.getConfigSchema'
+    | 'server.setConfigField'
+    // 2026-11-28 — remove one turned-away request; a drop's file in Data → Files goes through Data → Files'
+    // own delete (its check of what uses the file, then the delete), only when the owner chooses it.
+    | 'reception.inbox.remove'
+    | 'data.file.usage'
+    | 'data.file.mutate'
     // D-174 ref-picker — the held-op "Destination" field resolves its
     // options from the work-entity Source registry (no new rpc).
     | 'work_entity.source.list'
   >
 >;
+
+/** D-173 D10 (2026-11-28) — the turned-away requests' controls: keep one, export them all, and when to
+ *  clear them. */
+export const RECEPTION_INBOX_KEEP_ATTR = 'data-recued-reception-inbox-keep';
+export const RECEPTION_INBOX_EXPORT_ATTR = 'data-recued-reception-inbox-export';
+export const RECEPTION_INBOX_CLEANUP_ATTR = 'data-recued-reception-inbox-cleanup';
+/** 2026-11-28 — Remove on a turned-away request: `start`, then `with-file` / `request-only` / `cancel`. */
+export const RECEPTION_INBOX_REMOVE_ATTR = 'data-recued-reception-inbox-remove';
+const CLEANUP_DAYS_KEY = 'reception.inbox.auto_cleanup_days';
 
 export interface ReceptionInboxPanelOptions {
   host: HTMLElement;
@@ -351,6 +374,49 @@ export const RECEPTION_INBOX_STYLES = `
   background: var(--surface-sunk);
   color: var(--fg-muted);
 }
+/* D-173 D10 — the turned-away requests' note and when-to-clear form. */
+.reception-inbox-export-note {
+  margin: 10px 12px 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.reception-inbox-remove {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  font-size: 13px;
+}
+.reception-inbox-remove p { margin: 0; }
+.reception-inbox-remove .reception-inbox-error { margin: 0; }
+.reception-inbox-cleanup {
+  display: grid;
+  gap: 8px;
+  margin: 10px 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  font-size: 13px;
+}
+.reception-inbox-cleanup p { margin: 0; }
+.reception-inbox-cleanup label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.reception-inbox-cleanup input[type='number'] {
+  width: 6em;
+  padding: 5px 7px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--surface);
+}
+.reception-inbox-cleanup .reception-inbox-error { margin: 0; }
 .reception-inbox-error {
   margin: 10px 12px 0;
   padding: 9px 10px;
@@ -1202,6 +1268,29 @@ export const mountReceptionInboxPanel = (
     );
     refreshButton.setAttribute(RECEPTION_INBOX_REFRESH_ATTR, '');
     toolbar.appendChild(refreshButton);
+    // D-173 D10 — the turned-away requests: one file of them all, and when Recued may clear them.
+    if (state.view === 'subview') {
+      const exportButton = makeButton(doc, exportPending ? 'Exporting…' : 'Export these requests', () => void exportAll(),
+        { disabled: state.in_flight || state.loading, busy: exportPending });
+      exportButton.setAttribute(RECEPTION_INBOX_EXPORT_ATTR, '');
+      toolbar.appendChild(exportButton);
+      const cleanupButton = makeButton(doc, 'When to clear these…', () => {
+        cleanup = cleanup.open ? { ...cleanup, open: false } : { ...cleanup, open: true, saved: false, error: null };
+        if (cleanup.open) void loadCleanupDays();
+        render();
+      }, { disabled: state.in_flight });
+      cleanupButton.setAttribute(RECEPTION_INBOX_CLEANUP_ATTR, 'toggle');
+      cleanupButton.setAttribute('aria-expanded', cleanup.open ? 'true' : 'false');
+      toolbar.appendChild(cleanupButton);
+      if (subviewNote !== null) {
+        const note = doc.createElement('div');
+        note.className = 'reception-inbox-export-note';
+        note.setAttribute('role', 'status');
+        note.textContent = subviewNote;
+        shell.appendChild(note);
+      }
+      if (cleanup.open) renderCleanup(shell);
+    }
     if (pendingRefreshFocus) {
       refreshButton.focus({ preventScroll: true });
       if (!state.loading) pendingRefreshFocus = false;
@@ -1261,6 +1350,8 @@ export const mountReceptionInboxPanel = (
           );
           btn.addEventListener('click', () => {
             targetToSelect = undefined;pendingDetailFocusHoldId = row.hold_id;
+            // A Remove confirmation belongs to its own request.
+            if (removal !== null && removal.hold_id !== row.hold_id) removal = null;
             state = {
               ...state,
               selected_hold_id: row.hold_id,
@@ -1271,7 +1362,7 @@ export const mountReceptionInboxPanel = (
           });
           const rowTitle = doc.createElement('span');
           rowTitle.className = 'reception-inbox-row-title';
-          rowTitle.textContent = row.title;
+          rowTitle.textContent = row.kept_at !== null ? `${row.title} · Kept` : row.title;
           btn.appendChild(rowTitle);
           const subtitle = doc.createElement('span');
           subtitle.className = 'reception-inbox-row-subtitle';
@@ -1491,6 +1582,7 @@ export const mountReceptionInboxPanel = (
   const refresh = async (view: ReceptionInboxView = state.view): Promise<void> => {
     if (disposed) return;
     const gen = ++loadGeneration;
+    if (view !== state.view) removal = null;
     state = { ...state, view, loading: true, error: null };
     render();
     try {
@@ -1703,6 +1795,359 @@ export const mountReceptionInboxPanel = (
     }
   };
 
+  // ── D-173 D10 (2026-11-28) — keep, export, and when to clear ─────────────────────────────────
+  let exportPending = false;
+  /** What the last export or removal did, under the toolbar. */
+  let subviewNote: string | null = null;
+  let cleanup: { open: boolean; loading: boolean; days: number | null; draft: string; saved: boolean; error: string | null } =
+    { open: false, loading: false, days: null, draft: '', saved: false, error: null };
+
+  const keepSelected = async (detail: ReceptionInboxDetailModel, keep: boolean): Promise<void> => {
+    if (disposed || detail !== currentModel.selected || state.in_flight) return;
+    state = { ...state, in_flight: true, error: null };
+    render(true);
+    try {
+      await opts.conn('reception.inbox.keep', { hold_id: detail.item.hold_id, keep });
+      if (disposed) return;
+      // `refresh` reloads the list but leaves `in_flight` as it found it (a decision settles its own).
+      state = { ...state, in_flight: false };
+      await refresh();
+      (root.querySelector(`[${RECEPTION_INBOX_KEEP_ATTR}]`) as HTMLElement | null)?.focus({ preventScroll: true });
+    } catch (err) {
+      setError(err);
+    }
+  };
+
+  const renderKeep = (parent: HTMLElement, detail: ReceptionInboxDetailModel): void => {
+    const kept = detail.item.kept_at !== null;
+    const note = doc.createElement('div');
+    note.className = 'reception-inbox-muted';
+    note.textContent = kept
+      ? `You keep this request (since ${new Date(detail.item.kept_at!).toLocaleDateString()}): Recued never clears it. Stop keeping it to remove it.`
+      : 'You turned this away. Keep it to hold it as evidence: Recued never clears a request you keep.';
+    parent.appendChild(note);
+    const actions = doc.createElement('div');
+    actions.className = 'reception-inbox-detail-actions';
+    parent.appendChild(actions);
+    const button = makeButton(doc, kept ? 'Stop keeping it' : 'Keep this request', () => void keepSelected(detail, !kept),
+      { disabled: state.in_flight });
+    button.setAttribute(RECEPTION_INBOX_KEEP_ATTR, kept ? 'kept' : 'not-kept');
+    button.setAttribute('aria-pressed', kept ? 'true' : 'false');
+    actions.appendChild(button);
+    if (kept) return;
+    if (removal !== null && removal.hold_id === detail.item.hold_id) {
+      renderRemove(parent, detail, removal);
+      return;
+    }
+    const remove = makeButton(doc, 'Remove…', () => void startRemove(detail), { disabled: state.in_flight });
+    remove.setAttribute(RECEPTION_INBOX_REMOVE_ATTR, 'start');
+    actions.appendChild(remove);
+  };
+
+  // ── 2026-11-28 — Remove one turned-away request ───────────────────────────────────────────────
+  // The owner: "if an inbox file is already becoming a data->file, then it should not be removed along with
+  // the purge. though we can offer per entry removal to remove the linked file together?" A drop's file in
+  // Data → Files goes only through Data → Files' own delete: its check of what uses the file, then the delete
+  // (which checks again), BEFORE the request goes. While something needs the file, only the request goes.
+  type RemovalFile =
+    | { status: 'here'; record_id: string; filename: string; revision: string; in_use: boolean; uses: string | null }
+    | { status: 'gone' }
+    | { status: 'unchecked' };
+  let removal: {
+    hold_id: string;
+    preview: ReceptionInboxRemoveResult | null;
+    file: RemovalFile | null;
+    error: string | null;
+  } | null = null;
+
+  /** A file step's refusal is Data → Files' own sentence; only a lost connection gets this panel's copy. */
+  const fileErrMessage = (err: unknown): string => {
+    const classified = classifyRpcError(err);
+    if (classified.connectionCaused) return classified.copy;
+    return err instanceof Error ? err.message : String(err);
+  };
+
+  const describeUses = (usage: FileLifecyclePreview): string | null => {
+    const parts: string[] = [];
+    if (usage.message_count > 0) {
+      parts.push(`It is in ${usage.message_count} ${usage.message_count === 1 ? 'message' : 'messages'} in ${
+        usage.conversation_count} ${usage.conversation_count === 1 ? 'conversation' : 'conversations'}.`);
+    }
+    const held = (usage.held_by ?? []).filter((use) => !use.blocks).map((use) => use.label);
+    if (held.length > 0) parts.push(`Also used by ${held.join(', ')}: removing the file leaves each without it.`);
+    return parts.length > 0 ? parts.join(' ') : null;
+  };
+
+  const startRemove = async (detail: ReceptionInboxDetailModel): Promise<void> => {
+    if (disposed || detail !== currentModel.selected || state.in_flight) return;
+    const hold_id = detail.item.hold_id;
+    removal = { hold_id, preview: null, file: null, error: null };
+    subviewNote = null;
+    render(true);
+    let preview: ReceptionInboxRemoveResult;
+    try {
+      preview = await opts.conn('reception.inbox.remove', { hold_id, preview: true });
+    } catch (err) {
+      if (disposed || removal?.hold_id !== hold_id) return;
+      removal = { ...removal, error: errMessage(err) };
+      render(true);
+      return;
+    }
+    if (disposed || removal?.hold_id !== hold_id) return;
+    let file: RemovalFile | null = null;
+    if (preview.file !== null) {
+      try {
+        const usage = await opts.conn('data.file.usage', { record_id: preview.file.record_id });
+        file = usage.deleted
+          ? { status: 'gone' }
+          : { status: 'here', record_id: usage.record_id, filename: usage.filename, revision: usage.revision,
+              in_use: usage.in_use, uses: describeUses(usage) };
+      } catch (err) {
+        // Data → Files answers a deleted file with `file_not_found` (seen live, 2026-11-28); anything else
+        // means the check did not run, and a check that did not run never reads as "gone".
+        const code = err !== null && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+        file = code === 'file_not_found' || code === 'not_found' ? { status: 'gone' } : { status: 'unchecked' };
+      }
+    }
+    if (disposed || removal?.hold_id !== hold_id) return;
+    removal = { ...removal, preview, file };
+    render(true);
+    (root.querySelector(`[${RECEPTION_INBOX_REMOVE_ATTR}="with-file"]`) as HTMLElement | null
+      ?? root.querySelector(`[${RECEPTION_INBOX_REMOVE_ATTR}="request-only"]`) as HTMLElement | null)?.focus({ preventScroll: true });
+  };
+
+  const cancelRemove = (): void => {
+    if (state.in_flight) return;
+    removal = null;
+    render(true);
+    (root.querySelector(`[${RECEPTION_INBOX_REMOVE_ATTR}="start"]`) as HTMLElement | null)?.focus({ preventScroll: true });
+  };
+
+  const confirmRemove = async (detail: ReceptionInboxDetailModel, withFile: boolean): Promise<void> => {
+    if (disposed || detail !== currentModel.selected || state.in_flight || removal === null || removal.preview === null) return;
+    const hold_id = detail.item.hold_id;
+    const file = removal.file;
+    const fileGoes = withFile && file?.status === 'here' && !file.in_use;
+    state = { ...state, in_flight: true, error: null };
+    removal = { ...removal, error: null };
+    render(true);
+    if (fileGoes) {
+      try {
+        await opts.conn('data.file.mutate', { record_id: file.record_id, action: 'delete', revision: file.revision });
+      } catch (err) {
+        if (disposed) return;
+        // The request stays: nothing has changed but what Data → Files refused.
+        if (removal?.hold_id === hold_id) removal = { ...removal, error: fileErrMessage(err) };
+        state = { ...state, in_flight: false };
+        render(true);
+        return;
+      }
+      if (disposed) return;
+      // The file is gone: a retry removes the request only.
+      if (removal?.hold_id === hold_id) removal = { ...removal, file: { status: 'gone' } };
+    }
+    try {
+      await opts.conn('reception.inbox.remove', { hold_id });
+    } catch (err) {
+      if (disposed) return;
+      if (removal?.hold_id === hold_id) removal = { ...removal, error: errMessage(err) };
+      state = { ...state, in_flight: false };
+      render(true);
+      return;
+    }
+    if (disposed) return;
+    removal = null;
+    subviewNote = fileGoes ? 'Removed the request and its file.' : 'Removed the request.';
+    state = { ...state, in_flight: false, selected_hold_id: null };
+    await refresh();
+    if (disposed) return;
+    (root.querySelector(`[${RECEPTION_INBOX_ROW_ATTR}]`) as HTMLElement | null
+      ?? root.querySelector(`[${RECEPTION_INBOX_VIEW_ATTR}="subview"]`) as HTMLElement | null)?.focus({ preventScroll: true });
+  };
+
+  const renderRemove = (
+    parent: HTMLElement,
+    detail: ReceptionInboxDetailModel,
+    current: NonNullable<typeof removal>,
+  ): void => {
+    const box = doc.createElement('div');
+    box.className = 'reception-inbox-remove';
+    box.setAttribute(RECEPTION_INBOX_REMOVE_ATTR, 'confirm');
+    parent.appendChild(box);
+    const line = (text: string, role?: string): void => {
+      const p = doc.createElement('p');
+      if (role !== undefined) p.setAttribute('role', role);
+      p.textContent = text;
+      box.appendChild(p);
+    };
+    const actions = doc.createElement('div');
+    actions.className = 'reception-inbox-detail-actions';
+    const add = (label: string, value: string, onClick: () => void): void => {
+      const button = makeButton(doc, label, onClick, { disabled: state.in_flight });
+      button.setAttribute(RECEPTION_INBOX_REMOVE_ATTR, value);
+      actions.appendChild(button);
+    };
+    const preview = current.preview;
+    if (preview === null) {
+      if (current.error !== null) line(current.error, 'alert');
+      else line('Checking what goes with it…', 'status');
+      box.appendChild(actions);
+      add('Cancel', 'cancel', cancelRemove);
+      return;
+    }
+    const strong = doc.createElement('p');
+    const title = doc.createElement('strong');
+    title.textContent = 'Remove this request?';
+    strong.appendChild(title);
+    box.appendChild(strong);
+    const details = preview.details;
+    const file = current.file;
+    if (details === null) {
+      line('Only the request goes.');
+    } else if (!details.goes) {
+      const why = details.stays_because === 'used' ? 'something was made from it'
+        : details.stays_because === 'another_request' ? 'another request you turned away points at it'
+          : 'a request still waiting for you uses it';
+      line(`What the visitor sent stays, because ${why}.`);
+    } else if (details.kind === 'form_post') {
+      line('What the visitor sent goes with it.');
+    } else if (preview.file === null) {
+      line('The visitor’s email, name and note go with it, and so does their file: it was never saved to Data → Files.');
+    } else {
+      line('The visitor’s email, name and note go with it.');
+    }
+    if (file !== null) {
+      if (file.status === 'here' && !file.in_use) {
+        line(`Its file, “${file.filename}”, is in Data → Files.${file.uses !== null ? ` ${file.uses}` : ''}`);
+      } else if (file.status === 'here') {
+        line(`Its file, “${file.filename}”, is in use right now, so it stays in Data → Files: you can delete it there once that finishes.`);
+      } else if (file.status === 'gone') {
+        line('Its file is no longer in Data → Files.');
+      } else {
+        line('Recued could not check where its file is used, so the file stays in Data → Files.');
+      }
+    }
+    line('Export these requests first if you need a copy.');
+    if (current.error !== null) {
+      const error = doc.createElement('div');
+      error.className = 'reception-inbox-error';
+      error.setAttribute('role', 'alert');
+      error.textContent = current.error;
+      box.appendChild(error);
+    }
+    box.appendChild(actions);
+    if (file !== null && file.status === 'here' && !file.in_use) {
+      add('Remove the request and its file', 'with-file', () => void confirmRemove(detail, true));
+      add('Remove the request, keep the file', 'request-only', () => void confirmRemove(detail, false));
+    } else {
+      add('Remove the request', 'request-only', () => void confirmRemove(detail, false));
+    }
+    add('Cancel', 'cancel', cancelRemove);
+  };
+
+  const exportAll = async (): Promise<void> => {
+    if (disposed || state.in_flight || exportPending) return;
+    exportPending = true;
+    subviewNote = null;
+    render();
+    try {
+      const result = await opts.conn('reception.inbox.export', undefined) as { exported_at: number; items: unknown[] };
+      if (disposed) return;
+      const view = doc.defaultView;
+      if (!view || typeof view.URL?.createObjectURL !== 'function') throw new Error('Downloads are unavailable in this browser.');
+      const url = view.URL.createObjectURL(new view.Blob([JSON.stringify(result, null, 2)], { type: 'application/json' }));
+      const link = doc.createElement('a');
+      try {
+        link.href = url;
+        link.download = `reception-turned-away-${new Date(result.exported_at).toISOString().slice(0, 10)}.json`;
+        link.hidden = true;
+        root.appendChild(link);
+        link.click();
+      } finally {
+        link.remove();
+        view.setTimeout(() => view.URL.revokeObjectURL(url), 1_000);
+      }
+      subviewNote = result.items.length === 1 ? 'Exported 1 request.' : `Exported ${result.items.length} requests.`;
+    } catch (err) {
+      setError(err);
+    } finally {
+      exportPending = false;
+      if (!disposed) render();
+    }
+  };
+
+  const loadCleanupDays = async (): Promise<void> => {
+    cleanup = { ...cleanup, loading: true, error: null };
+    render();
+    try {
+      const { schema } = await opts.conn('server.getConfigSchema', undefined) as { schema: Array<{ key: string; value: unknown }> };
+      const value = schema.find((field) => field.key === CLEANUP_DAYS_KEY)?.value;
+      const days = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+      cleanup = { ...cleanup, loading: false, days, draft: String(days) };
+    } catch {
+      cleanup = { ...cleanup, loading: false, error: 'This server cannot say when it clears these.' };
+    }
+    if (!disposed) render();
+  };
+
+  const saveCleanupDays = async (): Promise<void> => {
+    const value = Number(cleanup.draft.trim());
+    if (cleanup.draft.trim() === '' || !Number.isInteger(value) || value < 0 || value > 3650) {
+      cleanup = { ...cleanup, error: 'Give a whole number of days from 0 to 3650.', saved: false };
+      render();
+      return;
+    }
+    cleanup = { ...cleanup, loading: true, error: null, saved: false };
+    render();
+    try {
+      await opts.conn('server.setConfigField', { key: CLEANUP_DAYS_KEY, value });
+      cleanup = { ...cleanup, loading: false, days: value, draft: String(value), saved: true };
+    } catch (err) {
+      cleanup = { ...cleanup, loading: false, error: err instanceof Error ? err.message : 'It was not saved.' };
+    }
+    if (!disposed) render();
+  };
+
+  const renderCleanup = (parent: HTMLElement): void => {
+    const box = doc.createElement('form');
+    box.className = 'reception-inbox-cleanup';
+    box.setAttribute(RECEPTION_INBOX_CLEANUP_ATTR, 'form');
+    box.addEventListener('submit', (event) => { event.preventDefault(); void saveCleanupDays(); });
+    parent.appendChild(box);
+    const explain = doc.createElement('p');
+    explain.className = 'reception-inbox-muted';
+    explain.textContent = cleanup.days === null
+      ? 'Reading the setting…'
+      : cleanup.days === 0
+        ? 'Off: Recued keeps every request you turned away, with what the visitor sent, because a request can be evidence.'
+        : `On: Recued clears a turned-away request ${cleanup.days} ${cleanup.days === 1 ? 'day' : 'days'} after you turned it away, with what the visitor sent when nothing else uses it. A request you keep is never cleared.`;
+    box.appendChild(explain);
+    const label = doc.createElement('label');
+    label.textContent = 'Clear them after this many days (0 keeps them for good)';
+    const input = doc.createElement('input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = '3650';
+    input.step = '1';
+    input.value = cleanup.draft;
+    input.disabled = cleanup.loading || cleanup.days === null;
+    input.setAttribute(RECEPTION_INBOX_CLEANUP_ATTR, 'days');
+    input.addEventListener('input', () => { cleanup = { ...cleanup, draft: input.value, saved: false }; });
+    label.appendChild(input);
+    box.appendChild(label);
+    const save = makeButton(doc, cleanup.loading ? 'Saving…' : 'Save', () => void saveCleanupDays(),
+      { disabled: cleanup.loading || cleanup.days === null, busy: cleanup.loading });
+    save.setAttribute(RECEPTION_INBOX_CLEANUP_ATTR, 'save');
+    box.appendChild(save);
+    if (cleanup.saved || cleanup.error !== null) {
+      const status = doc.createElement('p');
+      status.setAttribute('role', cleanup.error !== null ? 'alert' : 'status');
+      status.className = cleanup.error !== null ? 'reception-inbox-error' : 'reception-inbox-muted';
+      status.textContent = cleanup.error ?? 'Saved.';
+      box.appendChild(status);
+    }
+  };
+
   const renderDetail = (
     parent: HTMLElement,
     detail: ReceptionInboxDetailModel | null,
@@ -1783,7 +2228,8 @@ export const mountReceptionInboxPanel = (
     parent.appendChild(chips);
     appendChip(doc, chips, detail.item.top_tier_label);
     appendChip(doc, chips, detail.item.status);
-    appendChip(doc, chips, detail.item.operation_id);
+    // A turned-away request has no operation left to name: no empty chip.
+    if (detail.item.operation_id !== '') appendChip(doc, chips, detail.item.operation_id);
 
     if (detail.attachment !== null) {
       const attachment = doc.createElement('div');
@@ -1842,6 +2288,12 @@ export const mountReceptionInboxPanel = (
       body.className = 'reception-inbox-response-body';
       body.textContent = detail.review_body;
       summary.appendChild(body);
+    }
+
+    // D-173 D10 — a turned-away request cannot be decided again; what the owner can do is keep it.
+    if (detail.item.status === 'dismissed' || detail.item.status === 'expired') {
+      renderKeep(parent, detail);
+      return;
     }
 
     const form = doc.createElement('form');

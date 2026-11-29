@@ -79,6 +79,8 @@ export const PAUSE_REFUSED_METHODS: ReadonlyMap<string, PauseRule> = new Map<str
   ['collection.resync', true],
   ['collection.calendar.resync', true],
   ['collection.mail.resync', true],
+  // D-403 — moving a start date back restarts that collection's sync, as a resync does.
+  ['storage.copies.keep_from', true],
   // Files: a remote record's bytes, cloud drives, a bucket's probe.
   ['data.file.read', isRemoteFileRecord],
   ['data.file.attachments.preview', isRemoteFileRecord],

@@ -37,7 +37,7 @@ import {
   renderSourceAffordanceChips,
   renderSourceDropdown,
 } from './source-dropdown.js';
-import { renderWorkEntityListView, type TaskListSelection } from './list-view.js';
+import { renderWorkEntityListSearch, renderWorkEntityListView, type TaskListSelection } from './list-view.js';
 import { renderWorkEntityDialog, type WorkEntityDialogProps } from './dialog.js';
 
 export interface TaskListLayout {
@@ -105,6 +105,7 @@ export interface WorkEntityPageProps {
   /** The booking reader has its own address and can coexist with its editor. */
   booking_reader?: { id: string; html: string };
   task_filters?: TaskViewFilters;
+  task_repeat_available?: boolean;
   commitment_filters?: CommitmentViewFilters;
   counterparty_labels?: Readonly<Record<string, string>>;
   commitment_view?: WorkEntityDialogProps['commitment_view'];
@@ -114,6 +115,8 @@ export interface WorkEntityPageProps {
   /** The host renders the heading and create action beside collection navigation.
    * Source selection and capability notices remain in this page. */
   header_external?: boolean;
+  /** Trusted project context placed with the search and source controls. */
+  project_link_context_html?: string;
   /** Compact task tools; the host renders renderWorkEntityPageHeader separately. */
   task_list_layout?: TaskListLayout;
   /** Exact row whose edit detail is loading. It remains focusable while busy. */
@@ -157,8 +160,14 @@ export const renderWorkEntityPage = (props: WorkEntityPageProps): string => {
   const inlineDialog = props.work_reader_inline && state.dialog?.mode === 'edit' && view?.mode === 'read'
     && state.dialog.entity_id === view.entity.id ? view.entity : undefined;
   const readerId = props.booking_reader?.id ?? inlineDialog?.id;
-  const sourceRow = props.header_external && !props.task_list_layout ? `<div class="work-entity-page-source-row">
-    ${dropdownHtml}${chipsHtml}
+  const linkHeader = props.project_link_context_html ? `<header class="work-entity-project-link-header" aria-label="Link existing ${e(spec.plural_label.toLowerCase())}">
+    ${props.project_link_context_html}
+    ${renderWorkEntityListSearch(state.search_query, state.kind, props.booking_lifecycle_filter ?? 'all')}
+    ${dropdownHtml}
+  </header>` : '';
+  const listSource = `${linkHeader ? '' : dropdownHtml}${chipsHtml}`;
+  const sourceRow = props.header_external && !props.task_list_layout && listSource ? `<div class="work-entity-page-source-row">
+    ${listSource}
   </div>` : '';
 
   const listHtml = renderWorkEntityListView({
@@ -167,8 +176,10 @@ export const renderWorkEntityPage = (props: WorkEntityPageProps): string => {
     show_source_label: showSourceLabel,
     empty_state_copy: spec.empty_state_copy,
     search_query: state.search_query,
+    search_external: Boolean(linkHeader),
     current_entity_id: readerId,
     ...(props.task_filters !== undefined ? { task_filters: props.task_filters } : {}),
+    task_repeat_available: props.task_repeat_available,
     ...(props.commitment_filters ? { commitment_filters: props.commitment_filters } : {}),
     ...(props.counterparty_labels ? { counterparty_labels: props.counterparty_labels } : {}),
     ...(props.task_selection ? { task_selection: props.task_selection } : {}),
@@ -176,7 +187,7 @@ export const renderWorkEntityPage = (props: WorkEntityPageProps): string => {
     ...(props.list_toolbar_html ? { toolbar_html: props.list_toolbar_html } : {}),
     ...(props.task_list_layout ? { task_tools: {
       ...props.task_list_layout,
-      source_html: `${dropdownHtml}${chipsHtml}`,
+      source_html: listSource,
     } } : {}),
     ...(state.kind === 'booking'
       ? { booking_lifecycle_filter: props.booking_lifecycle_filter ?? 'all' }
@@ -229,6 +240,7 @@ export const renderWorkEntityPage = (props: WorkEntityPageProps): string => {
           ${createButtonHtml}
         </div>
       </header>`}
+      ${linkHeader}
       ${readerId !== undefined ? `<div class="work-entity-list-workspace work-entity-${e(state.kind)}-workspace">${listBody}${props.booking_reader?.html ?? dialogHtml}</div>${props.booking_reader ? dialogHtml : ''}` : `${sourceRow}${listBody}${dialogHtml}`}
     </section>
   `;

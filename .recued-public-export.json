@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "source": {
-    "commit": "3ed396e5e142bcc7568fa1b4014de3fa7d5bffea",
-    "tree": "9573b26e50d5ba2bc7f062ac35d29a81cf181023",
-    "committed_at": "2026-11-26T02:21:23-08:00"
+    "commit": "1c6dddf4721a44e89500d1b14dd2adf9dfc84540",
+    "tree": "3b5544396708ced9ea1d53eab8257a01b2cb0ad1",
+    "committed_at": "2026-11-28T16:48:55-08:00"
   },
-  "export_manifest_sha256": "373ccf7fde2c330243f3650bd4001c96ad4fb598c11926570536ab289f77f579",
-  "version": "26.11.26",
+  "export_manifest_sha256": "cd5e0b5cde122488ed8c50ed8715f6fb941243d4ac1d09f57c2247c9c4f6b164",
+  "version": "26.11.28",
   "license": "AGPL-3.0-only",
   "entrypoints": [
     "backend/server",
@@ -324,6 +324,7 @@
       "backend/server/src/__tests__/d-404-pack-things.test.ts",
       "backend/server/src/__tests__/d-404-thing-recipes.test.ts",
       "backend/server/src/__tests__/d-404-thing-steps-composition.test.ts",
+      "backend/server/src/__tests__/d-409-preapproval-reach.test.ts",
       "backend/server/src/__tests__/dependency-manifest.test.ts",
       "backend/server/src/__tests__/dispatch-canonical-resolve.test.ts",
       "backend/server/src/__tests__/door-standing-closure-e2e.test.ts",
@@ -367,7 +368,7 @@
       "backend/server/src/__tests__/horizon-plan-classifier.test.ts",
       "backend/server/src/__tests__/http-toolkit-pack.test.ts",
       "backend/server/src/__tests__/hubspot-write-wire-body.test.ts",
-      "backend/server/src/__tests__/install-by-slug-5c.test.ts",
+      "backend/server/src/__tests__/install-by-slug-browser-toolkit.test.ts",
       "backend/server/src/__tests__/install-names-the-packs-it-needs.test.ts",
       "backend/server/src/__tests__/install-sh-local-feed.test.ts",
       "backend/server/src/__tests__/installer-env-var-goes-on-sh.test.ts",
@@ -488,6 +489,7 @@
       "backend/server/src/__tests__/zoho-desk-tickets-pack.test.ts",
       "backend/server/src/collections/__tests__/password-repair.test.ts",
       "backend/server/src/collections/mail/__tests__/d-127-large-attachments.test.ts",
+      "backend/server/src/collections/mail/__tests__/d-403-keep-from-imap.test.ts",
       "backend/server/src/collections/mail/__tests__/imap-restart-catch-up.test.ts",
       "backend/server/src/collections/mail/__tests__/mail-header-injection.test.ts",
       "backend/server/src/collections/mail/__tests__/mail-resync.test.ts",
@@ -711,6 +713,7 @@
       "packages/ingredient-authoring/src/__tests__/midpage-case-law-pack-audit.test.ts",
       "packages/ingredient-authoring/src/__tests__/mixpanel-pack-audit.test.ts",
       "packages/ingredient-authoring/src/__tests__/officecli-pack-audit.test.ts",
+      "packages/ingredient-authoring/src/__tests__/officeroutines-pack-audit.test.ts",
       "packages/ingredient-authoring/src/__tests__/opensky-network-pack-audit.test.ts",
       "packages/ingredient-authoring/src/__tests__/openstreetmap-overpass-pack-audit.test.ts",
       "packages/ingredient-authoring/src/__tests__/pack-description-readability.test.ts",
@@ -914,7 +917,7 @@
       "packages/ui-shared/src/__tests__/d-129-phase-1-vendor-schemas-corpus.test.ts",
       "packages/ui-shared/src/__tests__/timer-events.test.ts"
     ],
-    "sha256": "87be024ded331cafbd50a745638aa023c47ac01a2060c08748de1ad3f266b65b",
+    "sha256": "db6189bbcb699f61b16d99d381dd3a82fa6eb7df911f33207a5e4e01322e784d",
     "roots": [
       "apps/auth-worker",
       "apps/dashboard",
@@ -930,11 +933,11 @@
     ]
   },
   "internal_reference_scrub": {
-    "files_changed": 1196,
+    "files_changed": 1197,
     "rules": [
       {
         "id": "internal-spec-reference",
-        "comments_rewritten": 1116
+        "comments_rewritten": 1118
       },
       {
         "id": "internal-design-document",
@@ -1063,7 +1066,7 @@
     "packages/warehouse-events"
   ],
   "payload": {
-    "file_count": 9601,
-    "sha256": "2cc95b29ce6b56c8bfc19ff5f7c46ec0df5c7afbaa6a3521d2b2c4d07afa2534"
+    "file_count": 9686,
+    "sha256": "8a70396d0f91b7e511080ee42b3fb3cda855f7d6cc86fccb0de5c93d4617822b"
   }
 }

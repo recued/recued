@@ -7,28 +7,47 @@
  *
  *  One card per caller and recipe: the "Always" the owner gave from the question before a run (or a
  *  run's "Yes, this time" while that run lasts), by its caller's name, how often it was used, and why
- *  one covers nothing now. **End it** asks once more, then ends EVERYTHING that caller may do with that
+ *  one covers nothing now. **Stop allowing** (D-409 ruling 15; it said "End it") asks once more, then ends
+ *  EVERYTHING that caller may do with that
  *  recipe without asking (`collection.contract.stopAllowing`, ruling 12): its pre-approvals, site
  *  passes, "Allow in this chat", delegations and rules. The panel then says what it ended.
  *  **End all** does that for each recipe on the page, one after the other.
  *
  *  The rpc family is `collection.contract.*`, which MCP never reaches: an AI app gives up its own
  *  through an op of its own. A server from before these answers `unknown_method`, and the panel and its
- *  host are hidden. With nothing to list it hides its host too, unless it has just said what it ended. */
+ *  host are hidden. With nothing to list it hides its host too, unless it has just said what it ended.
+ *
+ *  D-409 ruling 12 (the owner, 2026-11-28: *"expose off switch at recipe and automation"*) — **a recipe's page
+ *  lists its automations' "Always allow" too**, first, one card each: when it runs without asking, what it
+ *  does, what is left of it, and **Turn off** (`revokeTrigger`, ruling 13: it ends any "Allow this session" too,
+ *  and the automation keeps running), which asks once more. Read only with
+ *  `only.recipe_id`: Contracts lists them beside the rules, and an AI app runs none. */
 
 import {
   stopAllowingSummary,
+  TRIGGER_PREAPPROVAL_TURN_OFF,
+  describeTriggerPreapprovalReach,
+  triggerPreapprovalAiNote,
+  triggerPreapprovalTurnedOff,
+  triggerPreapprovalTurnOffConfirm,
+  triggerPreapprovalWhen,
   type CallerPreapprovalView,
   type PreapprovalCaller,
   type StopAllowingResult,
+  type TriggerPreapprovalView,
 } from '@recued/contracts';
 
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
+import { triggerPreapprovalLine } from './write-rules-panel.js';
 
 export interface CallerPreapprovalPanelCallers {
   readonly list: () => Promise<{ preapprovals: ReadonlyArray<CallerPreapprovalView> }>;
   readonly stopAllowing: (args: { caller: PreapprovalCaller; recipe_id: string }) => Promise<{ ended: StopAllowingResult }>;
+  /** D-409 ruling 12 — the automations' "Always allow" (`collection.contract.listTriggerPreapprovals` /
+   *  `revokeTriggerPreapproval`), listed on a recipe's page only. */
+  readonly listTriggers?: () => Promise<{ preapprovals: ReadonlyArray<TriggerPreapprovalView> }>;
+  readonly revokeTrigger?: (args: { id: string }) => Promise<{ preapproval: TriggerPreapprovalView }>;
 }
 
 export interface CallerPreapprovalPanelMount {
@@ -55,12 +74,14 @@ export const CALLER_PREAPPROVAL_PANEL_CANCEL_ATTR = 'data-recued-caller-preappro
 export const CALLER_PREAPPROVAL_PANEL_END_ALL_ATTR = 'data-recued-caller-preapproval-end-all';
 export const CALLER_PREAPPROVAL_PANEL_NOTE_ATTR = 'data-recued-caller-preapproval-note';
 export const CALLER_PREAPPROVAL_PANEL_ERROR_ATTR = 'data-recued-caller-preapproval-error';
+/** D-409 ruling 12 — an automation's "Always allow" card, by its id; its buttons are keyed `trigger:<id>`. */
+export const CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR = 'data-recued-caller-preapproval-trigger-row';
 
 /** The cards' key for a caller and a recipe. */
 export const callerPreapprovalGroupKey = (caller: PreapprovalCaller, recipe_id: string): string =>
   `${caller.kind === 'owner_chat' ? 'owner_chat' : `ai_app:${caller.contract_id}`}|${recipe_id}`;
 
-/** One caller's rows for one recipe: what one "End it" ends. */
+/** One caller's rows for one recipe: what one "Stop allowing" ends. */
 interface Group {
   readonly key: string;
   readonly caller: PreapprovalCaller;
@@ -84,13 +105,21 @@ const termsLine = (group: Group): string => {
   const standing = live.filter((row) => row.run_id === undefined);
   if (standing.length > 0) {
     const uses = standing.reduce((sum, row) => sum + row.uses, 0);
-    return `Every time, until you end it${uses > 0 ? ` · used ${String(uses)} ${uses === 1 ? 'time' : 'times'}` : ''}`;
+    return `Every time, until you stop allowing it${uses > 0 ? ` · used ${String(uses)} ${uses === 1 ? 'time' : 'times'}` : ''}`;
   }
   if (live.length > 0) return 'This run only: it ends with the run';
   return 'Not in use: the recipe changed since, so it asks again';
 };
 
 const ownerWords = (error: unknown): string => humanizeRpcError(error).replace(/^collection\.contract\.\w+: /u, '');
+
+/** D-409 ruling 15 (the owner: "yes that's better") — what a caller's card does, in the words the chat's own control
+ *  uses: it ends everything that caller may do with the recipe without asking. */
+const STOP_ALLOWING = 'Stop allowing';
+const STOP_ALLOWING_ALL = 'Stop allowing all';
+
+/** "When its schedule runs it", "When it runs on its own": when an automation's "Always allow" lets it go. */
+const automationWhen = (row: TriggerPreapprovalView): string => capitalized(triggerPreapprovalWhen(row.trigger.kind, 'it'));
 
 export const mountCallerPreapprovalPanel = (options: {
   readonly host: HTMLElement;
@@ -105,6 +134,8 @@ export const mountCallerPreapprovalPanel = (options: {
   /** The page's own class for its section titles, in place of the panel's. */
   readonly headingClassName?: string;
   readonly intro?: string;
+  /** The Contracts inventory uses columns for its desktop workspace. */
+  readonly callerColumns?: MediaQueryList;
   /** Told after each end that ended something, so its page can refresh what else it shows. */
   readonly onEnded?: (ended: StopAllowingResult) => void;
   readonly onVisibilityChange?: (visible: boolean) => void;
@@ -113,7 +144,7 @@ export const mountCallerPreapprovalPanel = (options: {
   readonly subscribe?: BroadcastSubscriber['on'];
   readonly document?: Document;
 }): CallerPreapprovalPanelMount => {
-  const { host, callers, only } = options;
+  const { host, callers, only, callerColumns } = options;
   const doc = options.document ?? host.ownerDocument;
   const root = doc.createElement('div');
   root.setAttribute(CALLER_PREAPPROVAL_PANEL_ATTR, '');
@@ -122,6 +153,10 @@ export const mountCallerPreapprovalPanel = (options: {
   host.appendChild(root);
 
   let groups: ReadonlyArray<Group> | undefined;
+  // D-409 ruling 12 — a recipe's page: its automations' "Always allow", in force or saying why not.
+  const automationsShown = only?.recipe_id !== undefined && callers.listTriggers !== undefined
+    && callers.revokeTrigger !== undefined;
+  let automations: ReadonlyArray<TriggerPreapprovalView> = [];
   let listError: string | null = null;
   let actionError: { id: string; message: string } | null = null;
   let note: string | null = null;
@@ -136,14 +171,24 @@ export const mountCallerPreapprovalPanel = (options: {
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
   const stopListening = (options.subscribe === undefined ? [] : CALLER_PREAPPROVAL_PANEL_BROADCAST_KINDS.map((kind) =>
     options.subscribe!(kind, (event) => {
-      if (event.holder !== 'caller' || disposed || liveTimer !== undefined) return;
+      if ((event.holder !== 'caller' && !(automationsShown && event.holder === 'trigger')) || disposed
+        || liveTimer !== undefined) return;
       liveTimer = setTimeout(() => {
         liveTimer = undefined;
         if (!disposed && busy === null) void refresh();
       }, CALLER_PREAPPROVAL_LIVE_REFRESH_MS);
     })));
+  const onLayoutChange = (): void => {
+    const wasFocused = root.contains(doc.activeElement);
+    render();
+    if (wasFocused && root.contains(doc.activeElement)) {
+      doc.activeElement?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+  callerColumns?.addEventListener('change', onLayoutChange);
   const stopLive = (): void => {
     for (const stop of stopListening.splice(0)) stop();
+    callerColumns?.removeEventListener('change', onLayoutChange);
     if (liveTimer !== undefined) clearTimeout(liveTimer);
     liveTimer = undefined;
   };
@@ -220,6 +265,69 @@ export const mountCallerPreapprovalPanel = (options: {
     await refresh();
   };
 
+  /** D-409 ruling 12 — end one automation's "Always allow": its next run asks again. */
+  const endAutomation = async (key: string, row: TriggerPreapprovalView): Promise<void> => {
+    if (busy !== null || callers.revokeTrigger === undefined) return;
+    busy = key;
+    actionError = null;
+    note = null;
+    focusNext = `confirm:${key}`;
+    render();
+    let failed: string | null = null;
+    try {
+      await callers.revokeTrigger({ id: row.id });
+    } catch (error) {
+      failed = ownerWords(error);
+    }
+    busy = null;
+    confirming = failed === null ? null : confirming;
+    if (disposed) return;
+    if (failed === null) note = triggerPreapprovalTurnedOff(row.trigger.kind);
+    else actionError = { id: key, message: `Recued could not end it: ${failed}` };
+    focusNext = failed !== null ? `confirm:${key}` : `end:${key}`;
+    await refresh();
+  };
+
+  const renderAutomation = (row: TriggerPreapprovalView): HTMLElement => {
+    const key = `trigger:${row.id}`;
+    const card = el('div', 'cpa-row');
+    card.setAttribute(CALLER_PREAPPROVAL_PANEL_TRIGGER_ROW_ATTR, row.id);
+    const info = el('div', 'cpa-info');
+    info.appendChild(el('div', 'cpa-heading', automationWhen(row)));
+    info.appendChild(el('div', 'cpa-terms', `Without asking: ${row.write_labels.join('; ')}`));
+    // D-409 slice 4 — whom they reach; absent from a server before it.
+    const reach = describeTriggerPreapprovalReach(row.reach, row.trigger.kind);
+    if (reach !== undefined) info.appendChild(el('div', 'cpa-terms', reach));
+    // `?? []`: a server from before D-341 ruling 8 sends no `ai_steps`.
+    if ((row.ai_steps ?? []).length > 0) info.appendChild(el('div', 'cpa-terms', triggerPreapprovalAiNote(row.writes)));
+    info.appendChild(el('div', 'cpa-terms', triggerPreapprovalLine(row)));
+    card.appendChild(info);
+    const actions = el('div', 'cpa-actions');
+    if (confirming === key) {
+      actions.appendChild(el('span', 'cpa-confirm-prompt', triggerPreapprovalTurnOffConfirm(row.trigger.kind)));
+      const confirm = button(`confirm:${key}`, CALLER_PREAPPROVAL_PANEL_CONFIRM_ATTR, key, 'cpa-danger', TRIGGER_PREAPPROVAL_TURN_OFF, () => {
+        void endAutomation(key, row);
+      });
+      actions.appendChild(busy === key ? working(confirm) : confirm);
+      actions.appendChild(button(`cancel:${key}`, CALLER_PREAPPROVAL_PANEL_CANCEL_ATTR, key, 'cpa-secondary', 'Cancel', () => {
+        confirming = null;
+        focusNext = `end:${key}`;
+        render();
+      }));
+    } else {
+      actions.appendChild(button(`end:${key}`, CALLER_PREAPPROVAL_PANEL_END_ATTR, key, 'cpa-secondary', TRIGGER_PREAPPROVAL_TURN_OFF, () => {
+        confirming = key;
+        actionError = null;
+        focusNext = `confirm:${key}`;
+        render();
+      }));
+    }
+    card.appendChild(actions);
+    const error = errorLine(key);
+    if (error !== null) card.appendChild(error);
+    return card;
+  };
+
   const renderGroup = (group: Group): HTMLElement => {
     const card = el('div', 'cpa-row');
     card.setAttribute(CALLER_PREAPPROVAL_PANEL_ROW_ATTR, group.key);
@@ -236,7 +344,7 @@ export const mountCallerPreapprovalPanel = (options: {
     const actions = el('div', 'cpa-actions');
     if (confirming === group.key) {
       actions.appendChild(el('span', 'cpa-confirm-prompt', 'It asks again from now on.'));
-      const confirm = button(`confirm:${group.key}`, CALLER_PREAPPROVAL_PANEL_CONFIRM_ATTR, group.key, 'cpa-danger', 'End it', () => {
+      const confirm = button(`confirm:${group.key}`, CALLER_PREAPPROVAL_PANEL_CONFIRM_ATTR, group.key, 'cpa-danger', STOP_ALLOWING, () => {
         void end(group.key, [group]);
       });
       actions.appendChild(busy === group.key ? working(confirm) : confirm);
@@ -246,7 +354,7 @@ export const mountCallerPreapprovalPanel = (options: {
         render();
       }));
     } else {
-      actions.appendChild(button(`end:${group.key}`, CALLER_PREAPPROVAL_PANEL_END_ATTR, group.key, 'cpa-secondary', 'End it', () => {
+      actions.appendChild(button(`end:${group.key}`, CALLER_PREAPPROVAL_PANEL_END_ATTR, group.key, 'cpa-secondary', STOP_ALLOWING, () => {
         confirming = group.key;
         actionError = null;
         focusNext = `confirm:${group.key}`;
@@ -264,7 +372,7 @@ export const mountCallerPreapprovalPanel = (options: {
     const actions = el('div', 'cpa-actions');
     if (confirming === ALL) {
       actions.appendChild(el('span', 'cpa-confirm-prompt', 'Each of these asks again from now on.'));
-      const confirm = button(`confirm:${ALL}`, CALLER_PREAPPROVAL_PANEL_CONFIRM_ATTR, ALL, 'cpa-danger', 'End all', () => {
+      const confirm = button(`confirm:${ALL}`, CALLER_PREAPPROVAL_PANEL_CONFIRM_ATTR, ALL, 'cpa-danger', STOP_ALLOWING_ALL, () => {
         void end(ALL, all);
       });
       actions.appendChild(busy === ALL ? working(confirm) : confirm);
@@ -274,7 +382,7 @@ export const mountCallerPreapprovalPanel = (options: {
         render();
       }));
     } else {
-      actions.appendChild(button(`end:${ALL}`, CALLER_PREAPPROVAL_PANEL_END_ALL_ATTR, ALL, 'cpa-secondary', 'End all', () => {
+      actions.appendChild(button(`end:${ALL}`, CALLER_PREAPPROVAL_PANEL_END_ALL_ATTR, ALL, 'cpa-secondary', STOP_ALLOWING_ALL, () => {
         confirming = ALL;
         actionError = null;
         focusNext = `confirm:${ALL}`;
@@ -290,25 +398,50 @@ export const mountCallerPreapprovalPanel = (options: {
     if (disposed) return;
     const active = doc.activeElement;
     const ours = active === null || active === undefined || active === doc.body || root.contains?.(active) === true;
+    // A live read or a layout change can repaint the focused approval.
+    const key = focusNext ?? [...focusables].find(([, control]) => control === active)?.[0];
     focusables.clear();
     while (root.firstChild) root.removeChild(root.firstChild);
     paint();
-    if (focusNext === null) return;
-    const key = focusNext;
     focusNext = null;
-    if (ours) (focusables.get(key) ?? root).focus?.({ preventScroll: true });
+    if (ours && !host.hidden && key !== undefined) {
+      (focusables.get(key) ?? root).focus?.({ preventScroll: true });
+    }
   }
+
+  const appendGroups = (shown: ReadonlyArray<Group>): void => {
+    if (!callerColumns?.matches || shown.length === 0) {
+      for (const group of shown) root.appendChild(renderGroup(group));
+      return;
+    }
+    const columns = el('div', 'cpa-caller-columns');
+    for (const [kind, title, empty] of [
+      ['owner_chat', 'Your chats', 'No approvals for your chats.'],
+      ['ai_app', 'AI apps', 'No approvals for AI apps.'],
+    ] as const) {
+      const section = el('section', 'cpa-caller-column');
+      section.setAttribute('aria-label', title);
+      section.appendChild(el('h3', 'cpa-title', title));
+      const matching = shown.filter((group) => group.caller.kind === kind);
+      for (const group of matching) section.appendChild(renderGroup(group));
+      if (matching.length === 0) section.appendChild(el('p', 'cpa-copy', empty));
+      columns.appendChild(section);
+    }
+    root.appendChild(columns);
+  };
 
   function paint(): void {
     const shown = groups ?? [];
     // Nothing to list (yet), nothing just said: the section stays out of the way. Most recipes have
     // nothing here, so a page never flashes "Loading…" for it.
-    setVisible(listError !== null || actionError !== null || note !== null || shown.length > 0);
+    setVisible(listError !== null || actionError !== null || note !== null || shown.length > 0 || automations.length > 0);
     if (host.hidden) return;
     if (options.heading !== undefined) {
       root.appendChild(el(`h${String(options.headingLevel ?? 3)}`, options.headingClassName ?? 'cpa-title', options.heading));
     }
-    if (options.intro !== undefined && shown.length > 0) root.appendChild(el('p', 'cpa-copy', options.intro));
+    if (options.intro !== undefined && shown.length + automations.length > 0) {
+      root.appendChild(el('p', 'cpa-copy', options.intro));
+    }
     if (listError !== null) {
       const line = el('p', 'cpa-error', `Recued could not load what runs without asking: ${listError}`);
       line.setAttribute('role', 'alert');
@@ -321,7 +454,8 @@ export const mountCallerPreapprovalPanel = (options: {
       line.setAttribute(CALLER_PREAPPROVAL_PANEL_NOTE_ATTR, '');
       root.appendChild(line);
     }
-    for (const group of shown) root.appendChild(renderGroup(group));
+    for (const row of automations) root.appendChild(renderAutomation(row));
+    appendGroups(shown);
     if (options.endAll === true && shown.length >= 2) root.appendChild(renderEndAll(shown));
     else if (actionError?.id === ALL) {
       const error = errorLine(ALL);
@@ -350,12 +484,26 @@ export const mountCallerPreapprovalPanel = (options: {
     const mine = (generation += 1);
     loading = (async () => {
       try {
-        const { preapprovals } = await callers.list();
+        const [{ preapprovals }, triggered] = await Promise.all([
+          callers.list(),
+          // A server from before trigger pre-approvals lists none of them.
+          automationsShown
+            ? callers.listTriggers!().catch((error: unknown) => {
+              if (classifyRpcError(error).code === 'unknown_method') return undefined;
+              throw error;
+            })
+            : Promise.resolve(undefined),
+        ]);
         if (disposed || mine !== generation) return;
         groups = grouped(preapprovals);
+        // As Contracts lists them: ended, used up and revoked ones are gone; one that covers nothing now
+        // for another reason stays, saying why, until it is ended.
+        automations = (triggered?.preapprovals ?? []).filter((row) => row.recipe_id === only?.recipe_id
+          && (row.state === 'live' || row.state === 'outdated' || row.state === 'detached'));
         listError = null;
         // A card that is gone cannot be confirmed.
-        if (confirming !== null && confirming !== ALL && !groups.some((group) => group.key === confirming)) confirming = null;
+        if (confirming !== null && confirming !== ALL && !groups.some((group) => group.key === confirming)
+          && !automations.some((row) => `trigger:${row.id}` === confirming)) confirming = null;
       } catch (error) {
         if (disposed || mine !== generation) return;
         // A server from before these: the section goes, rather than saying it could not load.
@@ -397,6 +545,16 @@ export const CALLER_PREAPPROVAL_PANEL_STYLES = `
 [${CALLER_PREAPPROVAL_PANEL_ATTR}] .cpa-title { margin: 0; font-size: 15px; font-weight: 650; }
 [${CALLER_PREAPPROVAL_PANEL_ATTR}] .cpa-copy { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
 [${CALLER_PREAPPROVAL_PANEL_ATTR}] .cpa-note { margin: 0; font-size: 13px; color: var(--fg); line-height: 1.45; }
+[${CALLER_PREAPPROVAL_PANEL_ATTR}] .cpa-caller-columns {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px;
+}
+[${CALLER_PREAPPROVAL_PANEL_ATTR}] .cpa-caller-column {
+  display: grid; gap: 8px; min-width: 0; padding: 14px;
+  border: 1px solid var(--border); border-radius: var(--wc-radius-lg, 10px); background: var(--surface-subtle);
+  overflow-wrap: anywhere;
+}
+[${CALLER_PREAPPROVAL_PANEL_ATTR}] .cpa-caller-column .cpa-row { background: var(--surface); }
+[${CALLER_PREAPPROVAL_PANEL_ATTR}] .cpa-caller-column :is(.cpa-secondary, .cpa-danger) { min-height: 36px; }
 [${CALLER_PREAPPROVAL_PANEL_ATTR}] .cpa-row {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;

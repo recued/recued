@@ -334,7 +334,7 @@ const buildUniverse = (
       entry_key: recipeGrantEntry(r.publisher_id, r.recipe_id),
       kind: 'recipe',
       label: r.recipe.metadata?.name?.trim() || r.recipe_id,
-      group: `${r.publisher_id} · recipes`,
+      group: r.publisher_id,
       authorDefault: false,
       ...(r.recipe.metadata?.description
         ? { description: r.recipe.metadata.description }
@@ -399,6 +399,8 @@ export const CONTRACT_GRANTS_OP_FILTER_ATTR = 'data-recued-contract-grants-op-fi
 /** Visible match count / debounce status beside the operation filter. */
 export const CONTRACT_GRANTS_OP_FILTER_STATUS_ATTR =
   'data-recued-contract-grants-op-filter-status';
+const CONTRACT_GRANTS_RECIPE_FILTER_ATTR = 'data-recued-contract-grants-recipe-filter';
+const CONTRACT_GRANTS_RECIPE_FILTER_STATUS_ATTR = 'data-recued-contract-grants-recipe-filter-status';
 export const CONTRACT_GRANTS_PEER_LABEL_INPUT_ATTR =
   'data-recued-contract-grants-peer-label-input';
 export const CONTRACT_GRANTS_PEER_LABEL_ADD_ATTR =
@@ -606,9 +608,11 @@ export interface MountContractGrantsPanelOptions {
   /** D-121 broadcast subscribe seam — re-loads on
    *  `contract.contract_definition_changed`. */
   subscribe?: BroadcastSubscriber['on'];
-  /** Trailing debounce for the Ops type-along filter. Defaults to 250 ms;
+  /** Trailing debounce for the grant filters. Defaults to 250 ms;
    *  tests may pass 0 for deterministic immediate filtering. */
   operationFilterDebounceMs?: number;
+  /** The detail route's desktop layout breakpoint. */
+  recipeFilterMedia?: MediaQueryList;
 }
 
 export interface ContractGrantsPanelMount {
@@ -706,10 +710,8 @@ export const mountContractGrantsPanel = (
   let recipesById = new Map<string, GrantUniverseEntry[]>();
   // entry_keys with a write in flight — the cell renders disabled while running.
   const pendingCells = new Set<string>();
-  const operationFilterDebounceMs = opts.operationFilterDebounceMs ?? 250;
-  let operationFilterDraft = '';
-  let operationFilter = '';
-  let operationFilterTimer: ReturnType<typeof setTimeout> | null = null;
+  const filterDebounceMs = opts.operationFilterDebounceMs ?? 250;
+  const recipesUseSidebar = () => opts.recipeFilterMedia?.matches === true;
   let peerLabelDraft = '';
   let peerLabelError: string | null = null;
   let peerLabelAdding = false;
@@ -720,27 +722,77 @@ export const mountContractGrantsPanel = (
   /** Every universe entry by key, rebuilt each render, for the "Also needs" line. */
   let entryByKey = new Map<string, GrantUniverseEntry>();
 
+  const mountFilter = (
+    sidebar: HTMLElement,
+    results: HTMLElement,
+    options: { label: string; noun: string; inputAttr: string; statusAttr: string },
+  ) => {
+    const toolbar = doc.createElement('div');
+    toolbar.className = 'cg-filter-bar';
+    const input = doc.createElement('input');
+    input.setAttribute('type', 'search');
+    input.setAttribute('placeholder', `${options.label}…`);
+    input.setAttribute('aria-label', options.label);
+    input.setAttribute(options.inputAttr, '');
+    input.className = 'cg-filter-input';
+    toolbar.appendChild(input);
+    const status = doc.createElement('span');
+    status.setAttribute(options.statusAttr, '');
+    status.setAttribute('aria-live', 'polite');
+    status.className = 'cg-filter-status';
+    toolbar.appendChild(status);
+    sidebar.appendChild(toolbar);
+
+    let query = '';
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const normalized = () => input.value.trim().toLowerCase();
+    const apply = (): void => {
+      timer = null;
+      query = normalized();
+      // A filter used from the sticky sidebar should reveal the new results.
+      const showResults = doc.activeElement === input && sidebar.isConnected
+        && sidebar.getClientRects().length > 0
+        && results.getBoundingClientRect().top < sidebar.getBoundingClientRect().top;
+      render();
+      if (showResults) results.scrollIntoView({ block: 'start', inline: 'nearest' });
+    };
+    input.addEventListener('input', () => {
+      if (timer !== null) clearTimeout(timer);
+      if (filterDebounceMs <= 0) {
+        apply();
+        return;
+      }
+      status.textContent = 'Filtering…';
+      timer = setTimeout(apply, filterDebounceMs);
+    });
+    return {
+      input,
+      get query() { return query; },
+      updateStatus(total: number, matching: number): void {
+        status.textContent = normalized() !== query
+          ? 'Filtering…'
+          : query.length > 0
+            ? `${matching} of ${total} ${options.noun}`
+            : `${total} ${options.noun}`;
+      },
+      dispose(): void {
+        if (timer !== null) clearTimeout(timer);
+      },
+    };
+  };
+
   const opsRoot = doc.createElement('div');
   opsRoot.setAttribute(CONTRACT_GRANTS_HOST_ATTR, '');
   opsRoot.setAttribute('data-grant-view', 'ops');
   const opsSidebar = doc.createElement('div');
-  opsSidebar.className = 'cg-ops-sidebar';
+  opsSidebar.className = 'cg-grant-sidebar';
   opsRoot.appendChild(opsSidebar);
-  const opsToolbar = doc.createElement('div');
-  opsToolbar.className = 'cg-filter-bar';
-  const operationFilterInput = doc.createElement('input');
-  operationFilterInput.setAttribute('type', 'search');
-  operationFilterInput.setAttribute('placeholder', 'Find an operation…');
-  operationFilterInput.setAttribute('aria-label', 'Find an operation');
-  operationFilterInput.setAttribute(CONTRACT_GRANTS_OP_FILTER_ATTR, '');
-  operationFilterInput.className = 'cg-filter-input';
-  opsToolbar.appendChild(operationFilterInput);
-  const operationFilterStatus = doc.createElement('span');
-  operationFilterStatus.setAttribute(CONTRACT_GRANTS_OP_FILTER_STATUS_ATTR, '');
-  operationFilterStatus.setAttribute('aria-live', 'polite');
-  operationFilterStatus.className = 'cg-filter-status';
-  opsToolbar.appendChild(operationFilterStatus);
-  opsSidebar.appendChild(opsToolbar);
+  const opsResults = doc.createElement('div');
+  opsResults.className = 'cg-filter-results';
+  const operationFilter = mountFilter(opsSidebar, opsResults, {
+    label: 'Find an operation', noun: 'operations',
+    inputAttr: CONTRACT_GRANTS_OP_FILTER_ATTR, statusAttr: CONTRACT_GRANTS_OP_FILTER_STATUS_ATTR,
+  });
   const opsNavigation = doc.createElement('nav');
   opsNavigation.className = 'cg-ops-navigation';
   opsNavigation.setAttribute('aria-label', 'Jump to grant section');
@@ -761,10 +813,8 @@ export const mountContractGrantsPanel = (
   }
   opsSidebar.appendChild(opsNavigation);
   const opsOverview = doc.createElement('div');
-  opsOverview.className = 'cg-ops-overview';
+  opsOverview.className = 'cg-grant-overview';
   opsSidebar.appendChild(opsOverview);
-  const opsResults = doc.createElement('div');
-  opsResults.className = 'cg-filter-results';
   opsRoot.appendChild(opsResults);
   const entitiesRoot = doc.createElement('div');
   entitiesRoot.setAttribute(CONTRACT_GRANTS_HOST_ATTR, '');
@@ -772,6 +822,20 @@ export const mountContractGrantsPanel = (
   const recipesRoot = doc.createElement('div');
   recipesRoot.setAttribute(CONTRACT_GRANTS_HOST_ATTR, '');
   recipesRoot.setAttribute('data-grant-view', 'recipes');
+  recipesRoot.tabIndex = -1;
+  const recipesSidebar = doc.createElement('div');
+  recipesSidebar.className = 'cg-grant-sidebar';
+  recipesRoot.appendChild(recipesSidebar);
+  const recipesResults = doc.createElement('div');
+  recipesResults.className = 'cg-filter-results';
+  const recipeFilter = mountFilter(recipesSidebar, recipesResults, {
+    label: 'Find a recipe', noun: 'recipes',
+    inputAttr: CONTRACT_GRANTS_RECIPE_FILTER_ATTR, statusAttr: CONTRACT_GRANTS_RECIPE_FILTER_STATUS_ATTR,
+  });
+  const recipesOverview = doc.createElement('div');
+  recipesOverview.className = 'cg-grant-overview';
+  recipesSidebar.appendChild(recipesOverview);
+  recipesRoot.appendChild(recipesResults);
 
   const clearChildren = (node: HTMLElement): void => {
     while (node.firstChild) node.removeChild(node.firstChild);
@@ -781,12 +845,13 @@ export const mountContractGrantsPanel = (
     attr: string,
     className: string,
     text: string,
-  ): void => {
+  ): HTMLElement => {
     const line = doc.createElement('div');
     line.setAttribute(attr, '');
     line.className = className;
     line.textContent = text;
     parent.appendChild(line);
+    return line;
   };
 
   // ── derivation (the ONE resolver — matches the gate; shared with the
@@ -873,7 +938,7 @@ export const mountContractGrantsPanel = (
   const entriesOfKinds = (kinds: readonly GrantEntryKind[]): GrantUniverseEntry[] =>
     state.universe.filter((e) => kinds.includes(e.kind));
   const operationMatchesFilter = (entry: GrantUniverseEntry): boolean => {
-    if (operationFilter.length === 0) return true;
+    if (operationFilter.query.length === 0) return true;
     const haystack = [
       entry.label,
       entry.entry_key,
@@ -885,16 +950,8 @@ export const mountContractGrantsPanel = (
       entry.cli?.ingredientId ?? '',
       entry.cli?.operationKey ?? '',
     ].join('\n').toLowerCase();
-    return haystack.includes(operationFilter);
+    return haystack.includes(operationFilter.query);
   };
-  const visibleEntriesOfKinds = (
-    kinds: readonly GrantEntryKind[],
-  ): GrantUniverseEntry[] =>
-    state.universe.filter(
-      (entry) =>
-        kinds.includes(entry.kind)
-        && (entry.kind !== 'op' || operationMatchesFilter(entry)),
-    );
   const peerLabelEntry = (entry_key: string): GrantUniverseEntry | undefined => {
     const parsed = parseGrantEntry(entry_key);
     if (parsed.kind !== 'peer_label' || parsed.value === '') return undefined;
@@ -905,12 +962,6 @@ export const mountContractGrantsPanel = (
       group: '',
       authorDefault: false,
     };
-  };
-  const grantedCount = (kinds: readonly GrantEntryKind[]): { on: number; total: number } => {
-    const scoped = entriesOfKinds(kinds);
-    let on = 0;
-    for (const e of scoped) if (effective(e) === 'on') on += 1;
-    return { on, total: scoped.length };
   };
 
   // ── render: one toggle-able grant cell ──────────────────────────────
@@ -1222,6 +1273,28 @@ export const mountContractGrantsPanel = (
     parent.appendChild(group);
   };
 
+  const renderRecipePublishers = (
+    root: HTMLElement,
+    entries: readonly GrantUniverseEntry[],
+  ): void => {
+    const publishers = new Map<string, HTMLElement>();
+    for (const entry of entries) {
+      let section = publishers.get(entry.group);
+      if (section === undefined) {
+        section = doc.createElement('section');
+        section.className = 'cg-kind cg-recipe-publisher';
+        section.setAttribute(CONTRACT_GRANTS_KIND_GROUP_ATTR, '');
+        section.setAttribute('data-kind', 'recipe');
+        const heading = doc.createElement('h3');
+        heading.textContent = entry.group;
+        section.appendChild(heading);
+        publishers.set(entry.group, section);
+        root.appendChild(section);
+      }
+      renderCell(section, entry);
+    }
+  };
+
   // ── render: one tab root ────────────────────────────────────────────
   const renderInto = (
     root: HTMLElement,
@@ -1232,16 +1305,34 @@ export const mountContractGrantsPanel = (
   ): void => {
     clearChildren(root);
     const filterOperations = root === opsResults;
-    const overview = filterOperations ? opsOverview : root;
-    if (filterOperations) clearChildren(overview);
+    const recipeView = root === recipesResults;
+    const filterRecipes = recipeView && recipesUseSidebar();
+    const overview = filterOperations ? opsOverview : recipeView ? recipesOverview : root;
+    if (overview !== root) clearChildren(overview);
+
+    const allScoped = entriesOfKinds(kinds);
+    let scoped = allScoped;
+    if (filterOperations) {
+      scoped = allScoped.filter((entry) => entry.kind !== 'op' || operationMatchesFilter(entry));
+      operationFilter.updateStatus(allScoped.length, scoped.length);
+    }
+    if (filterRecipes) {
+      const query = recipeFilter.query;
+      if (query !== '') {
+        scoped = allScoped.filter((entry) =>
+          entry.label.toLowerCase().includes(query) || entry.entry_key.toLowerCase().includes(query));
+      }
+      recipeFilter.updateStatus(allScoped.length, scoped.length);
+    }
 
     if (state.error !== null) {
-      appendLine(
+      const error = appendLine(
         overview,
         CONTRACT_GRANTS_ERROR_ATTR,
         'cg-error',
         `Recued could not load what you have said yes to: ${state.error}`,
       );
+      if (recipeView) error.setAttribute('role', 'alert');
     }
 
     if (state.phase === 'loading' && state.universe.length === 0) {
@@ -1249,20 +1340,19 @@ export const mountContractGrantsPanel = (
       return;
     }
 
-    const allScoped = entriesOfKinds(kinds);
     if (allScoped.length === 0) {
       if (state.error === null) {
         appendLine(root, CONTRACT_GRANTS_EMPTY_ATTR, 'cg-empty', emptyNote);
       }
       return;
     }
-    const scoped = filterOperations ? visibleEntriesOfKinds(kinds) : allScoped;
-
-    const { on, total } = grantedCount(kinds);
+    let on = 0;
+    for (const entry of allScoped) if (effective(entry) === 'on') on += 1;
+    const total = allScoped.length;
     const summary = doc.createElement('div');
     summary.setAttribute(CONTRACT_GRANTS_SUMMARY_ATTR, '');
     summary.className = 'cg-summary';
-    summary.textContent = filterOperations && operationFilter.length > 0
+    summary.textContent = filterOperations && operationFilter.query.length > 0
       ? `${on} of ${total} granted · ${scoped.length} matching`
       : `${on} of ${total} granted`;
     overview.appendChild(summary);
@@ -1276,16 +1366,18 @@ export const mountContractGrantsPanel = (
     }
 
     if (scoped.length === 0) {
+      const filter = filterRecipes ? recipeFilter : operationFilter;
       appendLine(
         root,
         CONTRACT_GRANTS_EMPTY_ATTR,
         'cg-empty',
-        `No operations match “${operationFilterDraft.trim()}”.`,
+        `No ${filterRecipes ? 'recipes' : 'operations'} match “${filter.input.value.trim()}”.`,
       );
       return;
     }
 
-    for (const kind of kinds) renderKindGroup(root, kind, scoped);
+    if (filterRecipes) renderRecipePublishers(root, scoped);
+    else for (const kind of kinds) renderKindGroup(root, kind, scoped);
   };
 
   const render = (): void => {
@@ -1305,14 +1397,6 @@ export const mountContractGrantsPanel = (
     opsTargets.clear();
     entryByKey = new Map(state.universe.map((e) => [e.entry_key, e]));
     renderedNeedButtons.clear();
-    const totalOps = entriesOfKinds(OPS_KINDS).length;
-    const matchingOps = visibleEntriesOfKinds(OPS_KINDS).length;
-    operationFilterStatus.textContent = operationFilterDraft.trim().toLowerCase()
-      !== operationFilter
-      ? 'Filtering…'
-      : operationFilter.length > 0
-        ? `${matchingOps} of ${totalOps} operations`
-        : `${totalOps} operations`;
     renderedCellToggles.clear();
     renderInto(
       opsResults,
@@ -1323,10 +1407,10 @@ export const mountContractGrantsPanel = (
     opsNavigation.hidden = opsTargets.size === 0;
     for (const [name, button] of opsJumpButtons) {
       button.hidden = !opsTargets.has(name);
-      if (button.hidden && button === activeElement) operationFilterInput.focus();
+      if (button.hidden && button === activeElement) operationFilter.input.focus();
     }
     if (focusedSection !== undefined) {
-      (opsTargets.get(focusedSection) ?? operationFilterInput).focus();
+      (opsTargets.get(focusedSection) ?? operationFilter.input).focus();
     }
     if (contractId !== OWNER_CONTRACT_ID) {
       const labelForm = doc.createElement('div');
@@ -1366,7 +1450,7 @@ export const mountContractGrantsPanel = (
       'This server has no collections or topics yet.',
     );
     renderInto(
-      recipesRoot,
+      recipesResults,
       RECIPE_KINDS,
       'You have no Recipes yet. Install a Pack, or write one in the Kitchen.',
       // ⚠ The two-axis note, because the row is otherwise read as approval.
@@ -1398,29 +1482,22 @@ export const mountContractGrantsPanel = (
     }
   };
 
-  const applyOperationFilter = (): void => {
-    operationFilterTimer = null;
-    operationFilter = operationFilterDraft.trim().toLowerCase();
-    // Bring filtered results into view when the sidebar is pinned down the list.
-    const showResults = doc.activeElement === operationFilterInput && opsSidebar.isConnected
-      && opsSidebar.getClientRects().length > 0
-      && opsResults.getBoundingClientRect().top < opsSidebar.getBoundingClientRect().top;
+  const onRecipeLayoutChange = (): void => {
+    const focused = doc.activeElement;
+    const hadFocus = recipesRoot.contains(focused);
     render();
-    if (showResults) opsResults.scrollIntoView({ block: 'start', inline: 'nearest' });
-  };
-  operationFilterInput.addEventListener('input', () => {
-    operationFilterDraft = operationFilterInput.value;
-    if (operationFilterTimer !== null) clearTimeout(operationFilterTimer);
-    if (operationFilterDebounceMs <= 0) {
-      applyOperationFilter();
-      return;
+    if (!hadFocus) return;
+    if (!recipesUseSidebar() && focused === recipeFilter.input) {
+      recipesRoot.focus({ preventScroll: true });
+    } else if (recipesUseSidebar() && !recipesRoot.contains(doc.activeElement)) {
+      recipeFilter.input.focus({ preventScroll: true });
     }
-    operationFilterStatus.textContent = 'Filtering…';
-    operationFilterTimer = setTimeout(
-      applyOperationFilter,
-      operationFilterDebounceMs,
-    );
-  });
+    const target = doc.activeElement;
+    if (target && recipesRoot.contains(target)) {
+      target.scrollIntoView({ block: target === recipesRoot ? 'start' : 'center', inline: 'nearest' });
+    }
+  };
+  opts.recipeFilterMedia?.addEventListener?.('change', onRecipeLayoutChange);
 
   // ── load ────────────────────────────────────────────────────────────
   const doRefresh = (): Promise<void> => {
@@ -1669,7 +1746,7 @@ export const mountContractGrantsPanel = (
       return entry === undefined ? 'off' : effective(entry);
     },
     isExplicit: (entryKey) => hasExplicit(entryKey),
-    getOperationFilter: () => operationFilter,
+    getOperationFilter: () => operationFilter.query,
     toggleEntry: (entryKey) => runToggle(entryKey),
     addPeerLabel: (label) => runAddPeerLabel(label),
     refresh: () => doRefresh(),
@@ -1678,10 +1755,9 @@ export const mountContractGrantsPanel = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
-      if (operationFilterTimer !== null) {
-        clearTimeout(operationFilterTimer);
-        operationFilterTimer = null;
-      }
+      operationFilter.dispose();
+      recipeFilter.dispose();
+      opts.recipeFilterMedia?.removeEventListener?.('change', onRecipeLayoutChange);
       for (const unsub of broadcastUnsubscribers) {
         try {
           unsub();

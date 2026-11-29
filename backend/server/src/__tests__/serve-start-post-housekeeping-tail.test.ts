@@ -105,6 +105,35 @@ const makeOptions = (
   }) as unknown as StartPostHousekeepingTailOptions;
 
 describe('startPostHousekeepingTail', () => {
+  it('D-173 D10 — passes the Reception inbox cleanup when its stores are there, and none otherwise', () => {
+    const options = makeOptions();
+    startPostHousekeepingTail({ ...options, storage: { ...options.storage, intakeFormSubmissionStoreRef: { deleteUnresolved: () => false },
+      checkpointStore: { list: async () => [] }, db: { exec: () => undefined, prepare: () => ({ run: () => ({ changes: 0 }), all: () => [], get: () => undefined }),
+        transaction: (fn: () => unknown) => fn } } } as unknown as StartPostHousekeepingTailOptions);
+    const args = tailMocks.startRetentionPruners.mock.calls.at(-1)![0] as { receptionInboxCleanup?: unknown };
+    expect(typeof args.receptionInboxCleanup).toBe('function');
+    tailMocks.startRetentionPruners.mockClear();
+    startPostHousekeepingTail(makeOptions());
+    expect(tailMocks.startRetentionPruners.mock.calls.at(-1)![0]).not.toHaveProperty('receptionInboxCleanup');
+  });
+
+  it('passes the engagement store and the plan store, whose cleanups had no caller', () => {
+    const engagementStoreRef = { tag: 'engagement-store' };
+    const recuedPlanStore = { tag: 'plan-store' };
+    const options = makeOptions();
+    startPostHousekeepingTail({ ...options, app: { ...options.app, engagementStoreRef },
+      storage: { ...options.storage, recuedPlanStore } } as unknown as StartPostHousekeepingTailOptions);
+    expect(tailMocks.startRetentionPruners).toHaveBeenCalledWith(expect.objectContaining({
+      engagementLedger: engagementStoreRef, recuedPlanStore }));
+  });
+
+  it('D-201 — passes the webhook delivery store, whose retention had no caller', () => {
+    const webhookDeliveryStoreRef = { tag: 'webhook-delivery-store' };
+    const options = makeOptions();
+    startPostHousekeepingTail({ ...options, app: { ...options.app, webhookDeliveryStoreRef } } as unknown as StartPostHousekeepingTailOptions);
+    expect(tailMocks.startRetentionPruners).toHaveBeenCalledWith(expect.objectContaining({ webhookDeliveryStore: webhookDeliveryStoreRef }));
+  });
+
   it('runs retention, DDNS, hostname reconciliation, banner, then shutdown with the preserved live handles', () => {
     const order: string[] = [];
     tailMocks.startRetentionPruners.mockImplementation(() => {

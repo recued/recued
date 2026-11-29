@@ -98,6 +98,7 @@ export const factControlId = (control: string): string => `run-modal-fact-${cont
 
 /** What's wired — drives the "not available" degradations. */
 export interface RunModalCaps {
+  desktopFieldGrid?: boolean;
   prefillSource?: string;
   canExecute: boolean;
   canSchedule: boolean;
@@ -119,7 +120,7 @@ export interface RunModalCaps {
 const renderVariableRows = (
   recipe: ServerRecipeListEntry,
   config_text: string,
-  caps: Pick<RunModalCaps, 'canPickFiles' | 'canPickRecords' | 'canPickMailboxes'>,
+  caps: Pick<RunModalCaps, 'canPickFiles' | 'canPickRecords' | 'canPickMailboxes' | 'desktopFieldGrid'>,
   /** D-320 — the settings a Connection line stands in for: not asked here. */
   hidden: ReadonlySet<string> = new Set(),
 ): string => {
@@ -147,12 +148,17 @@ const renderVariableRows = (
           && widget.value !== undefined && widget.value !== null && typeof widget.value !== 'string')) {
         return `<p class="run-modal-meta">${e(widget.label)}: Edit <code>${e(key)}</code> in Config JSON below.</p>`;
       }
-      return renderVariableWidget(widget, {
+      const row = renderVariableWidget(widget, {
         fileRefPicker: caps.canPickFiles === true,
         recordRefPicker: caps.canPickRecords === true,
         mailboxPicker: caps.canPickMailboxes === true,
         idPrefix: 'run-modal-var',
       });
+      if (caps.desktopFieldGrid && widget.list === undefined
+        && ['text', 'number', 'select', 'secret', 'date', 'datetime'].includes(widget.type)) {
+        return `<div class="run-modal-compact-field">${row}</div>`;
+      }
+      return row;
     })
     .join('');
 };

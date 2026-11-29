@@ -589,10 +589,11 @@ describe('D-145 Slice J - panel overlap disclosure', () => {
     expect(overlapSection).not.toBeNull();
     expect(collisionCallout).not.toBeNull();
 
-    const permListIndex = dialog.children.indexOf(permList!);
-    const bodyGrantsListIndex = dialog.children.indexOf(bodyGrantsList!);
-    const overlapIndex = dialog.children.indexOf(overlapSection!);
-    const collisionIndex = dialog.children.indexOf(collisionCallout!);
+    const reviewChildren = permList?.parent?.children ?? [];
+    const permListIndex = reviewChildren.indexOf(permList!);
+    const bodyGrantsListIndex = reviewChildren.indexOf(bodyGrantsList!);
+    const overlapIndex = reviewChildren.indexOf(overlapSection!);
+    const collisionIndex = reviewChildren.indexOf(collisionCallout!);
 
     expect(overlapList!.parent).toBe(overlapSection);
     expect(permListIndex).toBeGreaterThanOrEqual(0);

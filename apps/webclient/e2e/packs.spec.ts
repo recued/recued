@@ -1,4 +1,10 @@
 import { expect, test, type Page } from '@playwright/test';
+import type {
+  BulkPackManifest,
+  PackRemovalApply, PackRemovalPlan, PackRemovalReview,
+  PackRepairApply, PackRepairApplyResult, PackRepairEntry, PackRepairPlan, PackRepairReview,
+  PackRestoreStage, PackUpdateTestResult, PackUpdateView, RecipeDefinition,
+} from '@recued/contracts';
 import { HARNESS_URL, LIST_PREVIEW, SHARED_REFERENCE_ID, installFullAppHooks } from './helpers/full-app.js';
 
 /** Packs browser journeys against the deterministic full-app harness. */
@@ -46,6 +52,464 @@ for (const width of [390]) {
     await expect(permissions).toHaveAttribute('aria-selected', 'true');
   });
 }
+
+test('Desktop Pack update keeps the heading and decisions in reach through testing and expiry', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const slug = 'installed-mail';
+    const hash = 'a'.repeat(64);
+    const recipes = ['installed-mail-digest', 'installed-mail-archive', 'installed-mail-folders']
+      .map(recipe => ({ slug: recipe, version: 2 }));
+    const manifest: BulkPackManifest = {
+      manifest_version: 1, slug, publisher: 'recued-core', version: 2,
+      name: 'Installed Mail', description: 'Sort mail into focused views and prepare replies.',
+      pack_kind: 'recipe_pack', service_kind: 'workflow', tags: ['mail'],
+      requires: ['install_bulk_pack'], recipes,
+      contents: recipes.map(recipe => ({ type: 'recipe', ...recipe })),
+    };
+    const view: PackUpdateView = {
+      pack_slug: slug, managed: true, revision: 1, installed_version: 1,
+      candidate: null, qualification: null, applied: false,
+    };
+    const recipe = (recipe_id: string, version: number): RecipeDefinition => ({
+      recipe_id, version, ttl: 0, variables: {}, prefetch_steps: [], steps: [], output: { render: [] },
+      metadata: { name: recipe_id, description: 'Reads mail for review.', author: 'owner', supported_platforms: [] },
+    });
+    let testRuns = 0;
+    window.__connectionsFixture = async (method) => {
+      if (method === 'packs.tool_status') return { result: { packs: [] } };
+      if (method === 'packs.list') return { result: {
+        packs: [{
+          ...manifest, manifest, pre_install: false, installed: false, installed_any_version: true,
+          recipe_count: recipes.length, recipe_refs: recipes, body_visibility_grant_keys: [],
+          body_visibility_grant_count: 0,
+        }],
+        installed_versions: [{ slug, version: 1 }],
+      } };
+      if (method === 'packs.resolveBySlug') return { result: { manifest, manifest_review_hash: hash } };
+      if (method === 'packs.install_preview') return { result: {
+        resolved: true, hidden_count: 0, will_enable: [],
+        update_tests: { managed: true, manifest_hash: hash },
+        vendor_permissions: { fingerprint: hash, resolved: true, changes: [
+          {
+            pack_slug: slug, pack_name: manifest.name, slot: 'outlook',
+            required_scopes: ['Mail.Read', 'Mail.Send', 'Mail.ReadWrite'],
+            current_connections: ['work-outlook'], connections: [],
+          },
+          {
+            pack_slug: slug, pack_name: manifest.name, slot: 'onedrive', required_scopes: ['Files.Read'],
+            current_connections: ['work-onedrive'], connections: [],
+          },
+        ] },
+      } };
+      if (method === 'recipe.regression.get') return { result: { head_revision: 0, versions: [], version: null } };
+      if (method === 'packs.update.get') return { result: structuredClone(view) };
+      if (method === 'packs.update.stage') {
+        view.revision++;
+        view.candidate = {
+          version: 2, name: manifest.name, source: 'bundled', manifest_hash: hash, digest: 'candidate',
+          recipes: recipes.map(({ slug: id }) => ({ recipe_id: id, before: recipe(id, 1), after: recipe(id, 2) })),
+        };
+        return { result: structuredClone(view) };
+      }
+      if (method === 'packs.update.test') {
+        testRuns++;
+        if (testRuns === 1) {
+          const result: PackUpdateTestResult = { ...view, comparisons: [{
+            recipe_id: 'installed-mail-digest', revision: 1, suite_digest: 'suite',
+            baseline_hash: 'before', candidate_hash: 'candidate', passed: 0, failed: 1, changed: 1, cases: [{
+              case_id: 'unread', name: 'Unread count', changes: [],
+              baseline: { passed: true, simulation: { status: 'passed', steps: [] }, assertions: [] },
+              candidate: { passed: false, simulation: { status: 'passed', steps: [] }, assertions: [{
+                index: 0, passed: false, present: true, actual: 0, message: 'Expected two unread messages.',
+              }] },
+            }],
+          }] };
+          return { result };
+        }
+        view.qualification = {
+          review_id: 'passing-update', expires_at: Date.now() + 900_000, passed: 3,
+          suites: recipes.map(({ slug: id }) => ({ recipe_id: id, revision: 1, digest: 'suite-' + id })),
+        };
+        return { result: { ...view, comparisons: [] } };
+      }
+    };
+  });
+  await page.goto(`${HARNESS_URL}?packs=installed&settle_reads=1#packs/installed-mail`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const read = 'packs.update.get';
+  const testRpc = 'packs.update.test';
+  await page.evaluate((methods) => {
+    for (const method of methods) window.__app.holdRpcResponses?.(method);
+  }, [read, testRpc]);
+  const release = (method: string) => page.evaluate(rpc => window.__app.releaseRpcResponses?.(rpc), method);
+  const calls = (method: string) => page.evaluate(rpc => window.__app.rpcCallCount(rpc), method);
+  const content = page.locator('[data-recued-webclient-content]');
+  const scrollTop = () => content.evaluate(el => el.scrollTop);
+  const opener = page.locator('[data-recued-packs-row-install="installed-mail"]');
+  await opener.focus();
+  await content.evaluate(el => { el.scrollTop = 65; });
+  const origin = await scrollTop();
+
+  const review = page.getByRole('region', { name: 'Update Installed Mail?' });
+  const heading = review.getByRole('heading', { name: 'Update Installed Mail?' });
+  const sidebar = review.locator('.packs-dialog-decision');
+  const status = review.locator('[data-pack-update-status]');
+  const update = sidebar.locator('[data-recued-packs-dialog-install]');
+  const cancel = sidebar.getByRole('button', { name: 'Cancel', exact: true });
+  const testSaved = review.getByRole('button', { name: 'Test staged update', exact: true });
+  const acknowledgement = review.getByRole('checkbox', { name: /I reviewed the tested recipe changes/ });
+  await page.keyboard.press('Enter');
+  await expect(review).toBeFocused();
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  await expect(status).toContainText('Loading or staging');
+  const reviewTop = await scrollTop();
+  await cancel.focus();
+  await expect.poll(() => release(read)).toBe(1);
+  await expect(status).toContainText('Loaded staged update protection');
+  await expect(cancel).toBeFocused();
+  await expect.poll(scrollTop).toBe(reviewTop);
+
+  const stage = review.getByRole('button', { name: 'Restage current update', exact: true });
+  await expect(stage).toBeInViewport({ ratio: 1 });
+  await expect(update).toBeDisabled();
+  await stage.press('Enter');
+  await expect(status).toContainText('Update staged.');
+  await expect(status).toBeFocused();
+  await expect(testSaved).toBeInViewport({ ratio: 1 });
+  await testSaved.press('Enter');
+  await expect(status).toContainText('Testing staged pack recipes');
+  await expect(status).toBeFocused();
+  await expect(update).toBeDisabled();
+  await expect.poll(() => release(testRpc)).toBe(1);
+  await expect(status).toContainText('The staged update did not pass');
+  await expect(update).toBeDisabled();
+  await expect(acknowledgement).toHaveCount(0);
+  const failed = review.locator('.packs-dialog-review').getByText('installed-mail-digest: 0 passed, 1 failed');
+  await failed.press('Enter');
+  await expect(review.getByText('Expected two unread messages.', { exact: true })).toBeVisible();
+
+  await testSaved.press('Enter');
+  await expect.poll(() => release(testRpc)).toBe(1);
+  await expect(status).toContainText('The staged update passed');
+  await expect(update).toBeDisabled();
+  const vendor = review.getByRole('checkbox', { name: /I reviewed vendor permissions/ });
+  await vendor.press('Space');
+  await expect(vendor).toBeChecked();
+  await expect(update).toBeDisabled();
+  await acknowledgement.press('Space');
+  await expect(acknowledgement).toBeChecked();
+  await expect(update).toBeEnabled();
+
+  const changes = review.getByText('Recipe changes: installed-mail-digest', { exact: true });
+  await changes.press('Enter');
+  await acknowledgement.focus();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(review.locator('.packs-dialog-review').locator('[data-pack-update-ack]')).toBeFocused();
+  await expect(acknowledgement).toBeInViewport({ ratio: 0.99 });
+  await expect(acknowledgement).toBeChecked();
+  await expect(changes.locator('..')).toHaveAttribute('open', '');
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(sidebar.locator('[data-pack-update-ack]')).toBeFocused();
+  await expect(acknowledgement).toBeInViewport({ ratio: 0.99 });
+  await expect(acknowledgement).toBeChecked();
+  await expect(changes.locator('..')).toHaveAttribute('open', '');
+
+  await page.clock.fastForward(900_002);
+  await expect(status).toContainText('The passing result expired');
+  await expect(status).toBeFocused();
+  await expect(acknowledgement).toHaveCount(0);
+  await expect(update).toBeDisabled();
+  await expect(cancel).toBeInViewport({ ratio: 1 });
+  expect(await calls('packs.install')).toBe(0);
+  await cancel.press('Enter');
+  await expect(review).toHaveCount(0);
+  await expect(opener).toBeFocused();
+  await expect.poll(scrollTop).toBe(origin);
+});
+
+test('Desktop release history reveals an older restore and returns to the previous tab and scroll', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => {
+    const releases = Array.from({ length: 6 }, (_, index) => {
+      const sequence = 6 - index;
+      return {
+        release_id: `retained-${sequence}`,
+        sequence,
+        created_at: 1_770_000_000_000 + sequence * 86_400_000,
+        digest: `release-${sequence}`,
+        current: index === 0,
+        packs: [
+          { pack_slug: 'shared-mail-provider', name: 'Shared Mail Provider', version: sequence + 1 },
+          { pack_slug: 'installed-mail', name: 'Installed Mail', version: sequence },
+        ],
+      };
+    });
+    let view: PackUpdateView = {
+      pack_slug: 'installed-mail',
+      managed: true,
+      revision: 6,
+      installed_version: 6,
+      candidate: null,
+      qualification: null,
+      applied: false,
+      releases,
+    };
+    const recipe = (recipe_id: string, version: number): RecipeDefinition => ({
+      recipe_id, version, ttl: 0,
+      metadata: { name: recipe_id, description: 'Reads the mailbox.', author: 'owner', supported_platforms: [] },
+      variables: {}, prefetch_steps: [], steps: [], output: { render: [] },
+    });
+    window.__connectionsFixture = async (method, input) => {
+      if (method === 'packs.tool_status') return { result: { packs: [] } };
+      if (method === 'recipe.regression.get') return { result: { head_revision: 0, versions: [], version: null } };
+      if (method === 'packs.update.get') return { result: view };
+      if (method === 'packs.update.restore') {
+        const request = input as PackRestoreStage;
+        const release = releases.find((candidate) => candidate.release_id === request.release_id);
+        if (!release) return { error: { code: 'INVALID_ARGUMENT', message: 'Unknown retained release.' } };
+        view = {
+          ...view,
+          revision: view.revision + 1,
+          qualification: null,
+          candidate: {
+            version: release.sequence, name: 'Installed Mail', manifest_hash: 'a'.repeat(64),
+            digest: release.digest, source: 'bundled',
+            packs: release.packs.map((pack, index) => ({
+              ...pack, installed_version: index === 0 ? 7 : 6,
+              dependencies: index === 0 ? [] : ['shared-mail-provider'],
+            })),
+            recipes: [{
+              recipe_id: 'installed-mail-digest', pack_slug: 'installed-mail',
+              before: recipe('installed-mail-digest', 6), after: recipe('installed-mail-digest', release.sequence),
+            }],
+            restore: release,
+          },
+        };
+        return { result: view };
+      }
+      if (method === 'packs.update.test' && view.candidate?.restore) {
+        view = { ...view, qualification: {
+          review_id: 'restore-review',
+          expires_at: Date.now() + 120_000,
+          passed: 1,
+          suites: [{ recipe_id: 'installed-mail-digest', revision: 1, digest: 'suite-1' }],
+        } };
+        return { result: { ...view, comparisons: [] } };
+      }
+    };
+  });
+  await page.goto(`${HARNESS_URL}?packs=installed&settle_reads=1#packs/installed-mail`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const panel = page.locator('[data-recued-packs-panel]');
+  await panel.getByRole('tab', { name: 'Manage', exact: true }).click();
+  const permissions = panel.locator('[data-recued-packs-detail-tab-group="manage"][data-recued-packs-detail-tab="permissions"]');
+  await permissions.click();
+  const content = page.locator('[data-recued-webclient-content]');
+  const scrollTop = () => content.evaluate((element) => element.scrollTop);
+  const opener = page.getByRole('button', { name: 'Release history', exact: true });
+  await opener.focus();
+  await content.evaluate((element) => { element.scrollTop = 58; });
+  const origin = await scrollTop();
+  expect(origin).toBeGreaterThan(0);
+  await page.keyboard.press('Enter');
+
+  const history = page.getByRole('region', { name: 'Release history for Installed Mail' });
+  const close = history.getByRole('button', { name: 'Close release history' });
+  const stage = history.getByRole('button', { name: 'Stage release 1', exact: true });
+  await expect(close).toBeInViewport({ ratio: 1 });
+  await expect(stage).toBeEnabled();
+  await expect(history).toBeFocused();
+  const historyTop = await scrollTop();
+  await stage.focus();
+  await expect.poll(scrollTop).toBeGreaterThan(historyTop);
+  await expect(close).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Enter');
+
+  const status = history.locator('[data-pack-update-status]');
+  const plan = history.locator('[data-pack-update-plan]');
+  await expect(plan).toContainText('Installed Mail: version 6 → 1');
+  await expect(plan).toBeInViewport({ ratio: 1 });
+  await expect(status).toBeFocused();
+  await expect(history.locator('[data-pack-release="retained-1"]')).toContainText('Staged for restore');
+  const testRestore = history.getByRole('button', { name: 'Test staged restore', exact: true });
+  const apply = history.getByRole('button', { name: 'Apply reviewed restore', exact: true });
+  await expect(testRestore).toBeInViewport({ ratio: 1 });
+  await expect(apply).toBeDisabled();
+  await testRestore.press('Enter');
+  await expect(status).toContainText('The staged restore passed');
+  await expect(apply).toBeDisabled();
+  const acknowledge = history.locator('[data-pack-update-ack]');
+  await acknowledge.press('Space');
+  await expect(acknowledge).toBeFocused();
+  await expect(apply).toBeEnabled();
+  await close.press('Enter');
+
+  await expect(history).toHaveCount(0);
+  await expect(opener).toBeFocused();
+  await expect(permissions).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(scrollTop).toBe(origin);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('packs.update.apply'))).toBe(0);
+});
+
+test('Packs reaches installation repair during a catalog failure and recovers the same cleanup', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await page.route('https://recued.com/catalog/**', (route) => route.fulfill({ status: 503 }));
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const entries: PackRepairEntry[] = Array.from({ length: 6 }, (_, index) => ({
+      pack: {
+        inventory_key: 'local-pack-' + (index + 1),
+        pack_slug: 'local-pack-' + (index + 1),
+        publisher: 'fixture-publisher',
+      },
+      inventory: false,
+      recipes: [],
+      ingredients: [],
+      metadata: { grants: 1, body_grants: 0, bindings: 1, defaults: 0, holders: 0, templates: 0, protection: false, history: true },
+      removal: 'unconfirmed',
+      findings: [{ code: 'orphaned_metadata', message: 'Local metadata remains after an interrupted removal.' }],
+      next_step: 'review_cleanup',
+    }));
+    let plan: PackRepairPlan | undefined;
+    let completed: { request: PackRepairApply; result: PackRepairApplyResult } | undefined;
+    const attempts: PackRepairApply[] = [];
+    let writes = 0;
+    window.__connectionsFixture = async (method, input) => {
+      if (method === 'packs.list') return { result: { packs: [], installed_versions: [] } };
+      if (method === 'packs.tool_status') return { result: { packs: [] } };
+      if (method === 'packs.repair.inspect') {
+        return { result: {
+          inspected_at: Date.now(), entries, unattributed_manifests: [],
+          recent_repairs: completed ? [{ request: completed.request, receipt: completed.result.receipt }] : [],
+          unavailable_receipts: 0,
+        } };
+      }
+      if (method === 'packs.repair.review') {
+        const request = input as PackRepairReview;
+        const entry = entries.find((item) => item.pack.inventory_key === request.inventory_key);
+        if (!entry) return { error: { code: 'INVALID_ARGUMENT', message: 'Unknown local installation.' } };
+        plan = {
+          review_id: request.request_id,
+          expires_at: Date.now() + 60_000,
+          entry,
+          action: 'retire_orphaned_metadata',
+          blockers: [],
+          changes: ['Revoke one pack-owned grant and remove one catalog binding.'],
+          manifests_removed: [], ingredients_removed: [], ingredients_kept: [],
+          connections: [], would_disable: [], would_degrade: [],
+          unknown_dependencies: [entries[0]!.pack],
+        };
+        return { result: plan };
+      }
+      if (method !== 'packs.repair.apply') return;
+      const request = input as PackRepairApply;
+      attempts.push(request);
+      if (completed && JSON.stringify(request) === JSON.stringify(completed.request)) {
+        sessionStorage.setItem('pack-repair-writes', JSON.stringify({ attempts, writes }));
+        return { result: completed.result };
+      }
+      if (completed || !plan || plan.review_id !== request.review_id || plan.expires_at <= Date.now()
+        || !request.acknowledge_local_cleanup || !request.acknowledge_unknown_dependencies) {
+        return { error: { code: 'INVALID_ARGUMENT', message: 'An active review and both acknowledgements are required.' } };
+      }
+      writes += 1;
+      completed = {
+        request,
+        result: {
+          receipt: {
+            review_id: request.review_id, request_id: request.request_id, completed_at: Date.now(),
+            pack: plan.entry.pack, action: 'retire_orphaned_metadata', changes: plan.changes,
+          },
+          reconciliation_pending: false,
+        },
+      };
+      sessionStorage.setItem('pack-repair-writes', JSON.stringify({ attempts, writes }));
+      return { error: { code: 'INTERNAL', message: 'The cleanup reply was lost.' } };
+    };
+  });
+  await page.goto(HARNESS_URL + '?packs=installed&settle_reads=1#packs');
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const browse = page.locator('[data-recued-packs-surface-list]');
+  const catalogRetry = browse.locator('[data-recued-discover-retry]');
+  await expect(catalogRetry).toBeVisible();
+  const opener = browse.getByRole('button', { name: 'Installation health and repair', exact: true });
+  const panel = browse.getByRole('region', { name: 'Installation health and repair', exact: true });
+  await opener.press('Enter');
+  await expect(opener).toHaveAttribute('aria-expanded', 'true');
+  await expect(panel.getByRole('heading', { name: 'Installation health and repair' })).toBeFocused();
+  await panel.getByRole('button', { name: 'Inspect local installations' }).press('Enter');
+  await expect(panel).toContainText('6 local pack identities inspected');
+
+  const installation = panel.locator('[data-pack-repair-entry="local-pack-6"]');
+  const reviewAction = installation.getByRole('button', { name: 'Review local cleanup' });
+  const status = panel.locator('[data-pack-repair-status]');
+  const review = panel.locator('[data-pack-repair-review]');
+  const confirm = review.getByRole('button', { name: 'Confirm reviewed local cleanup' });
+  const approve = review.getByRole('checkbox', { name: /I inspected the current state/ });
+  const unknown = review.getByRole('checkbox', { name: /I understand these installations/ });
+  await reviewAction.press('Enter');
+  await expect(review.getByRole('heading', { name: 'Review repair for local-pack-6' })).toBeInViewport({ ratio: 1 });
+  await expect(reviewAction).toHaveAttribute('aria-current', 'true');
+  await expect(status).toBeFocused();
+  await expect(confirm).toBeDisabled();
+  await approve.check();
+  await expect(confirm).toBeDisabled();
+  await unknown.check();
+  await expect(confirm).toBeEnabled();
+  await page.clock.fastForward(60_001);
+  await expect(status).toContainText('The repair review expired');
+  await expect(confirm).toBeDisabled();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('packs.repair.apply'))).toBe(0);
+
+  await review.getByRole('button', { name: 'Review current state again' }).press('Enter');
+  await expect(status).toContainText('Review the exact local changes');
+  await expect(approve).not.toBeChecked();
+  await expect(unknown).not.toBeChecked();
+  await approve.check();
+  await unknown.check();
+  await confirm.press('Enter');
+  await expect(status).toContainText('The cleanup reply was lost');
+  const written = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('pack-repair-writes')!));
+  const first = await written();
+  expect(first).toMatchObject({ writes: 1, attempts: [{ acknowledge_local_cleanup: true, acknowledge_unknown_dependencies: true }] });
+
+  await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(opener).toBeFocused();
+  await expect(opener).toHaveAttribute('aria-expanded', 'false');
+  await expect(catalogRetry).toBeVisible();
+  await opener.press('Enter');
+  await panel.getByRole('button', { name: 'Recover repair receipt', exact: true }).press('Enter');
+  await expect(panel).toContainText('Local cleanup completed; receipt');
+  expect(await written()).toEqual({ writes: 1, attempts: [first.attempts[0], first.attempts[0]] });
+});
+
+test('A late catalog read preserves focus in installation repair', async ({ page }) => {
+  await page.route('https://recued.com/catalog/**', (route) => route.fulfill({ status: 503 }));
+  await page.goto(HARNESS_URL + '?packs=installed&settle_reads=1#packs');
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const browse = page.locator('[data-recued-packs-surface-list]');
+  const installed = browse.locator('[data-recued-discover-card][data-id="installed-mail"]');
+  const search = browse.getByRole('searchbox', { name: 'Search packs…' });
+  await expect(installed).toBeVisible();
+  await search.fill('Installed Mail');
+  await page.evaluate(() => window.__app.setHash('#settings'));
+  await expect(page.locator('[data-recued-settings-route]')).toBeVisible();
+  await page.evaluate(() => {
+    window.__app.holdRpcResponses?.('packs.list');
+    window.__app.setHash('#packs');
+  });
+
+  await browse.getByRole('button', { name: 'Installation health and repair', exact: true }).press('Enter');
+  const heading = browse.getByRole('heading', { name: 'Installation health and repair', exact: true });
+  await expect(heading).toBeFocused();
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('packs.list'))).toBeGreaterThan(0);
+  await expect(installed).toBeVisible();
+  await expect(search).toHaveValue('Installed Mail');
+  await expect(heading).toBeFocused();
+});
 
 /** Delete opens a reviewed removal (e72489a86): the impact loads into the
  *  strip and its status takes focus, and Confirm stays disabled until the owner
@@ -254,11 +718,16 @@ test('Packs preserves the catalogue through preview and both ways back from deta
   const filter = page.locator('[data-facet="service_kind"][data-value="workflow"]');
   const toggle = page.locator(`[${PACKS_INSTALLED_ONLY}]`);
   const content = page.locator('[data-recued-webclient-content]');
-  await search.fill('Installed Mail');
   await filter.click();
   await expect(filter).toHaveAttribute('aria-pressed', 'true');
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
-  await card.scrollIntoViewIfNeeded();
+  // Observe both debounced results before measuring the list's scroll position.
+  await search.fill('a pack that does not exist');
+  await expect(card).toHaveCount(0);
+  await search.fill('Installed Mail');
+  await expect(card).toBeVisible();
+  await card.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+  await expect(card).toBeInViewport({ ratio: 1 });
   const scroll = await content.evaluate(node => node.scrollTop);
   expect(scroll).toBeGreaterThan(0);
 
@@ -296,6 +765,103 @@ test('Packs preserves the catalogue through preview and both ways back from deta
   await expect(page).toHaveURL(/#packs\/installed-mail$/);
   await page.goBack();
   await expectRestoredCatalogue();
+});
+
+test('Desktop Packs switches previews in place and returns to the same filtered catalogue page', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const catalogue = Array.from({ length: 48 }, (_, index) => {
+    const installed = index === 41;
+    return {
+      slug: installed ? 'installed-mail' : 'mail-tool-' + (index + 1),
+      name: installed ? 'Installed Mail' : 'Mail tool ' + (index + 1),
+      publisher_id: 'recued-core',
+      description: 'A mail workflow pack for the catalogue.',
+      version: 1,
+      pack_kind: 'capability',
+      service_kind: 'workflow',
+      tags: ['mail'],
+      download_count: 48 - index,
+      item_count: 1,
+      recipe_refs: [],
+      created_at: '2026-01-01T00:00:00.000Z',
+    };
+  });
+  await page.route('https://recued.com/catalog/**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/catalog/versions')) {
+      return route.fulfill({ json: { versions: { 'installed-mail': 1 } } });
+    }
+    if (!url.pathname.endsWith('/catalog/search')) return route.abort();
+    const query = url.searchParams.get('q')?.toLowerCase() ?? '';
+    const kind = url.searchParams.get('f.service_kind');
+    const rows = catalogue.filter((row) => row.name.toLowerCase().includes(query)
+      && (kind === null || row.service_kind === kind));
+    const currentPage = Number(url.searchParams.get('page') ?? 1);
+    const pageSize = Number(url.searchParams.get('per_page') ?? 24);
+    return route.fulfill({ json: {
+      rows: rows.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+      total: rows.length,
+      totalPages: Math.ceil(rows.length / pageSize),
+      page: currentPage,
+      facets: { service_kind: [{ value: 'workflow', count: rows.length }] },
+    } });
+  });
+
+  await page.goto(HARNESS_URL + '?packs=installed&settle_reads=1#packs');
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const installed = page.locator('[data-recued-discover-card][data-id="installed-mail"]');
+  await expect(installed).toBeVisible();
+  const installedOnly = page.getByRole('button', { name: 'Installed only', exact: true });
+  await expect(installedOnly).toHaveAttribute('aria-pressed', 'true');
+  await installedOnly.click();
+  await expect(page.getByText('Page 1 of 2', { exact: true })).toBeVisible();
+
+  const search = page.getByRole('searchbox', { name: 'Search packs…' });
+  const filter = page.locator('[data-facet="service_kind"][data-value="workflow"]');
+  const searchResponse = page.waitForResponse((response) =>
+    new URL(response.url()).pathname.endsWith('/catalog/search')
+      && new URL(response.url()).searchParams.get('q') === 'Mail');
+  await search.fill('Mail');
+  await searchResponse;
+  await filter.click();
+  await expect(filter).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Next ›', exact: true }).click();
+  await expect(page.getByText('Page 2 of 2', { exact: true })).toBeVisible();
+  const sibling = page.locator('[data-recued-discover-card][data-id="mail-tool-41"]');
+  await sibling.evaluate((card) => card.scrollIntoView({ block: 'center' }));
+  await expect(sibling).toBeInViewport({ ratio: 1 });
+  const main = page.locator('[data-recued-webclient-content]');
+  const scrollTop = () => main.evaluate((element) => element.scrollTop);
+  const position = await scrollTop();
+  expect(position).toBeGreaterThan(0);
+
+  const preview = page.locator(`[${LIST_PREVIEW}]`);
+  const close = preview.locator(`[${LIST_PREVIEW_CLOSE}]`);
+  await sibling.press('Space');
+  await expect(preview.getByRole('heading', { name: 'Mail tool 41', exact: true })).toBeInViewport();
+  await expect(close).toBeFocused();
+  await expect(installed).toBeInViewport({ ratio: 1 });
+  await installed.getByText('Installed Mail', { exact: true }).click();
+  await expect(preview.getByRole('heading', { name: 'Installed Mail', exact: true })).toBeInViewport();
+
+  await preview.getByRole('button', { name: 'Open pack', exact: true }).press('Enter');
+  await expect(page).toHaveURL(/#packs\/installed-mail$/u);
+  await page.goBack();
+  await expect(page).toHaveURL(/#packs$/u);
+  await expect(search).toHaveValue('Mail');
+  await expect(filter).toHaveAttribute('aria-pressed', 'true');
+  await expect(installedOnly).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByText('Page 2 of 2', { exact: true })).toBeVisible();
+  await expect(preview).toBeHidden();
+  await expect(installed).toBeFocused();
+  await expect.poll(scrollTop).toBe(position);
+
+  await installed.press('Space');
+  await expect(close).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(preview).toBeHidden();
+  await expect(installed).toBeFocused();
+  await expect.poll(scrollTop).toBe(position);
 });
 
 test('Packs keeps a failed detail Retry focused and single-flight', async ({ page }) => {
@@ -559,6 +1125,134 @@ for (const stage of [
     expect(recoveryBounds.right).toBeLessThanOrEqual(recoveryBounds.ownerRight + 1);
   });
 }
+
+test('Packs exposes Use and Manage beside readiness and keeps the open result through a connection repair', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => {
+    let defaultName: string | undefined;
+    window.__connectionsFixture = async (method, input) => {
+      if (method !== 'packs.connections.list' && method !== 'packs.connections.set_default') return;
+      const request = input as { pack_slug: string; slot?: string; connection_name?: string };
+      if (request.pack_slug !== 'installed-mail') return;
+      if (method === 'packs.connections.set_default') {
+        if (request.slot !== 'onedrive' || request.connection_name !== 'work-onedrive') {
+          return { error: { code: 'INVALID_ARGUMENT', message: 'Unexpected pack connection.' } };
+        }
+        defaultName = request.connection_name;
+      }
+      return { result: {
+        pack_slug: request.pack_slug,
+        slots: [{
+          slot: 'onedrive',
+          vendor: 'onedrive',
+          catalogs: ['recued-core/onedrive'],
+          connections: [
+            { connection_name: 'work-onedrive', display_name: 'Work OneDrive', enrolled: true },
+            { connection_name: 'team-onedrive', display_name: 'Team OneDrive', enrolled: true },
+          ].map((connection) => ({
+            ...connection,
+            is_default: connection.connection_name === defaultName,
+          })),
+          candidates: [],
+        }],
+      } };
+    };
+  });
+  await page.goto(
+    `${HARNESS_URL}?packs=installed&packs_install_connection=reuse&pack_things=1`
+      + '&packs_app_views=multi&recipe_result=paged-filter#packs/installed-mail',
+  );
+  await page.waitForFunction(() => window.__app?.ready === true);
+
+  const detail = page.locator('[data-recued-packs-panel]');
+  const readiness = detail.locator('[data-recued-pack-connections]');
+  const warning = readiness.getByText(/^No default:/);
+  await expect(warning).toBeVisible();
+  await expect(readiness.getByRole('heading', { name: 'Connections' })).toBeInViewport();
+  const use = detail.getByRole('tab', { name: 'Use', exact: true });
+  const manage = detail.getByRole('tab', { name: 'Manage', exact: true });
+  await expect(use).toBeInViewport({ ratio: 1 });
+  await expect(manage).toBeInViewport({ ratio: 1 });
+  await use.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(manage).toBeFocused();
+  await expect(manage).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowLeft');
+  await expect(use).toBeFocused();
+
+  const app = detail.locator('[data-recued-pack-app="installed-mail"]');
+  await app.getByRole('tab', { name: 'Mail digest' }).focus();
+  await page.keyboard.press('ArrowRight');
+  const archive = app.getByRole('tab', { name: 'Mail archive' });
+  await expect(archive).toBeFocused();
+  const result = app.getByRole('tabpanel', { name: 'Mail archive' })
+    .getByText('page-one-row', { exact: true });
+  await expect(result).toBeVisible();
+  const viewUrl = page.url();
+  const executions = await page.evaluate(() => window.__app.rpcCallCount('execute'));
+
+  const method = 'packs.connections.set_default';
+  await page.evaluate((rpc) => window.__app.holdRpcResponses?.(rpc), method);
+  const work = readiness.locator('[data-recued-pack-connection="work-onedrive"]');
+  const makeDefault = work.getByRole('button', { name: 'Make default' });
+  await makeDefault.focus();
+  await page.keyboard.press('Enter');
+  await expect(makeDefault).toBeDisabled();
+  await expect(makeDefault).toBeFocused();
+  await page.keyboard.press('Enter');
+  expect(await page.evaluate((rpc) => window.__app.releaseRpcResponses?.(rpc), method)).toBe(1);
+  await expect(warning).toHaveCount(0);
+  await expect(work.getByText('Default', { exact: true })).toBeFocused();
+  await expect(archive).toHaveAttribute('aria-selected', 'true');
+  await expect(result).toBeVisible();
+  await expect(page).toHaveURL(viewUrl);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('execute'))).toBe(executions);
+});
+
+test('Desktop Pack Use shows the first result and preserves view focus through the attention sections', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await page.goto(
+    HARNESS_URL + '?packs=installed&settle_reads=1&packs_install_connection=reuse&pack_things=1'
+    + '&packs_app_views=multi&recipe_result=paged-filter#packs/installed-mail',
+  );
+  await page.waitForFunction(() => window.__app?.ready === true);
+
+  const route = page.locator('[data-recued-packs-route]');
+  const app = route.locator('[data-recued-pack-app="installed-mail"]');
+  const current = app.getByRole('tabpanel', { name: 'Mail digest' });
+  const firstRow = current.getByText('page-one-row', { exact: true });
+  const signIns = route.locator('[data-authentication-repairs-summary]');
+  await expect(signIns).toHaveText('Authentication status · No recorded problems');
+  await expect(firstRow).toBeInViewport({ ratio: 0.99 });
+  const executeCount = () => page.evaluate(() => window.__app.rpcCallCount('execute'));
+  const originalExecutions = await executeCount();
+
+  const needs = route.locator('[data-recued-packs-needs]');
+  const disclosures = [
+    { summary: needs.locator('summary'), content: needs.getByRole('link', { name: 'Installed Mail' }) },
+    { summary: signIns, content: route.getByRole('heading', { name: 'Authentication repairs', exact: true }) },
+  ];
+  for (const { summary, content } of disclosures) {
+    await summary.press('Enter');
+    await expect(content).toBeVisible();
+    await expect(summary).toBeFocused();
+    await summary.press('Enter');
+    await expect(content).toBeHidden();
+    await expect(summary).toBeFocused();
+  }
+  await expect(firstRow).toBeInViewport({ ratio: 0.99 });
+  expect(await executeCount()).toBe(originalExecutions);
+
+  await app.getByRole('tab', { name: 'Mail digest' }).focus();
+  await page.keyboard.press('ArrowRight');
+  const archive = app.getByRole('tab', { name: 'Mail archive' });
+  await expect(archive).toBeFocused();
+  await expect(archive).toHaveAttribute('aria-selected', 'true');
+  await expect(app.getByRole('tabpanel', { name: 'Mail archive' })
+    .getByText('page-one-row', { exact: true })).toBeInViewport({ ratio: 0.99 });
+  await expect(archive).toBeFocused();
+  expect(await executeCount()).toBe(originalExecutions + 1);
+});
 
 test('Pack app views form one keyboard stop and retain focus through load', async ({ page }) => {
   await page.goto(
@@ -917,6 +1611,131 @@ test('Packs hands a failed post-uninstall relist to Retry', async ({ page }) => 
   ).toHaveCount(0);
 });
 
+test('Desktop pack review keeps Install and Cancel in reach through approval and retry', async ({ page, browserName }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => {
+    const fingerprint = 'a'.repeat(64);
+    let attempts = 0;
+    window.__connectionsFixture = async (method, input) => {
+      if (method === 'packs.tool_status') return { result: { packs: [] } };
+      if (method === 'packs.install_preview') {
+        return { result: {
+          resolved: true,
+          hidden_count: 0,
+          will_enable: [],
+          vendor_permissions: {
+            fingerprint,
+            resolved: true,
+            changes: [{
+              pack_slug: 'installed-mail',
+              pack_name: 'Installed Mail',
+              slot: 'onedrive',
+              required_scopes: ['Files.Read'],
+              current_connections: ['work-onedrive'],
+              connections: [],
+            }],
+          },
+        } };
+      }
+      if (method !== 'packs.install') return;
+      const request = input as {
+        chosen_connection?: string;
+        vendor_permission_consent?: { fingerprint: string; reconnect_later: boolean };
+      };
+      if (request.chosen_connection !== 'work-onedrive'
+        || request.vendor_permission_consent?.fingerprint !== fingerprint
+        || !request.vendor_permission_consent.reconnect_later) {
+        return { error: { code: 'INVALID_ARGUMENT', message: 'The reviewed account and permission acknowledgement are required.' } };
+      }
+      attempts += 1;
+      return { result: { result: {
+        ok: false,
+        failure: { code: 'unexpected', message: `The installer was unavailable on attempt ${attempts}.` },
+      } } };
+    };
+  });
+  await page.goto(
+    `${HARNESS_URL}?packs=installed&packs_installed=0&settle_reads=1`
+      + '&packs_install_connection=reuse#packs/installed-mail',
+  );
+  await page.waitForFunction(() => window.__app?.ready === true);
+
+  const preview = 'packs.install_preview';
+  const write = 'packs.install';
+  const calls = (method: string) => page.evaluate((rpc) => window.__app.rpcCallCount(rpc), method);
+  const release = (method: string) => page.evaluate((rpc) => window.__app.releaseRpcResponses?.(rpc), method);
+  await page.evaluate((methods) => {
+    for (const method of methods) window.__app.holdRpcResponses?.(method);
+  }, [preview, write]);
+
+  const content = page.locator('[data-recued-webclient-content]');
+  const scrollTop = () => content.evaluate((element) => element.scrollTop);
+  const opener = page.locator('[data-recued-packs-row-install="installed-mail"]');
+  const review = page.getByRole('region', { name: 'Install Installed Mail?' });
+  const heading = review.getByRole('heading', { name: 'Install Installed Mail?' });
+  const decision = review.locator('.packs-dialog-decision');
+  const install = decision.locator('[data-recued-packs-dialog-install]');
+  const cancel = decision.getByRole('button', { name: 'Cancel', exact: true });
+  await opener.focus();
+  const origin = await scrollTop();
+  await page.keyboard.press('Enter');
+  await expect(review).toBeFocused();
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  await expect(decision.getByText('Checking vendor permissions…')).toBeInViewport({ ratio: 1 });
+  await expect(install).toBeDisabled();
+  await expect(cancel).toBeInViewport({ ratio: 1 });
+  expect(await release(preview)).toBe(1);
+  const consent = review.getByRole('checkbox', { name: /I reviewed vendor permissions/ });
+  await expect(consent).toBeVisible();
+  await expect(decision.getByText('Complete the vendor permission review to continue.'))
+    .toBeInViewport({ ratio: 1 });
+  await expect(install).toBeDisabled();
+  expect(await calls(write)).toBe(0);
+
+  await content.evaluate((element) => { element.scrollTop += 410; });
+  await expect(heading).not.toBeInViewport();
+  await expect(cancel).toBeInViewport({ ratio: 1 });
+  await expect(install).toBeInViewport({ ratio: 1 });
+  await cancel.focus();
+  await page.keyboard.press('Enter');
+  await expect(review).toHaveCount(0);
+  await expect(opener).toBeFocused();
+  await expect(opener).toBeInViewport({ ratio: 1 });
+  await expect.poll(scrollTop).toBe(origin);
+
+  await page.keyboard.press('Enter');
+  await expect(consent).not.toBeChecked();
+  await consent.focus();
+  await page.keyboard.press('Space');
+  await expect(consent).toBeFocused();
+  await expect(consent).toBeChecked();
+  await expect(install).toBeEnabled();
+  const tabModifier = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+' : '';
+  await install.focus();
+  await page.keyboard.press(`${tabModifier}Tab`);
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press(`${tabModifier}Shift+Tab`);
+  await expect(install).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(install).toHaveText('Installing…');
+  await expect(install).toBeFocused();
+  await expect(cancel).toBeDisabled();
+  await page.keyboard.press('Enter');
+  expect(await release(write)).toBe(1);
+  await expect(review.getByRole('alert')).toContainText('unavailable on attempt 1');
+  await expect(decision.getByText('The install failed. See the error in the review.'))
+    .toBeInViewport({ ratio: 1 });
+  await expect(consent).toBeChecked();
+  await expect(install).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(install).toHaveText('Installing…');
+  expect(await release(write)).toBe(1);
+  await expect(review.getByRole('alert')).toContainText('unavailable on attempt 2');
+  await expect(install).toBeEnabled();
+  await expect(install).toBeFocused();
+  expect(await calls(write)).toBe(2);
+});
+
 test('Packs install keeps account customization touch-sized and keyboard-owned', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 760 });
   await page.goto(
@@ -1004,6 +1823,126 @@ test('Packs contains long install consent throughout its narrow detail', async (
     .toBeGreaterThanOrEqual(36);
   expect(Math.min(...actionSizes.map(({ height }) => height)))
     .toBeGreaterThanOrEqual(40);
+});
+
+test('Desktop pack removal keeps its actions in reach through expiry and receipt recovery', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => {
+    let firstRemoval: PackRemovalApply | undefined;
+    window.__connectionsFixture = async (method, input) => {
+      if (method === 'packs.tool_status') return { result: { packs: [] } };
+      if (method === 'packs.removal.review') {
+        const request = input as PackRemovalReview;
+        const plan: PackRemovalPlan = {
+          review_id: `review-${request.request_id}`,
+          expires_at: Date.now() + 30_000,
+          pack: {
+            inventory_key: request.pack_slug,
+            pack_slug: request.pack_slug,
+            publisher: 'recued-core',
+            version: 1,
+          },
+          publisher_choices: ['recued-core'],
+          blockers: [],
+          dependants: [],
+          unknown_dependencies: [],
+          dependencies_kept: [],
+          ingredients: { removed: [], shared: ['shared-mail-catalog'] },
+          recipes: Array.from({ length: 18 }, (_, index) => `Mail workflow ${index + 1}`),
+          bundled_recipes_kept: [],
+          owned: { schedules: 2, automations: 1, recipes_with_settings: 3 },
+          runtime: { would_disable: ['Team digest'], would_degrade: [] },
+          protection: { roots: [], release_history: false },
+          prior_attempt_unconfirmed: false,
+        };
+        return { result: plan };
+      }
+      if (method !== 'packs.removal.apply') return;
+      const request = input as PackRemovalApply;
+      if (firstRemoval === undefined) {
+        firstRemoval = request;
+        return { error: { code: 'UNAVAILABLE', message: 'The removal reply was lost.' } };
+      }
+      if (JSON.stringify(request) !== JSON.stringify(firstRemoval)) {
+        return { error: { code: 'INVALID_ARGUMENT', message: 'Recovery changed the original removal request.' } };
+      }
+      // The harness recorded the removal before the first reply was lost.
+      // Return its receipt only for the original request.
+      return undefined;
+    };
+  });
+  await page.goto(`${HARNESS_URL}?packs=installed&settle_reads=1#packs/installed-mail`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.clock.install();
+
+  const content = page.locator('[data-recued-webclient-content]');
+  const scrollTop = () => content.evaluate((element) => element.scrollTop);
+  const summary = page.getByRole('region', { name: 'Pack summary' });
+  const opener = summary.locator('[data-recued-packs-row-delete="installed-mail"]');
+  const review = page.getByRole('region', { name: 'Review pack removal' });
+  const heading = review.getByRole('heading', { name: 'Review pack removal' });
+  const status = review.locator('[data-pack-removal-status]');
+  const guidance = review.locator('.packs-removal-guidance');
+  const confirm = review.locator('[data-recued-packs-row-delete-confirm="installed-mail"]');
+  const cancel = review.getByRole('button', { name: 'Cancel', exact: true });
+  const acknowledge = review.locator('[data-pack-removal-ack]');
+
+  await opener.focus();
+  await content.evaluate((element) => { element.scrollTop = 58; });
+  const origin = await scrollTop();
+  expect(origin).toBeGreaterThan(0);
+  await page.keyboard.press('Enter');
+  await expect(status).toBeFocused();
+  await expect(summary.getByRole('region', { name: 'Review pack removal' })).toHaveCount(0);
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  await expect(confirm).toBeDisabled();
+  const recipes = review.locator('summary', { hasText: 'Recipes whose stored installation will be removed' });
+  await recipes.press('Enter');
+  await expect(review.getByText('Mail workflow 18', { exact: true })).toBeVisible();
+  await content.evaluate((element) => { element.scrollTop += 380; });
+  await expect(heading).not.toBeInViewport();
+  await expect(confirm).toBeInViewport({ ratio: 1 });
+  await expect(cancel).toBeInViewport({ ratio: 1 });
+  await cancel.press('Enter');
+  await expect(review).toHaveCount(0);
+  await expect(opener).toBeFocused();
+  await expect.poll(scrollTop).toBe(origin);
+
+  await page.keyboard.press('Enter');
+  await expect(status).toBeFocused();
+  await acknowledge.press('Space');
+  await expect(confirm).toBeEnabled();
+  await confirm.focus();
+  await page.clock.fastForward(31_000);
+  await expect(status).toContainText('The removal review expired');
+  await expect(guidance).toHaveText('Review the current installation again before confirming.');
+  await expect(status).toBeFocused();
+  await expect(confirm).toBeDisabled();
+  await expect(acknowledge).not.toBeChecked();
+
+  await review.getByRole('button', { name: 'Review current installation' }).press('Enter');
+  await expect(status).toContainText('Review the affected packs');
+  await expect(confirm).toBeDisabled();
+  await expect(acknowledge).not.toBeChecked();
+  await acknowledge.press('Space');
+  await expect(confirm).toBeEnabled();
+  await confirm.press('Enter');
+  await expect(status).toContainText('The removal reply was lost.');
+  await expect(confirm).toHaveText('Recover removal receipt');
+  await expect(confirm).toBeFocused();
+
+  await cancel.press('Enter');
+  await expect(review).toHaveCount(0);
+  await expect(opener).toHaveText('Recover removal receipt');
+  await expect(opener).toBeFocused();
+  await expect.poll(scrollTop).toBe(origin);
+  await page.keyboard.press('Enter');
+  await expect(confirm).toHaveText('Recover removal receipt');
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('[data-pack-removal-completed]')).toContainText('Removal completed');
+  await expect(page.locator('[data-recued-packs-row-install="installed-mail"]')).toBeFocused();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('packs.removal.apply'))).toBe(2);
 });
 
 test('Packs contains long removal disclosure and retains keyboard ownership', async ({ page }) => {

@@ -26,6 +26,7 @@
  */
 
 import {
+  SCHEDULE_REPEAT_CHOICES,
   workEntityNavSpec,
   type FormDefinition,
   type SourceDropdownOption,
@@ -61,8 +62,9 @@ export interface WorkEntityDialogProps {
    *  mode renders the Source label for `state.source_id` from this
    *  list as well; a missing entry surfaces the raw id. */
   sources: readonly SourceDropdownOption[];
-  /** Render contact refs and task/note project refs as name→id pickers (the host
-   *  must ATTACH them after render via `wireRefPicker`). Default false
+  /** Render contact refs and project refs in task, note, and project forms
+   *  as name→id pickers (the host must ATTACH them after render via
+   *  `wireRefPicker`). Default false
    *  — only the data route, which wires the pickers, opts in. */
   ref_picker?: boolean;
   /** Replace the editor's interactive layer with a local discard review. */
@@ -114,6 +116,8 @@ export const renderWorkEntityDialog = (props: WorkEntityDialogProps): string => 
       props.history_html, props.close_label, props.work_reader_inline);
   }
   const spec = workEntityNavSpec(props.kind);
+  const editorClass = props.kind === 'commitment' ? ' work-entity-commitment-editor'
+    : props.kind === 'project' ? ' work-entity-project-editor' : '';
   const title =
     props.state.mode === 'create'
       ? `New ${spec.singular_label}`
@@ -184,7 +188,7 @@ export const renderWorkEntityDialog = (props: WorkEntityDialogProps): string => 
     </section>`;
   const commitment = props.kind === 'commitment' && props.state.mode === 'edit' ? props.commitment_lifecycle : undefined;
   const commitmentHtml = commitment === undefined ? '' : `
-    <section aria-label="Commitment status">
+    <section class="work-entity-commitment-edit-status" aria-label="Commitment status">
       <p data-commitment-status role="status" tabindex="-1">${e(commitment.state)}</p>
       ${(commitment.can_fulfill ?? commitment.can_change) ? `<button type="button" data-action="fulfill-work-entity-commitment"${props.state.submitting ? ' disabled' : ''}>Mark fulfilled</button>` : ''}
       ${(commitment.can_cancel ?? commitment.can_change) ? `<button type="button" data-action="cancel-work-entity-commitment"${props.state.submitting ? ' disabled' : ''}>Cancel commitment</button>` : ''}
@@ -196,7 +200,7 @@ export const renderWorkEntityDialog = (props: WorkEntityDialogProps): string => 
       data-mode="${e(props.state.mode)}"
     >
       <div
-        class="work-entity-dialog"
+        class="work-entity-dialog${editorClass}"
         role="dialog"
         aria-modal="true"
         aria-labelledby="work-entity-dialog-title"
@@ -222,6 +226,7 @@ export const renderWorkEntityDialog = (props: WorkEntityDialogProps): string => 
             values: props.state.values,
             errors: props.state.errors,
             refPicker: props.ref_picker === true,
+            projectRefPicker: props.kind === 'project' && props.ref_picker === true,
           })}
           ${submitError}
           ${props.state.mode === 'edit' && props.history_html
@@ -273,7 +278,29 @@ const renderNoteForm = (props: WorkEntityDialogProps): string => {
 const renderTaskForm = (props: WorkEntityDialogProps): string => {
   const fields = props.definition.fields;
   const main = TASK_MAIN_FIELDS.flatMap(name => fields.filter(field => field.name === name));
-  const details = fields.filter(field => !TASK_MAIN_FIELDS.includes(field.name));
+  const details = fields.filter(field => !TASK_MAIN_FIELDS.includes(field.name) && field.name !== 'repeat_frequency' && field.name !== 'repeat_mode');
+  const frequency = props.state.values.repeat_frequency ?? 'none';
+  const repeatMode = props.state.values.repeat_mode ?? 'on_schedule';
+  const repeat = fields.some(field => field.name === 'repeat_frequency') ? `
+    <div class="work-entity-task-repeat-form">
+      <label>Repeat
+        <select class="form-renderer-select" aria-label="Repeat" data-form-field="repeat_frequency" data-form-type="enum">
+          <option value="none"${frequency === 'none' ? ' selected' : ''}>Does not repeat</option>
+          ${SCHEDULE_REPEAT_CHOICES.filter(([value]) => value === 'weekly' || value === 'monthly')
+            .map(([value, label]) => `<option value="${e(value)}"${value === frequency ? ' selected' : ''}>${e(label)}</option>`).join('')}
+        </select>
+      </label>
+      <div data-task-repeat-options${frequency === 'none' ? ' hidden' : ''}>
+        <label>Create the next task
+          <select class="form-renderer-select" aria-label="Create the next task" data-form-field="repeat_mode" data-form-type="enum">
+            <option value="on_schedule"${repeatMode === 'on_schedule' ? ' selected' : ''}>On schedule</option>
+            <option value="after_completion"${repeatMode === 'after_completion' ? ' selected' : ''}>After completion or skip</option>
+          </select>
+        </label>
+        <p class="work-entity-task-date-hint">The first due date sets the repeat day and time.</p>
+        <p class="work-entity-task-date-hint" data-task-repeat-monthly${frequency === 'monthly' ? '' : ' hidden'}>Months without the selected day are skipped.</p>
+      </div>
+    </div>` : '';
   // Keep every row in the same form scope. Collapsing details must preserve
   // their values, including source extensions and reference pickers, on Save.
   const detailsOpen = props.task_details_open === true || details.some(field => {
@@ -291,7 +318,9 @@ const renderTaskForm = (props: WorkEntityDialogProps): string => {
         hasDue: props.state.values.due_at != null && props.state.values.due_at !== '',
         disabled: props.state.submitting === true })}
       <p class="work-entity-task-date-hint">Today and Tomorrow keep an existing time. Times use your device’s time zone.</p>
+      ${props.task_view?.entity.repeat_series ? '<p class="work-entity-task-date-hint">Edits apply to this occurrence.</p>' : ''}
     </div>
+    ${repeat}
     ${details.some(field => !field.hidden) ? `<button type="button" class="work-entity-task-details-toggle"
       data-action="toggle-work-entity-task-details" aria-expanded="${detailsOpen}"${props.state.submitting ? ' disabled' : ''}>${detailsOpen ? 'Fewer details' : 'More details'}</button>` : ''}
     ${details.map(field => renderField(field.name === 'blocks_task' ? { ...field, label: 'Depends on' } : field, options)).join('')}

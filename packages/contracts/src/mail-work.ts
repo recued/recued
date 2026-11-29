@@ -7,6 +7,8 @@ export interface MailWorkReadRequest {
 }
 export interface MailWorkThread {
   slug: string;
+  /** Present when the server can verify this enrollment of the mailbox. */
+  mailbox_incarnation?: string;
   thread_id: string | null;
   seed_record_id: string;
   subject: string;
@@ -60,6 +62,10 @@ export interface MailWorkDetail {
   /** Stable Chat creation ID for this work, including work saved before Chat entry existed.
    * The ordinary chat.session.create RPC creates/resumes it on explicit entry. */
   chat_session_id: string;
+  /** True when that Chat is the conversation's own (`mail.work.thread_chat`, since `f5f5a2d8ed`): deleting the work
+   *  keeps it, and following the email again continues it. Absent for a separate investigation, for work saved
+   *  before Chats were linked to conversations, and from an older server. */
+  thread_chat?: boolean;
   needs_review: boolean;
   sources: MailWorkSource[];
   warnings: string[];
@@ -75,6 +81,60 @@ export interface MailWorkListResult {
   /** Confirms this server applied the exact email association filter. */
   matched_email?: MailWorkEmailRef;
 }
+/** The owner can select one of several saved investigations for the thread. */
+export interface MailWorkThreadChatRequest {
+  email: MailWorkEmailRef;
+  work_id?: string;
+}
+export type MailWorkThreadChatChoice = Pick<MailWorkSummary, 'id' | 'title' | 'status' | 'updated_at'>;
+export type MailWorkThreadChatResult =
+  | { state: 'ready'; chat_session_id: string; title: string; thread_id: string | null; has_messages?: boolean }
+  | { state: 'choose'; works: MailWorkThreadChatChoice[] };
+/** D-408 — whether an email's thread already has a Chat with history, read without linking one. */
+export interface MailWorkThreadChatStatusRequest { email: MailWorkEmailRef }
+export type MailWorkThreadChatStatus =
+  | { state: 'none' }
+  | { state: 'linked'; chat_session_id: string; has_messages: boolean };
+/** D-408 — the mail threads a Chat follows, for its header. A branch shows its original's. */
+export interface MailWorkChatThreadsRequest { session_id: string }
+export interface MailWorkChatThread {
+  slug: string;
+  thread_id: string | null;
+  subject: string;
+  /** The newest email of the thread, to open it from the Chat. */
+  latest: MailWorkEmailRef;
+  latest_from: string;
+  latest_received_at: number;
+  /** At most {@link MAIL_WORK_CHAT_THREAD_COUNT_MAX}; `message_count_more` says there are more. */
+  message_count: number;
+  message_count_more?: true;
+  /** Emails received after this Chat's last answer. Absent until the Chat has answered. */
+  new_since_answer?: number;
+  /** D-408 — the reply draft the owner handed to this Chat from the composer, at the revision they handed over. */
+  revising_draft?: MailWorkRevisingDraft;
+}
+/** D-408 — a saved reply draft handed to its thread's Chat: an answer written after `handed_at` (server time, epoch ms)
+ *  can revise that draft, while it is still at this revision (the owner has not changed it since). */
+export interface MailWorkRevisingDraft { draft_id: string; revision: number; handed_at: number }
+export interface MailWorkReviseDraftRequest {
+  email: MailWorkEmailRef;
+  draft_id: string;
+  revision: number;
+  /** As for `mail.work.thread_chat`, when the owner chose among several investigations. */
+  work_id?: string;
+}
+export interface MailWorkChatThreadsResult {
+  threads: MailWorkChatThread[];
+  /** The Chat is a branch: these are the threads its original Chat links. */
+  inherited?: true;
+  /** D-408 slice 8 — an answer prepared for each new reply; absent on a server without it. */
+  reply_prepare?: MailWorkReplyPrepareState;
+}
+/** D-408 slice 8 — whether a Chat prepares an answer when a new reply arrives in its linked email, and how many of
+ *  today's answers are used (`limit` a day). */
+export interface MailWorkReplyPrepareState { enabled: boolean; today: number; limit: number }
+export interface MailWorkReplyPrepareSetRequest { session_id: string; enabled: boolean }
+export const MAIL_WORK_CHAT_THREAD_COUNT_MAX = 200;
 export interface MailWorkCreateRequest {
   /** Stable across a retry, fresh for another matter in the same conversation. */
   request_id: string;

@@ -345,6 +345,12 @@ const SETUP_HINT_FILE_MESSAGES = 200;
 /** Direct + late-bound dependencies the chat composer needs. */
 export interface ComposeChatOrchestratorDeps {
   db: Database.Database;
+  resolveLinkedMailThreads?: import('../../chat-linked-mail.js').ResolveLinkedMailThreads;
+  /** D-408 — late-bound: the mail stack is composed after Chat. */
+  mailboxIncarnation?: import('../../chat-linked-mail.js').MailboxIncarnation;
+  /** D-408 — whether a mailbox can take a copy of a draft: the line under a reply draft on Telegram or Slack names
+   *  the mailbox only then. */
+  mailboxTakesDrafts?: (slug: string) => boolean;
   /** D-188 — the master "Pause server" flag. While paused (a lockdown, the owner's ruling of
    *  2026-11-08) no chat turn starts, every tool call is refused, and a plan cannot be
    *  approved (`chat-handler.ts`). Absent ⇒ never paused. */
@@ -1773,6 +1779,8 @@ export const composeChatOrchestrator = (
 
   const executionOrchestrator = withChatSessionBusy(createChatOrchestrator({
     chatStore,
+    ...(deps.resolveLinkedMailThreads ? { resolveLinkedMailThreads: deps.resolveLinkedMailThreads } : {}),
+    ...(deps.mailboxIncarnation ? { mailboxIncarnation: deps.mailboxIncarnation } : {}),
     recipeTitle: (recipe_ref) => recipeToolTitle(recipeStore, recipe_ref),
     recipeActsInBrowser: (recipe_ref) => recipeToolActsInBrowser(recipeStore, recipe_ref),
     revalidateProjectionRead: createProjectionVersionProbe({
@@ -2262,6 +2270,7 @@ export const composeChatOrchestrator = (
     // D-188 — no reply leaves for a messenger while the owner's pause holds.
     ...(deps.isServerPaused !== undefined ? { isPaused: deps.isServerPaused } : {}),
     ...(deps.publicBaseUrl !== undefined ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    ...(deps.mailboxTakesDrafts !== undefined ? { mailboxTakesDrafts: deps.mailboxTakesDrafts } : {}),
   });
   // D-188 — no chat turn starts while the owner's pause holds (a lockdown); it waits for Resume.
   const orchestrator = withQueuedChatTurns(executionOrchestrator, { db, store: chatStore, getKey: chatKeyProvider, broadcast, messengerBridge,

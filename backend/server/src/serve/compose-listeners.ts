@@ -70,10 +70,29 @@ import { closeMailSendOutcomeAsk, raiseMailSendOutcomeAsk } from '../mail-send-o
 import { createMailSendClaimStore } from '../storage/mail-send-claim-store.js';
 import { linkMailFactRuns, mailFactScreensRpcDeps } from '../mail-facts/screens-wiring.js';
 import { createMailWorkService, MAIL_WORK_MANIFEST } from '../mail-work-service.js';
+import { lastChatAnswerAt } from '../chat-linked-mail.js';
+import { createRecordChatService, createRecordChatStore } from '../record-chat-service.js';
+import { createMailFollowUpReplyPrepareRuntime, createMailFollowUpReplyPrepareStore, sendReplyPreparationTurn } from '../mail-follow-up-reply-prepare.js';
+import { createMailThreadReplyPrepareRuntime, createMailThreadReplyPrepareStore } from '../mail-thread-reply-prepare.js';
 import { createOwnerStorage } from '../owner-storage.js';
+import { buildStorageSurfaceLink, createDiskRoomNotifier } from '../storage/disk-room-notice.js';
+import { createCopiesPurge, restartUnderCollectionLock } from '../storage/copies-purge.js';
+import { createConversationsPurge } from '../storage/conversations-purge.js';
+import { createVisitsPurge } from '../storage/visits-purge.js';
+import { deleteChatSession } from '../chat-handler.js';
+import { createReceivedFilesPurge, type ReceivedFilesTarget } from '../storage/received-files-purge.js';
+import {
+  assetFileUses, createFileUsage, dishFileUses, downloadLinkFileUses, draftFileUses, linkFileUses, mailFactFileUses,
+  pausedRunFileUses, recipeTemplateFileUses, recordsFileUses, replyWatchSendFileUses, reviewedSendFileUses, suggestionFileUses,
+} from '../storage/file-usage.js';
 import { mailFactAiCallThrough } from '../mail-facts/ai-pass.js';
 import { wireRecipeMailTemplates } from '../mail-facts/recipe-templates-wiring.js';
 import { composeMessengerTurnIngest } from '../composition/bin/wire-messenger-turn.js';
+import { createChatReplyDraftSaver } from '../chat-reply-draft-save.js';
+import { parseMailDraftCreate, type StepMeta } from '@recued/contracts';
+import { getMailMessage } from '../collections/mail/message-read.js';
+import { getMailConversation } from '../collections/mail/conversation-read.js';
+import { handleMailList } from '../collections/mail/enroll.js';
 import { composeMessengerLiveControl } from '../composition/bin/wire-messenger-live-control.js';
 import { getMessengerNotificationRefresher } from '../composition/bin/wire-messenger-refresher.js';
 import { composeSessionGrantPasses } from '../composition/bin/wire-session-grant-passes.js';
@@ -150,7 +169,7 @@ import { heldDeadLetterStep, releaseUnkeptRun } from '../preflight-resumer.js';
 import { createHeldRunPass, sweepHeldApprovalRuns } from '../storage/approval-restart-continuation-store.js';
 import { assertRecordsNonOwnerRecipeExposure } from '../records/non-owner-exposure.js';
 import { readRootProjections, readRootProjectionsBatch, toTimelineRollup } from '../records/root-projection.js';
-import type { DishWebhookDoorChange, TimelineRollup } from '@recued/contracts';
+import type { BulkPackManifest, DishWebhookDoorChange, TimelineRollup } from '@recued/contracts';
 import type { ContactRpcDeps } from '../contact-handler.js';
 import { createReceptionInboxSubviewStore } from '../storage/reception-inbox-subview-store.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
@@ -165,6 +184,9 @@ import {
 } from '../ports/reception/form-pii.js';
 import { deriveReceptionPepperFromSubDek } from '../ports/reception/server-secret-pepper.js';
 import { openReceptionRecordBlob } from '../ports/reception/open-reception-record.js';
+import { openReceptionRecord } from '../reception-record-handler.js';
+import { deriveDropBlobPiiKeyFromSubDek } from '../ports/reception/drop-pii.js';
+import { composeReceptionVisitorRecords, openReceptionDrop } from '../reception-visitor-records.js';
 import { createReceptionAttachFileSeam } from '../ports/reception/projection/reception-attach-file.js';
 import { composeTelegramCallbackAck } from '../composition/bin/wire-telegram-callback-ack.js';
 import { composeSlackPressReply } from '../composition/bin/wire-slack-press-reply.js';
@@ -313,6 +335,8 @@ import {
 } from '../storage/chat-connection-mcp-store.js';
 import type { McpPackFirstMintDeps } from '../housekeeping/tasks/mcp-pack-first-mint.js';
 import { removePackOwnerRulings } from '../pack-inventory.js';
+import { curatedCatalogsFor, retireSupersededGeneratedPacks } from '../mcp-curated-pack.js';
+import { createConnectionCatalogBindingStore } from '../storage/connection-catalog-binding-store.js';
 import { mcpConnectionForPackSlug } from '@recued/ingredient-authoring';
 import { executeLLM } from '@recued/llm';
 import { createDayRecordReplacer, createHeldPlanAskAnswerer, createHeldWriteWithdrawal, createHoldExpiredReader } from '../chat-held-writes.js';
@@ -438,11 +462,14 @@ export interface ComposeListenersOptions {
     | 'eventBus'
     // D-403 — the gates' use, for the copies' sizes in the owner's storage view.
     | 'gateRegistry'
+    | 'diskRoom'
     // D-210 step 2a / A.8 slice 4c — the record read surface
     // (`reception.record.list`) reads ONE table now: bookings and intakes are
     // both `reception_form_submission` rows, so the booking-store ref that used
     // to sit beside this is gone.
     | 'intakeFormSubmissionStoreRef'
+    // 2026-11-28 — a drop's own record, for removing a turned-away request and for their export.
+    | 'dropBlobStoreRef'
     // D-210 slice 3 — the endpoint registry, read by the booking-mint seam for
     // the endpoint's owner-authored `display_name` (the booking's title; the
     // visitor-derived alternatives all carry their name / free text).
@@ -536,6 +563,9 @@ export interface ComposeListenersOptions {
     // `data.contact.engagements.list` pair-RPC (and the MCP read).
     | 'contactEngagementsResolveDepsRef'
     | 'chatDeps'
+    | 'bindLinkedMailThreads'
+    | 'bindMailboxIncarnation'
+    | 'bindMailboxTakesDrafts'
     | 'ownerDocumentSearch'
     // D-315 §6.1 — Draft with AI's call through the chat's privacy layer.
     | 'privateAiCall'
@@ -960,7 +990,35 @@ export const composeListeners = async (
   // without the orchestrator or connection store. Logged to the
   // console deliberately: the binding-gate refusal (a stranger
   // messaging the bot) is an operator-relevant security line.
+  // D-408 slice 7c — the enrolled owner's "Save" on Telegram or Slack keeps a Chat reply as a formal draft: through
+  // the kernel draft operations as a run from that chat (its switches and the pause apply), then in the mailbox.
+  // Each dependency is read when a Save arrives: the draft operations are wired after this composer runs.
+  const mailOf = (slug: string) => collection.collectionRegistry.get('mail', slug) as MailCollection | undefined;
+  const incarnationOf = (slug: string) => collection.mailStack?.instances?.getIncarnation?.('mail', slug) ?? null;
+  const replyDraftSaver = collection.mailStack ? createChatReplyDraftSaver({
+    readMessage: async (sessionId, messageId) => {
+      const page = await app.chatDeps?.store.listMessagePage(sessionId, 1, undefined, { around_message_id: messageId });
+      return page?.messages.find(message => message.id === messageId);
+    },
+    mail: {
+      get: input => getMailMessage({ getCollection: mailOf, listMailInstances: () => handleMailList(collection.mailStack!.enrollDeps),
+        getIncarnation: incarnationOf, ...(app.cacheBlobs ? { blobs: app.cacheBlobs } : {}),
+        isPaused: () => app.serverState?.isPaused() ?? false }, input),
+      conversation: async input => getMailConversation({ getCollection: mailOf, getIncarnation: incarnationOf }, input),
+    },
+    createDraft: async (input, source) => {
+      const drafts = execution.executeDeps.mailDraft;
+      if (!drafts) throw new Error('Saved drafts are unavailable on this server');
+      return await drafts('create', parseMailDraftCreate(input), { execution_source: source } as StepMeta) as { draft_id: string };
+    },
+    copyToMailbox: async (draftId, source) => {
+      const copy = execution.executeDeps.mailDraftSaveToMailbox;
+      if (!copy) throw new Error('This server cannot copy a draft into the mailbox');
+      return copy({ draft_id: draftId }, { execution_source: source } as StepMeta);
+    },
+  }) : undefined;
   const messengerTurnIngest = composeMessengerTurnIngest({
+    ...(replyDraftSaver ? { saveReplyDraft: replyDraftSaver } : {}),
     ...(app.chatOrchestratorRef ? { orchestrator: app.chatOrchestratorRef } : {}),
     ...(app.connectionStoreRef ? { connectionStore: app.connectionStoreRef } : {}),
     ...(app.keys ? { keys: app.keys } : {}),
@@ -2887,6 +2945,15 @@ export const composeListeners = async (
             packInstallDepsWithComposition.registry!.get(slug),
         }
       : {}),
+    // D-225 amendment (2026-11-27) — a curated pack bound to the connection
+    // supersedes its generated pack: no mint, no Save (`mcp-curated-pack.ts`).
+    ...(app.contractStoreRef
+      ? {
+          curatedCatalogsFor: (connectionName: string, generatedSlug: string) => curatedCatalogsFor(
+            createConnectionCatalogBindingStore(app.contractStoreRef!), connectionName, generatedSlug,
+          ),
+        }
+      : {}),
     // D-294 — where a generated pack's RE-review starts: the Access and audience it
     // holds now, read back as `packs.list` reads any other pack's.
     ...(packInstallDepsWithComposition?.contractStore && packInstallDepsWithComposition.localManifestStore
@@ -3860,6 +3927,10 @@ export const composeListeners = async (
   // an ask's answer (the resumer grants what a held write offered), so both are checked alike.
   const triggerPreapprovalGranter = createTriggerPreapprovalGranter({
     store: storage.triggerPreapprovalStore,
+    // D-409 ruling 13 — turning one off ends the session grants and rules its automation's runs carry, too.
+    ...(execution.contractDefinitionStore ? { definitions: execution.contractDefinitionStore } : {}),
+    // ... and the rule the learner made for them (D-409 slice 3).
+    chainRules: storage.chainRuleStore,
     recipeStore: execution.executeDeps.recipeStore,
     manifestOf: (slug) => execution.executorConfig.manifests.get(slug),
     ...(execution.executeDeps.contractScan
@@ -3906,6 +3977,165 @@ export const composeListeners = async (
             () => contractStore.scan('installed_pack', []), slug => execution.executorConfig.manifests.get(slug)) },
           triggers: eventTriggersBundle.triggersDeps, timers: rpc.autoRunDeps })),
     } : undefined;
+
+  // D-408 slice 8 — where a Chat's "prepare an answer when a reply arrives" is kept.
+  const mailThreadReplyPrepareStore = storage.db ? createMailThreadReplyPrepareStore(storage.db) : undefined;
+  const mailWorkService = storage.mailWorkStore && app.cacheBlobs ? createMailWorkService({
+    store: storage.mailWorkStore,
+    registry: collection.collectionRegistry,
+    mailboxAddress: slug => {
+      const address = (collection.collectionRegistry.get('mail', slug) as { accountEmail?: unknown } | undefined)?.accountEmail;
+      return typeof address === 'string' ? address : null;
+    },
+    ...(mailThreadReplyPrepareStore ? { replyPrepare: mailThreadReplyPrepareStore } : {}),
+    mailboxIncarnation: slug => collection.mailStack?.instances?.getIncarnation?.('mail', slug) ?? null,
+    body: record => materializeMailBody(record, app.cacheBlobs!),
+    ...(app.chatDeps ? { hasInvestigation: async sessionId => (await app.chatDeps!.store.listRecentConversational(sessionId, 1)).length > 0 } : {}),
+    // D-408 — a branch shows its original's threads; "new" counts mail after the Chat's last answer.
+    ...(app.chatDeps ? {
+      chatBranchOrigin: sessionId => app.chatDeps!.store.getSession(sessionId)?.branch_origin?.session_id,
+      chatLastAnswerAt: async sessionId => lastChatAnswerAt(await app.chatDeps!.store.listRecentConversational(sessionId, 20)),
+    } : {}),
+    ...(app.privateAiCall ? { ai: mailFactAiCallThrough(app.privateAiCall, MAIL_WORK_MANIFEST) } : {}),
+  }) : undefined;
+  if (mailWorkService) app.bindLinkedMailThreads?.(mailWorkService.linkedChatThreadReader);
+  // D-408 — a reply draft proposed in any Chat carries its mailbox's enrollment.
+  if (collection.mailStack) app.bindMailboxIncarnation?.(slug => collection.mailStack?.instances?.getIncarnation?.('mail', slug) ?? null);
+  // D-408 — the line under a reply draft names the mailbox only when its live collection can take Save's copy.
+  if (collection.mailStack) app.bindMailboxTakesDrafts?.(slug => collection.mailStack?.enrollDeps.draftCapable?.(slug) === true);
+  // D-408 slice 3 — one lasting Chat per contact, calendar event, project, booking or commitment.
+  const recordChatService = storage.db ? createRecordChatService({ store: createRecordChatStore(storage.db),
+    ...(app.chatDeps ? { hasMessages: async (sessionId: string) => (await app.chatDeps!.store.listRecentConversational(sessionId, 1)).length > 0 } : {}),
+    calendarIncarnation: slug => collection.calendarStack?.instances?.getIncarnation?.('calendar', slug) ?? null,
+  }) : undefined;
+  // D-408 slice 4 — a reply watch set to prepare replies runs one read-only turn in the thread's Chat (the owner's
+  // ruling: read and propose only), then alerts with a link to it. Same run conditions and quiet hours as the alerts.
+  const mailReplyPrepare = mailFollowUpService && mailWorkService && app.chatDeps && storage.db && storage.auditLog
+    && execution.notificationBlock && preapproval
+    ? createMailFollowUpReplyPrepareRuntime({ store: createMailFollowUpReplyPrepareStore(storage.db), service: mailFollowUpService,
+      auditLog: storage.auditLog, notifier: execution.notificationBlock,
+      canRun: () => mailFollowUpsRunning && (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
+      isQuiet: at => shouldSuppressForQuietHours({ policy: storage.quietHoursStore?.read() ?? defaultQuietHoursPolicy(), instant: at,
+        timeZone: resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
+      getPublicBaseUrl: () => storage.publicAddress.baseUrl('root'),
+      validateOwner: async watch => {
+        const stored = await storage.mailFollowUpStore!.get(watch.id);
+        if (!stored || stored.watch.revision !== watch.revision) throw new Error('The reply watch changed.');
+        const tokenId = stored.reply_preparation_owner_token_id ?? stored.owner_token_id;
+        const current = () => {
+          const token = preapproval.handlers.clientTokens.get(tokenId);
+          requirePreapprovalOwner({ client_kind: 'webclient', client_token_id: tokenId,
+            instance_id: token?.metadata?.instance_id } as import('../ws-server.js').WsClient, preapproval.handlers.clientTokens, storage.serverInstanceId);
+        };
+        current(); return current;
+      },
+      threadChat: async reply => {
+        const linked = await mailWorkService.threadChat({ email: { slug: reply.slug, record_id: reply.record_id } });
+        return linked.state === 'ready' ? { chat_session_id: linked.chat_session_id, title: linked.title } : null;
+      },
+      send: args => sendReplyPreparationTurn(app.chatDeps!, args),
+      answered: async (sessionId, turnId) => (await app.chatDeps!.store.listRecentConversational(sessionId, 10))
+        .some(message => message.role === 'assistant' && message.turn_id === turnId && message.content.trim().length > 0),
+    }) : undefined;
+  // D-408 slice 8 — a Chat set to prepare an answer when a reply arrives runs one read-only turn per burst of replies,
+  // a few a day, kept with the paired owner who turned it on; same run conditions and quiet hours as the alerts.
+  const mailThreadReplyPrepare = mailWorkService && mailThreadReplyPrepareStore && app.chatDeps && storage.auditLog
+    && execution.notificationBlock && preapproval
+    ? createMailThreadReplyPrepareRuntime({ store: mailThreadReplyPrepareStore,
+      newReplies: (sessionId, after) => mailWorkService.newRepliesForChat(sessionId, after),
+      validateOwner: tokenId => {
+        const current = () => {
+          const token = preapproval.handlers.clientTokens.get(tokenId);
+          requirePreapprovalOwner({ client_kind: 'webclient', client_token_id: tokenId,
+            instance_id: token?.metadata?.instance_id } as import('../ws-server.js').WsClient, preapproval.handlers.clientTokens, storage.serverInstanceId);
+        };
+        current(); return current;
+      },
+      title: sessionId => app.chatDeps!.store.getSession(sessionId)?.title,
+      send: args => sendReplyPreparationTurn(app.chatDeps!, args),
+      answered: async (sessionId, turnId) => (await app.chatDeps!.store.listRecentConversational(sessionId, 10))
+        .some(message => message.role === 'assistant' && message.turn_id === turnId && message.content.trim().length > 0),
+      auditLog: storage.auditLog, notifier: execution.notificationBlock,
+      canRun: () => mailFollowUpsRunning && (app.isVaultUnlocked?.() ?? !app.keys) && !(app.serverState?.isPaused() ?? false),
+      isQuiet: at => shouldSuppressForQuietHours({ policy: storage.quietHoursStore?.read() ?? defaultQuietHoursPolicy(), instant: at,
+        timeZone: resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone) }),
+      getPublicBaseUrl: () => storage.publicAddress.baseUrl('root'),
+    }) : undefined;
+
+  // D-403 — what takes space, by kind, and the purge the owner runs. Only with a database. One
+  // service: the owner's rpc reads it, and the disk notice names the kind that grew most from it.
+  const ownerStorage = storage.db ? createOwnerStorage({
+    db: storage.db,
+    records: storage.recordsStore,
+    packName: (owner) => bundledPackName(owner, rpc.packInstallDeps?.packDir),
+    gates: () => storage.gateRegistry?.all().map((gate) => { const info = gate.info(); return { surface: info.surface, used: info.used }; }) ?? [],
+    disk: () => storage.diskRoom.read(),
+    // A Records kind's own `date` goes by the owner's calendar day.
+    timeZone: () => resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+    // D-403 slice 5 — conversations last active before a date, each through the owner's own delete.
+    conversations: createConversationsPurge({ db: storage.db,
+      deleteConversation: () => (app.chatDeps ? (id: string) => deleteChatSession(app.chatDeps!, id, { audit: false }) : undefined) }),
+    // Webhook deliveries past their replay protection, and the visits to the public pages and links.
+    webhooks: () => app.webhookDeliveryStoreRef,
+    visits: createVisitsPurge(storage.db),
+    // D-403 slice 4 — a mailbox's or a calendar's copies from before a date, and its sync start date moved there.
+    copies: createCopiesPurge({ db: storage.db, registry: collection.collectionRegistry,
+      ...(app.cacheBlobs ? { blobs: app.cacheBlobs } : {}),
+      // Moving a start date back: under the collection's own lock, the writes, then its stack's own
+      // stop and start, so the next listing lists the window again.
+      restart: restartUnderCollectionLock((platform) => (platform === 'mail' ? collection.mailStack?.enrollDeps : collection.calendarStack?.enrollDeps),
+        (message) => console.warn(`[storage] ${message}`)) }),
+    // Received files whose original stays elsewhere and that nothing uses (`fileUsage`, below). Both
+    // are looked up as a purge runs, not here: nothing at composition may ask the registry.
+    receivedFiles: createReceivedFilesPurge({ db: storage.db,
+      files: () => collection.collectionRegistry.get('file', 'received') as ReceivedFilesTarget | undefined,
+      usage: () => fileUsage, ...(app.cacheBlobs ? { blobs: app.cacheBlobs } : {}) }),
+    ...(storage.auditLog ? { auditLog: storage.auditLog } : {}),
+  }) : undefined;
+
+  // D-403 — one check of everything besides a conversation that uses a received file
+  // (`storage/file-usage.ts`): Data → Files names each use before a delete, and refuses one while a
+  // send or a run still needs the file.
+  const recipeNameOf = (id: string): string | undefined => {
+    const name = (storage.recipeStore.get(id) as { metadata?: { name?: unknown } } | null)?.metadata?.name;
+    return typeof name === 'string' && name ? name : undefined;
+  };
+  const fileUsage = storage.db ? createFileUsage({
+    // Looked up as a file is checked, not here: nothing at composition may ask the registry.
+    rootId: (id) => (collection.collectionRegistry.get('file', 'received') as
+      import('../collections/file/inbound-file-collection.js').InboundFileCollection | undefined)?.attachmentLifecycle?.rootId(id) ?? id,
+    log: (message, err) => console.warn(`[storage] ${message}`, err instanceof Error ? err.message : String(err)),
+    sources: [
+      ...(dishDeps ? [dishFileUses({ dishes: dishDeps.store, ...(dishDeps.groupStore ? { groups: dishDeps.groupStore } : {}),
+        recipeName: recipeNameOf })] : []),
+      draftFileUses({ db: storage.db, ownerId: storage.serverInstanceId,
+        get: (draft_id) => storage.preapprovalStorage.drafts.get({ draft_id },
+          { owner_id: storage.serverInstanceId, contract_id: null, validate: () => {} }),
+        log: (message, err) => console.warn(`[storage] ${message}`, err instanceof Error ? err.message : String(err)) }),
+      ...(storage.mailFollowUpSendStore ? [replyWatchSendFileUses({ activeIds: () => storage.mailFollowUpSendStore!.activeIds(),
+        get: (id) => storage.mailFollowUpSendStore!.get(id) })] : []),
+      reviewedSendFileUses({ db: storage.db }),
+      mailFactFileUses({ db: storage.db }),
+      linkFileUses({ db: storage.db,
+        contactName: (email) => app.contactStoreRef?.get(email)?.name ?? undefined,
+        entityTitle: (kind, id) => {
+          const work = storage.workEntityStoreRef;
+          const entity = !work ? null : kind === 'task' ? work.readTask(id) : kind === 'project' ? work.readProject(id)
+            : kind === 'note' ? work.readNote(id) : kind === 'commitment' ? work.readCommitment(id)
+              : kind === 'booking' ? work.readBooking(id) : kind === 'asset' ? work.readAsset(id) : null;
+          const title = (entity as { title?: unknown; name?: unknown } | null)?.title ?? (entity as { name?: unknown } | null)?.name;
+          return typeof title === 'string' && title ? title : undefined;
+        } }),
+      ...(storage.workEntityStoreRef ? [assetFileUses({ listAssets: (query) => storage.workEntityStoreRef!.listAssets(query) })] : []),
+      suggestionFileUses({ listProposed: (query) => createProactiveProposalStore(storage.db!).list({ state: 'proposed', ...query }) }),
+      recordsFileUses({ db: storage.db, packName: (owner) => bundledPackName(owner, rpc.packInstallDeps?.packDir) }),
+      recipeTemplateFileUses({ ids: () => storage.recipeStore.ids(), get: (id) => storage.recipeStore.get(id) }),
+      downloadLinkFileUses({ db: storage.db }),
+      ...(execution.executeDeps.gatedActionStore && execution.executeDeps.checkpointStore
+        ? [pausedRunFileUses({ gated: execution.executeDeps.gatedActionStore, checkpoints: execution.executeDeps.checkpointStore,
+          recipeName: recipeNameOf })] : []),
+    ],
+  }) : undefined;
 
   const serverHandlerSet = createServerHandlerSet({
     ...(recipeRegressionDeps ? { recipeRegressionDeps } : {}),
@@ -4410,7 +4640,8 @@ export const composeListeners = async (
             nameChainCall: (signature) => chainCallName(signature, (slug) => execution.executorConfig.manifests.get(slug)),
             // ... and the values it names as its approval card does, on the owner's clock.
             labelChainCall: (signature) => chainCallPinLabels(signature, app.internalRegistryRef,
-              resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone)),
+              resolveServerTimeZone(storage.serverTimeZoneStore?.read(), Intl.DateTimeFormat().resolvedOptions().timeZone),
+              execution.executeDeps.listSendCapableMailboxes),
             // D-335 slice F — passes for Browser Toolkit writes.
             browserPasses: storage.browserPassStore,
             // D-341 slices B1/B2 — triggers' standing pre-approvals, through the granter the
@@ -4726,6 +4957,21 @@ export const composeListeners = async (
             ...(execution.reconcileConnectionProfile
               ? { reconcileConnectionProfile: execution.reconcileConnectionProfile }
               : {}),
+            // D-225 amendment (2026-11-27) — installing a curated pack on an MCP
+            // connection retires the generated pack it already has, keeping the
+            // connection: `teardownGeneratedPack` uninstalls through deps that omit
+            // the connection-removal hook.
+            ...(app.connectionStoreRef && connectionGeneratedPackDeps.teardownGeneratedPack
+              && packInstallDepsWithComposition.registry
+              ? {
+                  retireSupersededGeneratedPacks: (manifest: BulkPackManifest, chosenConnection: string | undefined) =>
+                    retireSupersededGeneratedPacks(manifest, chosenConnection, {
+                      isMcpConnection: (name) => app.connectionStoreRef!.get('mcp', name) !== null,
+                      hasInstalledPack: (slug) => packInstallDepsWithComposition.registry!.get(slug) !== null,
+                      teardown: connectionGeneratedPackDeps.teardownGeneratedPack!,
+                    }),
+                }
+              : {}),
             // D-192 — register/unregister pack-declared work-entity Sources for the
             // bound connection the moment the binding commits / drops (enroll-before-
             // install; mirrors reconcileConnectionProfile).
@@ -4810,6 +5056,13 @@ export const composeListeners = async (
                       })),
                     );
                     if (found === null) return null;
+                    // D-225 amendment — the connection still serves a curated
+                    // pack, so removing this generated pack leaves it in place.
+                    if (app.contractStoreRef && curatedCatalogsFor(
+                      createConnectionCatalogBindingStore(app.contractStoreRef), found.name, packSlug,
+                    ).length > 0) {
+                      return null;
+                    }
                     await handleConnectionDelete(
                       { store },
                       { name: found.name, kind: 'mcp' } as Parameters<
@@ -4975,6 +5228,7 @@ export const composeListeners = async (
       ? {
           workEntitySourceDeps: {
             resolver: createWorkEntityResolver(storage.workEntityStoreRef),
+            taskRepeatAvailable: collection.workEntityDispatchers !== undefined,
           },
         }
       : {}),
@@ -5091,20 +5345,9 @@ export const composeListeners = async (
       packName: (owner) => bundledPackName(owner, rpc.packInstallDeps?.packDir),
     },
     // D-403 — what takes space, by kind, and the purge the owner runs. Only with a database.
-    ...(storage.db ? { ownerStorageRpcDeps: { storage: createOwnerStorage({
-      db: storage.db,
-      records: storage.recordsStore,
-      packName: (owner) => bundledPackName(owner, rpc.packInstallDeps?.packDir),
-      gates: () => storage.gateRegistry?.all().map((gate) => { const info = gate.info(); return { surface: info.surface, used: info.used }; }) ?? [],
-      ...(storage.auditLog ? { auditLog: storage.auditLog } : {}),
-    }) } } : {}),
-    ...(storage.mailWorkStore && app.cacheBlobs ? { mailWorkService: createMailWorkService({
-      store: storage.mailWorkStore,
-      registry: collection.collectionRegistry,
-      body: record => materializeMailBody(record, app.cacheBlobs!),
-      ...(app.chatDeps ? { hasInvestigation: async sessionId => (await app.chatDeps!.store.listRecentConversational(sessionId, 1)).length > 0 } : {}),
-      ...(app.privateAiCall ? { ai: mailFactAiCallThrough(app.privateAiCall, MAIL_WORK_MANIFEST) } : {}),
-    }) } : {}),
+    ...(ownerStorage ? { ownerStorageRpcDeps: { storage: ownerStorage } } : {}),
+    ...(mailWorkService ? { mailWorkService } : {}),
+    ...(recordChatService ? { recordChatService } : {}),
     ...(mailFollowUpService && preapproval ? { mailFollowUpDeps: { service: mailFollowUpService, send: mailFollowUpSend,
       authorize: (client: import('../ws-server.js').WsClient) => requirePreapprovalOwner(client, preapproval.handlers.clientTokens, storage.serverInstanceId).origin.credential_id! } } : {}),
     savedDataViewStore,
@@ -5189,6 +5432,7 @@ export const composeListeners = async (
     // rather than half-reading. Owner-trusted (registered-client boundary in the
     // handler) — the contract/egress gate is only for the AI/recipe channels.
     fileReadRpcDeps: {
+      ...(fileUsage ? { fileUsage } : {}),
       conversions: {
         readers: () => {
           const config = execution.executeDeps.executorConfig;
@@ -5260,7 +5504,45 @@ export const composeListeners = async (
     // bundle (gate handles unwired) → the slice drops + `reception.inbox.*`
     // returns `not_configured`.
     ...(receptionInboxBundle
-      ? { receptionInboxDeps: receptionInboxBundle.receptionInboxDeps }
+      ? {
+          receptionInboxDeps: {
+            ...receptionInboxBundle.receptionInboxDeps,
+            // D-173 D10 (2026-11-28) — the export of turned-away requests opens each one as
+            // `reception.record.open` does, with the reception key; without it, each is listed bare.
+            ...(storage.intakeFormSubmissionStoreRef && app.keys
+              ? {
+                  openRecord: (record_id: string) => openReceptionRecord({
+                    find: (id: string) => storage.intakeFormSubmissionStoreRef!.findById(id),
+                    open: (row: Parameters<typeof openReceptionRecordBlob>[0]['row']) =>
+                      openReceptionRecordBlob({
+                        key: deriveFormSubmissionPiiKeyFromSubDek(app.keys!.getSubDEK('reception')),
+                        row,
+                      }),
+                    formName: receptionFormName,
+                  }, record_id),
+                }
+              : {}),
+            // 2026-11-28 — the export opens a drop too: what the visitor sent with the file, and the file's name.
+            ...(storage.dropBlobStoreRef && app.keys
+              ? {
+                  openDrop: (record_id: string) => openReceptionDrop({
+                    find: (id: string) => storage.dropBlobStoreRef!.findById(id),
+                    key: () => deriveDropBlobPiiKeyFromSubDek(app.keys!.getSubDEK('reception')),
+                  }, record_id),
+                }
+              : {}),
+            // 2026-11-28 — Remove (`reception.inbox.remove`): what the visitor sent behind a request. A drop's
+            // file in Data → Files is named, never deleted here.
+            ...(storage.intakeFormSubmissionStoreRef || storage.dropBlobStoreRef
+              ? {
+                  visitorRecords: composeReceptionVisitorRecords({
+                    ...(storage.intakeFormSubmissionStoreRef ? { submissions: storage.intakeFormSubmissionStoreRef } : {}),
+                    ...(storage.dropBlobStoreRef ? { drops: storage.dropBlobStoreRef } : {}),
+                  }),
+                }
+              : {}),
+          },
+        }
       : {}),
     // D-210 step 2a — the reception RECORD read surface. Gated on EITHER store: the handler
     // answers with the kind it has, because a missing booking store must not hide the
@@ -5864,12 +6146,40 @@ export const composeListeners = async (
   mailFollowUpRuntime?.start();
   mailFollowUpAlerts?.start();
   mailReplyAlerts?.start();
+  mailReplyPrepare?.start();
+  mailThreadReplyPrepare?.start();
   savedDataViewAlerts?.start();
   customerWatches?.start();
   authenticationAlerts?.start();
   promptScheduleAlerts?.start();
   promptScheduleDone?.start();
   emailCloseDay?.start();
+  const tickTaskRepeats = (): void => {
+    if (!taskRepeatTimer || (lifecycle && lifecycle.machine.state !== 'running')) return;
+    if (!(app.isVaultUnlocked?.() ?? !app.keys) || app.serverState?.isPaused()) return;
+    try { collection.workEntityDispatchers?.taskRepeatTick(); }
+    catch (error) { console.error('[task-repeat] Could not create the next occurrence', error); }
+  };
+  // D-403 — the disk is looked at each minute, and the owner told when it runs low, fills (new mail
+  // and calendar copies then wait for room; nothing is deleted) or has room again, with the kind
+  // that grew most and a link to Storage.
+  const stopDiskNotices = execution.notificationBlock
+    ? createDiskRoomNotifier({
+        monitor: storage.diskRoom,
+        notify: (message) => execution.notificationBlock!.notify(message),
+        growing: () => ownerStorage?.read().growing,
+        link: () => buildStorageSurfaceLink(storage.publicAddress.baseUrl('root')),
+        log: (message, error) => console.warn(`[storage] ${message}`, error),
+      })
+    : undefined;
+  storage.diskRoom.start();
+  let taskRepeatTimer = collection.workEntityDispatchers ? setInterval(tickTaskRepeats, 30_000) : undefined;
+  taskRepeatTimer?.unref();
+  const stopTaskRepeats = (): void => {
+    clearInterval(taskRepeatTimer);
+    taskRepeatTimer = undefined;
+  };
+  tickTaskRepeats();
 
   // ⛔ What would otherwise START work during a restart is told to stop the
   // moment the server begins stopping, before any drain step waits on anything:
@@ -5912,9 +6222,11 @@ export const composeListeners = async (
 
   const turnQueue = app.chatOrchestratorRef?.turnQueue;
   const answers = execution.notificationBlock;
-  if (lifecycle && (turnQueue || answers || promptScheduleAlerts || promptScheduleDone)) {
+  if (lifecycle && (turnQueue || answers || promptScheduleAlerts || promptScheduleDone || taskRepeatTimer)) {
     lifecycle.machine.onStateChange((_prev, next) => {
+      if (next === 'running') tickTaskRepeats();
       if (next !== 'draining') return;
+      stopTaskRepeats();
       turnQueue?.close();
       answers?.beginStopping();
       void promptScheduleAlerts?.stop();
@@ -5937,10 +6249,15 @@ export const composeListeners = async (
     // slow or failed sibling. Database teardown happens later in lifecycle;
     // report failures only after every network/background branch has drained.
     mailFollowUpsRunning = false;
+    stopTaskRepeats();
+    storage.diskRoom.stop();
+    stopDiskNotices?.();
     customerWatches?.stop();
     const drains = [
       ...(mailFollowUpAlerts ? [begin(() => mailFollowUpAlerts.stop())] : []),
       ...(mailReplyAlerts ? [begin(() => mailReplyAlerts.stop())] : []),
+      ...(mailReplyPrepare ? [begin(() => mailReplyPrepare.stop())] : []),
+      ...(mailThreadReplyPrepare ? [begin(() => mailThreadReplyPrepare.stop())] : []),
       ...(mailFollowUpRuntime ? [begin(() => mailFollowUpRuntime.stop())] : []),
       ...(savedDataViewAlerts ? [begin(() => savedDataViewAlerts.stop())] : []),
       ...(authenticationAlerts ? [begin(() => authenticationAlerts.stop())] : []),

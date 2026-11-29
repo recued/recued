@@ -4,18 +4,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { RpcError, type ChatMessageAttachment, type FileLifecycleMutation, type FileLifecyclePreview, type FileUsage,
-  type FileAttachmentSelection, type FileAttachmentListRequest, type FileAttachmentListResult, type ConversationFileListRequest } from '@recued/contracts';
+  type FileAttachmentSelection, type FileAttachmentListRequest, type FileAttachmentListResult, type ConversationFileListRequest,
+  type FileLibraryVersionHistory, type FileOlderVersionScope } from '@recued/contracts';
 import type { DataFileRecord } from '../collections/file/inbound-file-collection.js';
 import { listConversationFiles } from './conversation-files.js';
 import { quoteSqliteIdent } from './collection-blob-refs.js';
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
+const deleteScopeKey = (scope: FileOlderVersionScope): string[] =>
+  scope.kind === 'older' ? ['older'] : ['version', scope.version_id];
 const processStarted = Date.now() - Math.round(process.uptime() * 1000);
 const exists = (db: Database.Database, table: string): boolean => !!db.prepare(
   "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
 interface VersionRow {
   version_id: string; source_id: string; blob_hash: string | null; content_hash: string;
   record_json: string; state: 'retained' | 'deleted' | 'missing'; legacy: number; scan_status: string;
+  library_saved: number;
 }
 interface LibraryRow {
   record_id: string; received_at: number; modified_at: number; hot_fields: string;
@@ -26,6 +30,11 @@ const libraryRecord = (row: LibraryRow | undefined): DataFileRecord | undefined 
   return { ...row, hot_fields: JSON.parse(row.hot_fields), blob_hash: row.blob_hash,
     storage_ref: { kind: 'cas', blob_hash: row.blob_hash } };
 };
+/** A rename can yield a second exact Chat attachment of the same revision. */
+export const fileLibraryVersionKey = (root: string, file: DataFileRecord): string =>
+  file.hot_fields.library_version_key ?? hash(JSON.stringify([
+    root, file.received_at, file.hot_fields.content_hash, file.hot_fields.mime_type, file.size_bytes,
+  ]));
 interface PreparedFile {
   attachment: ChatMessageAttachment; version: VersionRow;
   /** Original library row identity, rechecked after asynchronous encryption. */
@@ -34,14 +43,18 @@ interface PreparedFile {
 }
 export interface PreparedAttachments { files: PreparedFile[]; error?: Error }
 /** Internal acknowledgement marker: replay must not cascade into a newer upload. */
-export type FileLifecycleResult = FileLifecyclePreview & { replayed?: boolean };
+export type FileLifecycleResult = FileLifecyclePreview & {
+  replayed?: boolean;
+  affected_attachments?: Array<{ session_id: string; version_id: string }>;
+};
 
 export const createFileAttachmentLifecycle = (db: Database.Database) => {
   db.exec(`
     CREATE TABLE IF NOT EXISTS file_attachment_sources (slug TEXT PRIMARY KEY, table_name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS collection_file_attachment_versions (
       version_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, blob_hash TEXT, content_hash TEXT NOT NULL,
-      record_json TEXT NOT NULL, state TEXT NOT NULL, legacy INTEGER NOT NULL DEFAULT 0, scan_status TEXT NOT NULL
+      record_json TEXT NOT NULL, state TEXT NOT NULL, legacy INTEGER NOT NULL DEFAULT 0, scan_status TEXT NOT NULL,
+      library_saved INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS file_attachment_version_source ON collection_file_attachment_versions(source_id);
     CREATE INDEX IF NOT EXISTS file_attachment_version_blob ON collection_file_attachment_versions(blob_hash);
@@ -54,15 +67,24 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
     CREATE INDEX IF NOT EXISTS file_attachment_binding_session ON file_attachment_bindings(session_id);
     CREATE TABLE IF NOT EXISTS collection_file_attachment_leases (
       token TEXT PRIMARY KEY, source_id TEXT NOT NULL, blob_hash TEXT NOT NULL,
-      pid INTEGER NOT NULL, started_at INTEGER NOT NULL
+      pid INTEGER NOT NULL, started_at INTEGER NOT NULL, version_key TEXT
     );
     CREATE TABLE IF NOT EXISTS file_attachment_delete_permits (source_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS file_lifecycle_receipts (request_id TEXT PRIMARY KEY, result TEXT NOT NULL);
-    CREATE TRIGGER IF NOT EXISTS file_attachment_release AFTER DELETE ON file_attachment_bindings BEGIN
-      DELETE FROM collection_file_attachment_versions WHERE version_id = OLD.version_id
-        AND NOT EXISTS (SELECT 1 FROM file_attachment_bindings WHERE version_id = OLD.version_id);
-    END;
   `);
+  db.transaction(() => {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('collection_file_attachment_versions') WHERE name='library_saved'").get()) {
+      db.exec(`ALTER TABLE collection_file_attachment_versions ADD COLUMN library_saved INTEGER NOT NULL DEFAULT 0;
+        DROP TRIGGER IF EXISTS file_attachment_release;`);
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('collection_file_attachment_leases') WHERE name='version_key'").get()) {
+      db.exec('ALTER TABLE collection_file_attachment_leases ADD COLUMN version_key TEXT');
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS file_attachment_release AFTER DELETE ON file_attachment_bindings BEGIN
+      DELETE FROM collection_file_attachment_versions WHERE version_id = OLD.version_id AND library_saved = 0
+        AND NOT EXISTS (SELECT 1 FROM file_attachment_bindings WHERE version_id = OLD.version_id);
+    END;`);
+  }).immediate();
   if (exists(db, 'chat_messages')) db.exec(`CREATE TRIGGER IF NOT EXISTS chat_attachment_release
     AFTER DELETE ON chat_messages BEGIN DELETE FROM file_attachment_bindings WHERE kind='message' AND owner_id=OLD.message_id; END;`);
   if (exists(db, 'chat_sessions')) db.exec(`CREATE TRIGGER IF NOT EXISTS chat_attachment_session_release
@@ -80,6 +102,15 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
     return libraryRecord(db.prepare(`SELECT * FROM ${quoteSqliteIdent(table)} WHERE record_id=?`).get(id) as LibraryRow | undefined);
   };
   const rootId = (id: string): string => version(id)?.source_id ?? id;
+  const versionsFor = (root: string): VersionRow[] => db.prepare(
+    'SELECT * FROM collection_file_attachment_versions WHERE source_id=? ORDER BY version_id',
+  ).all(root) as VersionRow[];
+  const snapshotRecord = (row: VersionRow): DataFileRecord => {
+    const record = JSON.parse(row.record_json) as DataFileRecord;
+    return { ...record, hot_fields: { ...record.hot_fields, scan_status: row.scan_status as DataFileRecord['hot_fields']['scan_status'] } };
+  };
+  const versionKey = (row: VersionRow): string => fileLibraryVersionKey(row.source_id, snapshotRecord(row));
+  const libraryRevision = (file: DataFileRecord): string => hash(JSON.stringify(file));
   const selectionFor = (record: DataFileRecord): FileAttachmentSelection => {
     const hot = record.hot_fields;
     if (record.storage_ref.kind !== 'cas' || record.storage_ref.blob_hash !== hot.content_hash) {
@@ -87,7 +118,8 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
     }
     return { file_id: record.record_id, media_class: hot.media_class, filename: hot.filename,
       mime_type: hot.mime_type, size: hot.size,
-      selection_revision: hash(JSON.stringify([record.record_id, record.received_at, hot.content_hash, hot.filename, hot.mime_type, hot.size])) };
+      selection_revision: hash(JSON.stringify([record.record_id, record.received_at, hot.content_hash, hot.filename, hot.mime_type, hot.size,
+        ...(hot.library_version_key ? [hot.library_version_key] : [])])) };
   };
   const selection = (id: string): FileAttachmentSelection => {
     const record = version(id) ? getVersion(id) : library(id);
@@ -150,7 +182,8 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
     const hot = snapshot.hot_fields;
     if (attachment.content_hash !== undefined && attachment.content_hash !== hot.content_hash) throw new RpcError('bad_request', 'The output file changed before delivery.', 409);
     if (record && (record.storage_ref.kind !== 'cas' || hot.content_hash !== record.storage_ref.blob_hash)) throw new RpcError('bad_request', 'Attachment content identity is inconsistent.', 409);
-    const identity = JSON.stringify([attachment.file_id, snapshot.received_at, hot.content_hash, hot.filename, hot.mime_type, hot.size]);
+    const identity = JSON.stringify([attachment.file_id, snapshot.received_at, hot.content_hash, hot.filename, hot.mime_type, hot.size,
+      ...(hot.library_version_key ? [hot.library_version_key] : [])]);
     const version_id = `file:${hash(`attachment-version:${identity}`).slice(0, 32)}`;
     const prior = version(version_id);
     if (prior?.state === 'deleted' && !legacy) throw new RpcError('file_not_found', 'The attached version was permanently deleted.', 409);
@@ -158,7 +191,7 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
       ...(record ? { expected: JSON.stringify(record) } : {}),
       version: prior ?? { version_id, source_id: attachment.file_id, blob_hash: record?.storage_ref.kind === 'cas' ? record.storage_ref.blob_hash : null,
         content_hash: hot.content_hash, record_json: JSON.stringify({ ...snapshot, record_id: version_id }),
-        state: record ? 'retained' : 'missing', legacy: legacy ? 1 : 0, scan_status: hot.scan_status } };
+        state: record ? 'retained' : 'missing', legacy: legacy ? 1 : 0, scan_status: hot.scan_status, library_saved: 0 } };
   };
   const prepare = (attachments: readonly ChatMessageAttachment[], legacy = false): PreparedAttachments => {
     if (!configured()) return attachments.some(file => file.selection_revision !== undefined)
@@ -184,8 +217,7 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
   };
   const getVersion = (id: string): DataFileRecord | null => {
     const v = version(id); if (!v || v.state !== 'retained' || !v.blob_hash) return null;
-    const record = JSON.parse(v.record_json) as DataFileRecord;
-    return { ...record, hot_fields: { ...record.hot_fields, scan_status: v.scan_status as DataFileRecord['hot_fields']['scan_status'] } };
+    return snapshotRecord(v);
   };
   const describe = (attachment: ChatMessageAttachment): ChatMessageAttachment => {
     const v = version(attachment.file_id); if (!v) return attachment;
@@ -225,18 +257,20 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
     const file = getVersion(id) ?? library(id);
     if (!file || file.storage_ref.kind !== 'cas') throw new RpcError('file_not_found', 'Retained file unavailable.', 404);
     if (expectedHash && file.storage_ref.blob_hash !== expectedHash) throw new RpcError('bad_request', 'File changed before the read. Try again.', 409);
-    return leaseBlob(rootId(id), file.storage_ref.blob_hash);
+    const root = rootId(id);
+    return leaseBlob(root, file.storage_ref.blob_hash, fileLibraryVersionKey(root, file));
   }).immediate();
   /** Protect bytes being imported before their library row is published. */
-  const leaseBlob = (sourceId: string, blobHash: string): (() => void) => {
+  const leaseBlob = (sourceId: string, blobHash: string, versionKey?: string): (() => void) => {
     const token = randomUUID();
-    db.prepare('INSERT INTO collection_file_attachment_leases VALUES (?,?,?,?,?)')
-      .run(token, sourceId, blobHash, process.pid, Math.round(processStarted));
+    db.prepare('INSERT INTO collection_file_attachment_leases (token,source_id,blob_hash,pid,started_at,version_key) VALUES (?,?,?,?,?,?)')
+      .run(token, sourceId, blobHash, process.pid, Math.round(processStarted), versionKey ?? null);
     return () => { if (db.open) db.prepare('DELETE FROM collection_file_attachment_leases WHERE token=?').run(token); };
   };
-  const usages = (source: string): FileUsage[] => {
+  const usages = (source: string, ids: string | null = null): FileUsage[] => {
     const bindings = db.prepare(`SELECT b.* FROM file_attachment_bindings b JOIN collection_file_attachment_versions v
-      ON v.version_id=b.version_id WHERE v.source_id=? ORDER BY b.session_id,b.kind,b.owner_id,b.version_id`).all(source) as
+      ON v.version_id=b.version_id WHERE v.source_id=? AND (? IS NULL OR v.version_id IN (SELECT value FROM json_each(?)))
+      ORDER BY b.session_id,b.kind,b.owner_id,b.version_id`).all(source, ids, ids) as
       Array<{ kind: string; owner_id: string; session_id: string }>;
     const seen = new Set<string>(); const result: FileUsage[] = [];
     for (const b of bindings) {
@@ -253,33 +287,118 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
     }
     return result;
   };
-  const preview = (id: string): FileLifecyclePreview => {
-    migrateMessages(); reapLeases();
+  const ensureHistoryIndexed = (): void => {
+    migrateMessages();
     if (exists(db, 'chat_turn_queue') && (db.prepare('PRAGMA table_info(chat_turn_queue)').all() as Array<{ name: string }>).some(c => c.name === 'attachments_indexed')
       && db.prepare('SELECT 1 FROM chat_turn_queue WHERE attachments_indexed=0 LIMIT 1').get()) {
       throw new RpcError('not_configured', 'Attachment history is still being indexed. Unlock the vault and try again shortly.', 503);
     }
+  };
+  const retained = (row: VersionRow): boolean => row.state === 'retained' && !!row.blob_hash;
+  const olderRows = (current: DataFileRecord, versions: VersionRow[]): VersionRow[] => {
+    const key = fileLibraryVersionKey(current.record_id, current);
+    return versions.filter(row => retained(row) && versionKey(row) !== key);
+  };
+  const scopedRows = (current: DataFileRecord | undefined, versions: VersionRow[], scope?: FileOlderVersionScope): VersionRow[] => {
+    if (!scope) return versions.filter(retained);
+    if (!current) throw new RpcError('file_not_found', 'The library file is unavailable.', 404);
+    const older = olderRows(current, versions);
+    const chosen = scope.kind === 'version' ? older.find(row => row.version_id === scope.version_id) : undefined;
+    const rows = scope.kind === 'older' ? older : chosen ? older.filter(row => versionKey(row) === versionKey(chosen)) : [];
+    if (!rows.length) throw new RpcError('resource_changed', 'The older versions changed. Review the file again.', 409);
+    return rows;
+  };
+  const history = (current: DataFileRecord, versions: VersionRow[]): FileLibraryVersionHistory => {
+    const older = olderRows(current, versions).map(row => ({ row, record: snapshotRecord(row), key: versionKey(row) }));
+    older.sort((a, b) => b.row.library_saved - a.row.library_saved || b.record.modified_at - a.record.modified_at);
+    const grouped = new Map<string, FileLibraryVersionHistory['older'][number]>();
+    for (const { row, record, key } of older) {
+      if (!grouped.has(key)) grouped.set(key, { ...selectionFor(record), version_key: key,
+        saved_at: record.hot_fields.library_version_at ?? record.received_at, can_restore: row.library_saved === 1 });
+    }
+    return { revision: libraryRevision(current), current_version_key: fileLibraryVersionKey(current.record_id, current), current: selectionFor(current),
+      current_content_hash: current.hot_fields.content_hash,
+      older: [...grouped.values()].sort((a, b) => b.saved_at - a.saved_at || a.file_id.localeCompare(b.file_id)) };
+  };
+  const preview = (id: string, scope?: FileOlderVersionScope): FileLifecyclePreview => {
+    ensureHistoryIndexed(); reapLeases();
     const source = rootId(id); const current = library(source);
-    const versions = db.prepare('SELECT * FROM collection_file_attachment_versions WHERE source_id=? ORDER BY version_id').all(source) as VersionRow[];
+    if (scope && source !== id) throw new RpcError('bad_request', 'Choose the library file to review its versions.', 400);
+    const versions = versionsFor(source);
     if (!current && !versions.length) throw new RpcError('file_not_found', 'File no longer available.', 404);
-    const users = usages(source);
+    const affected = scopedRows(current, versions, scope);
+    const ids = JSON.stringify(affected.map(row => row.version_id));
+    const users = usages(source, ids);
     const deliveries = exists(db, 'chat_deliveries') ? db.prepare(`SELECT DISTINCT d.delivery_id,d.state FROM chat_deliveries d
       JOIN file_attachment_bindings b ON b.kind='message' AND b.owner_id=d.message_id
       JOIN collection_file_attachment_versions v ON v.version_id=b.version_id WHERE v.source_id=? AND d.state NOT IN ('sent','skipped')
-      ORDER BY d.delivery_id`).all(source) as Array<{ delivery_id: string; state: string }> : [];
-    const leases = db.prepare('SELECT token FROM collection_file_attachment_leases WHERE source_id=? ORDER BY token').all(source);
-    const revision = hash(JSON.stringify([source, current, versions, users, deliveries, leases]));
+      AND (? IS NULL OR v.version_id IN (SELECT value FROM json_each(?)))
+      ORDER BY d.delivery_id`).all(source, ids, ids) as Array<{ delivery_id: string; state: string }> : [];
+    const keys = new Set(affected.map(versionKey));
+    const blobs = new Set(affected.map(row => row.blob_hash));
+    const leases = (db.prepare('SELECT token,version_key,blob_hash FROM collection_file_attachment_leases WHERE source_id=? ORDER BY token')
+      .all(source) as Array<{ token: string; version_key: string | null; blob_hash: string }>)
+      .filter(row => !scope || (row.version_key ? keys.has(row.version_key) : blobs.has(row.blob_hash)))
+      .map(({ token }) => ({ token }));
+    const revision = hash(JSON.stringify(scope ? [source, current, affected, users, deliveries, leases, deleteScopeKey(scope)]
+      : [source, current, versions, users, deliveries, leases]));
     const snapshot = current ?? (versions[0] ? JSON.parse(versions[0].record_json) as DataFileRecord : undefined);
+    const version_history = current && id === source && !scope ? history(current, versions) : undefined;
     return { record_id: source, filename: snapshot?.hot_fields.filename ?? 'File', revision,
       ...(snapshot?.hot_fields.cloud_capture ? { cloud_capture: snapshot.hot_fields.cloud_capture } : {}),
       archived: !current || current.hot_fields.archived === 1, deleted: !current && versions.every(v => v.state !== 'retained'),
       can_restore: current?.hot_fields.archived === 1, can_rename: !!current && id === source,
       ...(current ? { modified_at: current.modified_at } : {}),
+      ...(version_history ? { version_history, version_count: 1 + version_history.older.length } : {}),
+      ...(scope ? { delete_scope: scope, version_count: keys.size, delete_version_keys: [...keys] } : {}),
       message_count: users.filter(u => u.message_id).length, conversation_count: new Set(users.map(u => u.session_id)).size,
       queued_count: users.filter(u => u.state === 'queued').length, delivery_count: deliveries.length,
       in_use: leases.length > 0 || users.some(u => u.state === 'running' || u.state === 'cancelling') || deliveries.some(d => d.state === 'sending'),
       usages: users.slice(0, 100), usages_truncated: users.length > 100 };
   };
+  const requireLibraryRevision = (id: string, revision: string): DataFileRecord => {
+    const current = library(id);
+    if (!current) throw new RpcError('file_not_found', 'The library file is unavailable.', 404);
+    if (libraryRevision(current) !== revision)
+      throw new RpcError('resource_changed', 'The current file changed. Review it before updating.', 409);
+    return current;
+  };
+  const keepVersion = (current: DataFileRecord): void => {
+    const key = fileLibraryVersionKey(current.record_id, current);
+    const id = `file:${hash(JSON.stringify(['library-version', key, current.hot_fields.filename])).slice(0, 32)}`;
+    const record: DataFileRecord = { ...current, record_id: id, hot_fields: { ...current.hot_fields, library_version_key: key } };
+    db.prepare(`INSERT INTO collection_file_attachment_versions
+      (version_id,source_id,blob_hash,content_hash,record_json,state,scan_status,library_saved)
+      VALUES (?,?,?,?,?,'retained',?,1) ON CONFLICT(version_id) DO UPDATE SET library_saved=1
+      WHERE state='retained'`).run(id, current.record_id, current.hot_fields.content_hash,
+      current.hot_fields.content_hash, JSON.stringify(record), current.hot_fields.scan_status);
+  };
+  const releaseLibraryCopy = (current: DataFileRecord): void => {
+    const key = fileLibraryVersionKey(current.record_id, current);
+    const ids = versionsFor(current.record_id).filter(row => row.library_saved && versionKey(row) === key).map(row => row.version_id);
+    for (const id of ids) {
+      db.prepare('UPDATE collection_file_attachment_versions SET library_saved=0 WHERE version_id=?').run(id);
+      db.prepare(`DELETE FROM collection_file_attachment_versions WHERE version_id=?
+        AND NOT EXISTS (SELECT 1 FROM file_attachment_bindings WHERE version_id=?)`).run(id, id);
+    }
+  };
+  const changeLibrary = (id: string, revision: string,
+    choice: 'add_version' | 'replace_current' | { restore: string },
+    apply: (current: DataFileRecord, target?: DataFileRecord) => void): FileLifecyclePreview => db.transaction(() => {
+    const current = requireLibraryRevision(id, revision);
+    ensureHistoryIndexed();
+    let target: DataFileRecord | undefined;
+    if (typeof choice === 'object') {
+      const saved = scopedRows(current, versionsFor(id), { kind: 'version', version_id: choice.restore })
+        .find(row => row.version_id === choice.restore && row.library_saved);
+      if (!saved) throw new RpcError('resource_changed', 'Choose an older version saved in history.', 409);
+      target = snapshotRecord(saved);
+    }
+    if (choice === 'replace_current') releaseLibraryCopy(current);
+    else keepVersion(current);
+    apply(current, target);
+    return preview(id);
+  }).immediate();
   const assertDelete = (id: string): void => {
     migrateMessages();
     if (exists(db, 'chat_turn_queue') && (db.prepare('PRAGMA table_info(chat_turn_queue)').all() as Array<{ name: string }>).some(c => c.name === 'attachments_indexed')
@@ -295,12 +414,15 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
       throw new RpcError('bad_request', 'File currently in use. Try again after the operation finishes.', 409);
     }
   };
-  const mutate = (id: string, action: FileLifecycleMutation['action'] | 'rename', revision: string, apply: (id: string) => void, filename?: string): FileLifecycleResult => db.transaction(() => {
+  const mutate = (id: string, action: FileLifecycleMutation['action'] | 'rename', revision: string, apply: (id: string) => void, filename?: string,
+    scope?: FileOlderVersionScope): FileLifecycleResult => db.transaction(() => {
+    if (scope && action !== 'delete') throw new RpcError('bad_request', 'Choose which older versions to delete.', 400);
     // Preserve lifecycle receipt identities; rename also binds the requested name.
-    const request = hash(JSON.stringify(action === 'rename' ? [id, action, revision, filename] : [id, action, revision]));
+    const request = hash(JSON.stringify(action === 'rename' ? [id, action, revision, filename]
+      : scope ? [id, action, revision, deleteScopeKey(scope)] : [id, action, revision]));
     const receipt = db.prepare('SELECT result FROM file_lifecycle_receipts WHERE request_id=?').get(request) as { result: string } | undefined;
     if (receipt) return { ...JSON.parse(receipt.result) as FileLifecyclePreview, replayed: true };
-    const before = preview(id);
+    const before = preview(id, scope);
     if (before.revision !== revision) throw new RpcError('bad_request', action === 'rename'
       ? 'The saved file changed. Review its current name and usage before saving again.'
       : 'File usage changed. Review the updated impact before confirming again.', 409);
@@ -310,23 +432,34 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
         : !before.archived ? 'This file is already in your library.' : 'This file is no longer stored in the library and cannot be restored.', 409);
     }
     if (action === 'delete' && before.in_use) throw new RpcError('bad_request', 'File currently in use. Try again after the operation finishes.', 409);
-    db.prepare('INSERT INTO file_attachment_delete_permits VALUES (?)').run(before.record_id);
-    try { apply(before.record_id); } finally { db.prepare('DELETE FROM file_attachment_delete_permits WHERE source_id=?').run(before.record_id); }
+    if (!scope) {
+      db.prepare('INSERT INTO file_attachment_delete_permits VALUES (?)').run(before.record_id);
+      try { apply(before.record_id); } finally { db.prepare('DELETE FROM file_attachment_delete_permits WHERE source_id=?').run(before.record_id); }
+    }
+    let affected_attachments: FileLifecycleResult['affected_attachments'];
     if (action === 'delete') {
-      db.prepare("UPDATE collection_file_attachment_versions SET blob_hash=NULL,state='deleted' WHERE source_id=?").run(before.record_id);
+      const ids = scope ? JSON.stringify(scopedRows(library(id), versionsFor(id), scope).map(row => row.version_id)) : null;
+      if (scope) affected_attachments = db.prepare(`SELECT DISTINCT session_id,version_id FROM file_attachment_bindings
+        WHERE version_id IN (SELECT value FROM json_each(?))`).all(ids) as NonNullable<FileLifecycleResult['affected_attachments']>;
+      db.prepare(`UPDATE collection_file_attachment_versions SET blob_hash=NULL,state='deleted',library_saved=0
+        WHERE source_id=? AND (? IS NULL OR version_id IN (SELECT value FROM json_each(?)))`).run(before.record_id, ids, ids);
       if (exists(db, 'chat_turn_queue')) {
         const queued = db.prepare(`SELECT DISTINCT q.turn_id,q.session_id FROM chat_turn_queue q
           JOIN file_attachment_bindings b ON b.kind='queue' AND b.owner_id=q.turn_id
-          JOIN collection_file_attachment_versions v ON v.version_id=b.version_id WHERE v.source_id=? AND q.status='queued'`).all(before.record_id) as Array<{ turn_id: string; session_id: string }>;
+          JOIN collection_file_attachment_versions v ON v.version_id=b.version_id WHERE v.source_id=? AND q.status='queued'
+          AND (? IS NULL OR v.version_id IN (SELECT value FROM json_each(?)))`).all(before.record_id, ids, ids) as Array<{ turn_id: string; session_id: string }>;
         for (const q of queued) {
           db.prepare("UPDATE chat_turn_queue SET status='failed',failure_reason='attachment_deleted' WHERE turn_id=?").run(q.turn_id);
           db.prepare('UPDATE chat_queue_revisions SET revision=revision+1 WHERE session_id=?').run(q.session_id);
         }
       }
+      db.prepare(`DELETE FROM collection_file_attachment_versions WHERE source_id=? AND state='deleted'
+        AND NOT EXISTS (SELECT 1 FROM file_attachment_bindings b WHERE b.version_id=collection_file_attachment_versions.version_id)`).run(before.record_id);
     }
-    const result = action === 'delete'
-      ? { ...before, archived: true, deleted: true, can_restore: false, can_rename: false, revision: '', usages: [], usages_truncated: false }
-      : preview(before.record_id);
+    const result = action === 'delete' && !scope
+      ? { ...before, archived: true, deleted: true, can_restore: false, can_rename: false, revision: '',
+        usages: [], usages_truncated: false, version_history: undefined }
+      : { ...preview(before.record_id), ...(affected_attachments ? { affected_attachments } : {}) };
     db.prepare('INSERT INTO file_lifecycle_receipts VALUES (?,?)').run(request, JSON.stringify(result));
     return result;
   }).immediate();
@@ -356,8 +489,13 @@ export const createFileAttachmentLifecycle = (db: Database.Database) => {
     })?.version_id;
   };
   const registered = sourceTable(); if (registered) register('received', registered);
-  return { configured, prepare, bind, getVersion, describe, version, rootId, migrateMessages, lease, sessions, resolveSnapshot,
-    preview, assertDelete, mutate, register, selection, listSelections, leaseBlob,
+  const copyMessageBindings = (sourceSession: string, sourceMessage: string, session: string, message: string): void => {
+    db.prepare(`INSERT INTO file_attachment_bindings (kind,owner_id,session_id,version_id)
+      SELECT 'message', ?, ?, version_id FROM file_attachment_bindings
+      WHERE kind='message' AND session_id=? AND owner_id=?`).run(message, session, sourceSession, sourceMessage);
+  };
+  return { configured, prepare, bind, getVersion, describe, version, rootId, migrateMessages, lease, sessions, resolveSnapshot, copyMessageBindings,
+    preview, assertDelete, mutate, register, selection, listSelections, leaseBlob, changeLibrary, requireLibraryRevision,
     conversationFiles: (args: ConversationFileListRequest) => listConversationFiles(db, args, {
       prepare: () => migrateMessages(args.session_id), archived: id => library(id)?.hot_fields.archived === 1,
     }) };

@@ -4,6 +4,7 @@ import { normalizeMailSend } from './mail-compose/normalize.js';
 import { MAIL_MESSAGE_SUBJECT_MAX } from './mail.js';
 import { PREAPPROVAL_LIMITS, parsePreapprovalJson, type PreapprovalJson } from './preapproval.js';
 import { parseMailFollowUpPreference } from './mail-follow-up-send.js';
+import { normalizeMailReplyMessageId } from './mail-compose/message.js';
 
 export type MailDraftContent = Record<string, PreapprovalJson> & {
   sender_mail_instance: string; to: string[]; subject: string; body: string; body_format: 'text' | 'html';
@@ -28,6 +29,7 @@ export type MailDraftSummary = Omit<MailDraft, 'content'> & {
 export interface MailDraftCreateRequest { idempotency_key: string; content: MailDraftContent }
 export interface MailDraftUpdateRequest { draft_id: string; expected_revision: number; content: MailDraftContent }
 export interface MailDraftDeleteRequest { draft_id: string; expected_revision: number }
+export interface MailDraftListRequest { cursor?: string; limit?: number; query?: string; sender_mail_instance?: string; in_reply_to?: string }
 export type MailDraftErrorCode = 'mail_draft_not_found' | 'mail_draft_stale' | 'mail_draft_conflict';
 const bad = (message: string): never => { throw new RpcError('BAD_INPUT', message, 400); };
 const object = (value: unknown, keys: string[]): Record<string, unknown> => {
@@ -89,13 +91,18 @@ export const parseMailDraftDelete = (value: unknown): MailDraftDeleteRequest => 
   const row = object(value, ['draft_id', 'expected_revision']);
   return { draft_id: parseMailDraftId(row.draft_id), expected_revision: revision(row.expected_revision) };
 };
-export const parseMailDraftList = (value: unknown): { cursor: string; limit: number; query: string; sender_mail_instance?: string } => {
-  const row = object(value ?? {}, ['cursor', 'limit', 'query', 'sender_mail_instance']); const limit = row.limit ?? 25;
+export const parseMailDraftList = (value: unknown): MailDraftListRequest & { cursor: string; limit: number; query: string } => {
+  const row = object(value ?? {}, ['cursor', 'limit', 'query', 'sender_mail_instance', 'in_reply_to']); const limit = row.limit ?? 25;
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) bad('Draft page limit must be 1 to 100.');
   if (row.query !== undefined && (typeof row.query !== 'string' || row.query.length > 200)) bad('Draft search must be at most 200 characters.');
   if (row.sender_mail_instance !== undefined && (typeof row.sender_mail_instance !== 'string'
     || !row.sender_mail_instance.trim() || row.sender_mail_instance.length > 256)) bad('A sender mailbox is required.');
+  const inReplyTo = normalizeMailReplyMessageId(row.in_reply_to);
+  if (row.in_reply_to !== undefined && (!inReplyTo || row.sender_mail_instance === undefined)) {
+    bad('A reply draft lookup requires a mailbox and one original Message-ID.');
+  }
   return { cursor: row.cursor === undefined ? '' : parseMailDraftId(row.cursor), limit: limit as number,
     query: (row.query as string | undefined)?.trim() ?? '',
-    ...(row.sender_mail_instance !== undefined ? { sender_mail_instance: row.sender_mail_instance as string } : {}) };
+    ...(row.sender_mail_instance !== undefined ? { sender_mail_instance: row.sender_mail_instance as string } : {}),
+    ...(inReplyTo ? { in_reply_to: inReplyTo } : {}) };
 };

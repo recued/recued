@@ -17,11 +17,17 @@ export interface AiAssistSidebarProps {
   busyAction?: MailComposeAiAction | null;
   brief?: string;
   mode?: MailComposeMode;
+  hasBody?: boolean;
+  refineOpen?: boolean;
+  open?: boolean;
   draftUnavailableReason?: string | null;
   /** Owner-facing failure/local conflict copy. */
   error?: string | null;
   /** Whether the host still holds a safely-applicable one-step undo. */
   canUndo?: boolean;
+  /** D-408 — offer "Ask Chat about this draft": a reply goes to its email's thread Chat, which can revise it. */
+  askChat?: boolean;
+  askChatBusy?: boolean;
 }
 
 const AI_ACTION_LABELS: Readonly<Record<MailComposeRewriteAction, string>> = {
@@ -33,10 +39,15 @@ const AI_ACTION_LABELS: Readonly<Record<MailComposeRewriteAction, string>> = {
 const busyLabel = (action: MailComposeRewriteAction): string =>
   action === 'polish' ? 'Polishing…' : 'Rewriting…';
 
+export const mailComposeDraftLabel = (hasBody: boolean): string =>
+  hasBody ? 'Revise with AI' : 'Draft with AI';
+
 export const renderAiAssistSidebar = (props: AiAssistSidebarProps): string => {
   const busyAction = props.busyAction ?? null;
   const disabled = props.submitting === true || busyAction !== null;
   const disabledAttr = disabled ? ' disabled aria-disabled="true"' : '';
+  const drafting = busyAction === 'compose' || busyAction === 'draft-reply';
+  const draftLabel = drafting ? props.hasBody ? 'Revising…' : 'Drafting…' : mailComposeDraftLabel(props.hasBody === true);
   const buttons = MAIL_COMPOSE_REWRITE_ACTIONS.map((action) => {
     const active = busyAction === action;
     const ariaBusy = active ? ' aria-busy="true"' : '';
@@ -55,23 +66,24 @@ export const renderAiAssistSidebar = (props: AiAssistSidebarProps): string => {
     ? `<button type="button" class="mail-compose-ai-undo" data-action="mail-compose-ai-undo"${disabledAttr}>Undo last AI change</button>`
     : '';
   return `
-    <aside class="mail-compose-ai-assist" aria-label="AI assist">
-      <h3 class="mail-compose-ai-title">AI assist</h3>
+    <details class="mail-compose-ai" data-mail-compose-ai${props.open ? ' open' : ''}>
+      <summary data-mail-compose-disclosure="ai-assist">AI assist</summary>
+      <aside class="mail-compose-ai-assist" aria-label="AI assist">
       ${props.context ? `<p class="mail-compose-ai-help" data-mail-compose-contact-context>Drafting for <a href="${e(props.context.href)}">${e(props.context.label)}</a>.</p>` : ''}
-      <p class="mail-compose-ai-help">
-        ${props.mode === 'reply' ? 'Draft a reply using the original email and your instructions.' : 'Describe the email you want to write.'} Review and edit the draft before sending.
-      </p>
       <label class="mail-compose-ai-brief-label">${props.mode === 'reply' ? 'What should your reply say?' : 'What should this email say?'}
         <textarea data-mail-compose-ai-brief rows="4" maxlength="${MAIL_DRAFT_BRIEF_MAX}"${disabledAttr}>${e(props.brief ?? '')}</textarea>
       </label>
-      <button type="button" class="mail-compose-ai-action" data-action="mail-compose-ai-draft"${disabled || props.draftUnavailableReason ? ' disabled aria-disabled="true"' : ''}${busyAction === 'compose' || busyAction === 'draft-reply' ? ' aria-busy="true"' : ''}>${busyAction === 'compose' || busyAction === 'draft-reply' ? 'Drafting…' : 'Draft with AI'}</button>
+      <button type="button" class="mail-compose-ai-action" data-action="mail-compose-ai-draft"${disabled || props.draftUnavailableReason ? ' disabled aria-disabled="true"' : ''}${drafting ? ' aria-busy="true"' : ''}>${draftLabel}</button>
       ${props.draftUnavailableReason ? `<p class="mail-compose-ai-help" role="status">${e(props.draftUnavailableReason)}</p>` : ''}
-      <p class="mail-compose-ai-help">Refine the current message:</p>
-      <div class="mail-compose-ai-actions">
-        ${buttons}
-      </div>
+      ${props.askChat ? `<button type="button" class="mail-compose-ai-action" data-action="mail-compose-ai-chat"${disabled || props.askChatBusy ? ' disabled aria-disabled="true"' : ''}${props.askChatBusy ? ' aria-busy="true"' : ''}>${props.askChatBusy ? 'Opening Chat…' : 'Ask Chat about this draft'}</button>
+      <p class="mail-compose-ai-help">Saves this draft and opens the Chat for this conversation. An answer there can update the draft.</p>` : ''}
+      <details class="mail-compose-refine" data-mail-compose-refine${props.hasBody ? '' : ' hidden'}${props.refineOpen ? ' open' : ''}>
+        <summary data-mail-compose-disclosure="refine">Refine draft</summary>
+        <div class="mail-compose-ai-actions">${buttons}</div>
+      </details>
       ${error}
       ${undo}
-    </aside>
+      </aside>
+    </details>
   `;
 };

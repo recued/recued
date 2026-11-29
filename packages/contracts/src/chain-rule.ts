@@ -22,6 +22,8 @@ import { sha256Hex } from '@recued/crypto/hash';
 
 import { browserActCallUploads } from './browser-act.js';
 import { stripCorePrefix } from './core-pack.js';
+import { ownerAutomation, ownerRunByHand } from './ai-decided-writes.js';
+import type { ExecutionSource } from './commits.js';
 import type { AuthorizationProvenance } from './ingredient-catalog.js';
 import { readTriggerPreapprovalTier1Op } from './trigger-preapproval.js';
 
@@ -45,6 +47,112 @@ export const normalizeChainRequestWords = (text: string): string =>
  *  them; a request from anywhere else derives no key. */
 export const chainRequestKeyHash = (normalized: string): string =>
   sha256Hex(canonicalJSONStringify({ kind: 'd348.request', principal: 'owner_chat', words: normalized }));
+
+// ── D-409 slice 3 — a recipe's runs learn too ───────────────────────────────────────────────────────
+// The owner (2026-11-28): a run started by hand, *"writes can be ask with 3 learns"*, and *"yes, same split for
+// automations"*. A run the owner starts, and a run of the owner's automation, learn as the owner's chats do, under
+// the recipe and how it was started rather than the owner's words. Spec: D-409 §4, §15.
+
+/** How a recipe's run was started, as it learns: by the owner's hand, on the owner's schedule, or by the owner's
+ *  automation on an event (an event trigger, an auto-run). Each learns apart, as its "Allow this session" is kept
+ *  apart (`schedule:<recipe>`, `reactive:<recipe>`). */
+export type ChainRecipeStart = 'by_hand' | 'schedule' | 'reactive';
+
+export const isChainRecipeStart = (value: unknown): value is ChainRecipeStart =>
+  value === 'by_hand' || value === 'schedule' || value === 'reactive';
+
+/** The recipe a key learns for, and how its runs were started. */
+export interface ChainRecipeKey {
+  readonly recipe_id: string;
+  readonly started: ChainRecipeStart;
+}
+
+/** How a run learns, or undefined: a run the owner started by hand (`ownerRunByHand`), or one of the owner's
+ *  automation (`ownerAutomation`: a schedule, an event trigger, an auto-run). Not a door's (an outsider's), not an
+ *  AI app's, not a scheduled prompt (an AI turn), not the owner's chats (which learn by their words). */
+export const chainRecipeStartOf = (source: ExecutionSource): ChainRecipeStart | undefined => {
+  if (ownerRunByHand(source)) return 'by_hand';
+  if (!ownerAutomation(source)) return undefined;
+  return source.channel === 'schedule' ? 'schedule' : source.channel === 'reactive' ? 'reactive' : undefined;
+};
+
+/** The key a recipe's runs learn under. Its version is not in it: each call's op names it
+ *  (`chainStepSignature`), so a new version's writes count afresh under the one key. */
+export const chainRecipeKeyHash = (key: ChainRecipeKey): string =>
+  sha256Hex(canonicalJSONStringify({ kind: 'd409.recipe', recipe_id: key.recipe_id, started: key.started }));
+
+/** A recipe's runs, as the owner reads them on a suggestion or a rule: "Reply to Anna, when you run it yourself".
+ *  `name` is the recipe's name as it last asked (`ChainSuggestionRow.words`); its id stands in without one. */
+export const chainRecipeRunsLabel = (recipe: ChainRecipeKey, name: string | undefined): string => {
+  const named = name !== undefined && name.trim() !== '' ? name.trim() : recipe.recipe_id;
+  return recipe.started === 'by_hand' ? `${named}, when you run it yourself`
+    : recipe.started === 'schedule' ? `${named}, on its schedule`
+      : `${named}, when it runs by itself`;
+};
+
+// ── D-409 rulings 16, 17 — "Always allow (30 days / 100 uses)" ─────────────────────────────────────
+// The owner (2026-11-28): *"yea show "Always allow (30 days / 100 uses)", because for two reasons: 1) recued is far
+// from being mature, 2) pre-approval covers the always forever, so a limited always is plausible"*; then, asked where:
+// a button on the ask, and on the rules learned from the owner's chats.
+
+/** What a learned rule's accept reads, wherever it is offered (Contracts, the ask): its bounds named on it. */
+export const CHAIN_RULE_ACCEPT_LABEL =
+  `Always allow (${String(Math.floor(CHAIN_RULE_TTL_MS / 86_400_000))} days / ${String(CHAIN_RULE_MAX_USES)} uses)`;
+
+/** The answer on a held call the learner now offers a rule for. ⚠ Within 23 bytes: Telegram carries
+ *  `ask-<uuid>|<option>` in a 64-byte callback. */
+export const CHAIN_RULE_OPTION_ID = 'allow_learned';
+
+export const chainRuleAskOption = (): { id: typeof CHAIN_RULE_OPTION_ID; label: string } =>
+  ({ id: CHAIN_RULE_OPTION_ID, label: CHAIN_RULE_ACCEPT_LABEL });
+
+/** D-409 ruling 16 — what the ask's "Always allow (30 days / 100 uses)" would make: a rule over exactly this held
+ *  call (its atoms: the call, or one per person it reaches), for its recipe and how it was started, which the open
+ *  suggestion already holds. Kept on the checkpoint (`preflight_context.chain_rule_offer`); the answer makes it if the
+ *  learner still offers it then, and the approval stands either way. */
+export interface ChainRuleAskOffer {
+  readonly key_hash: string;
+  readonly recipe: ChainRecipeKey;
+  readonly signature_hashes: readonly string[];
+  /** The call reaches people, each learned on their own: the ask says only they go without asking. */
+  readonly per_address?: true;
+}
+
+const HASH = /^[0-9a-f]{64}$/u;
+
+/** A stored offer read back (it round-trips through the checkpoint's JSON), or undefined. Its key must be its recipe's:
+ *  an offer whose key names another recipe offers nothing. */
+export const readChainRuleAskOffer = (value: unknown): ChainRuleAskOffer | undefined => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const { key_hash, recipe, signature_hashes, per_address } = value as Record<string, unknown>;
+  if (typeof key_hash !== 'string' || !HASH.test(key_hash)) return undefined;
+  if (recipe === null || typeof recipe !== 'object' || Array.isArray(recipe)) return undefined;
+  const { recipe_id, started } = recipe as Record<string, unknown>;
+  if (typeof recipe_id !== 'string' || recipe_id === '' || recipe_id.length > 256 || !isChainRecipeStart(started)) return undefined;
+  if (chainRecipeKeyHash({ recipe_id, started }) !== key_hash) return undefined;
+  if (!Array.isArray(signature_hashes) || signature_hashes.length === 0 || signature_hashes.length > 50
+    || !signature_hashes.every((hash): hash is string => typeof hash === 'string' && HASH.test(hash))) return undefined;
+  return { key_hash, recipe: { recipe_id, started }, signature_hashes: [...signature_hashes], ...(per_address === true ? { per_address: true } : {}) };
+};
+
+/** When a recipe's runs learn, in the owner's words: "when you run it yourself". */
+const RECIPE_RUNS_WHEN: Readonly<Record<ChainRecipeStart, string>> = {
+  by_hand: 'when you run it yourself',
+  schedule: 'when its schedule runs it',
+  reactive: 'when it runs by itself',
+};
+
+/** What the answer lets happen, said before the question: "“Always allow (30 days / 100 uses)” lets "Reply to mail"
+ *  make this change without asking when you run it yourself, for up to 30 days or 100 times: you said yes to it in
+ *  three runs. Only to these people: anyone new still asks. End it under Contracts." */
+export const describeChainRuleAskOffer = (offer: ChainRuleAskOffer, recipe_name: string): string =>
+  `“${CHAIN_RULE_ACCEPT_LABEL}” lets ${recipe_name} make this change without asking ${RECIPE_RUNS_WHEN[offer.recipe.started]}, `
+    + `for up to ${String(Math.floor(CHAIN_RULE_TTL_MS / 86_400_000))} days or ${String(CHAIN_RULE_MAX_USES)} times: `
+    + `you said yes to it in ${CHAIN_SUGGEST_THRESHOLD === 3 ? 'three' : String(CHAIN_SUGGEST_THRESHOLD)} runs.`
+    + `${offer.per_address === true ? ' Only to these people: anyone new still asks.' : ''} End it under Contracts.`;
+
+/** The field an address is pinned under when a call is learned per address (D-409 ruling 4). */
+export const CHAIN_RECIPIENT_PIN = 'recipient';
 
 /** Q3 — one call of a chain: what it does, and whom it reaches or what it changes. */
 export interface ChainCallSignature {
@@ -214,6 +322,9 @@ export interface ChainSuggestionRow {
   readonly evidence: ChainEvidence;
   readonly suggested_at: number;
   readonly rule_id?: string;
+  /** D-409 slice 3 — a recipe's runs, not a chat's request: the recipe and how they were started. `words` is then
+   *  the recipe's name, as it was when it last asked. */
+  readonly recipe?: ChainRecipeKey;
 }
 
 /** A minted rule. `uses_remaining` reaches 0, `expires_at` passes, or `revoked_at` is set: any of
@@ -229,6 +340,8 @@ export interface ChainRuleRow {
   readonly max_uses: number;
   readonly uses_remaining: number;
   readonly revoked_at?: number;
+  /** D-409 slice 3 — as on its suggestion. */
+  readonly recipe?: ChainRecipeKey;
 }
 
 export const isChainRuleLive = (rule: Pick<ChainRuleRow, 'revoked_at' | 'uses_remaining' | 'expires_at'>, now: number): boolean =>

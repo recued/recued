@@ -1046,8 +1046,10 @@ export const mountPackDiscovery = (
 
   return {
     panel,
-    whenLoaded: async () => {
-      await panel.whenLoaded();
+    whenLoaded: async (ownsRestore?: () => boolean) => {
+      // The version probe can supersede the initial read during browser Back.
+      await panel.whenIdle();
+      if (ownsRestore?.() === false) return;
       const focusKind = remembered?.focusKind;
       const focusedId = remembered?.focusedId;
       let target: HTMLElement | null = null;

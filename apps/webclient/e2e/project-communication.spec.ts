@@ -12,8 +12,10 @@ const overview = (page: Page) => page.locator('[data-project-overview]');
 const actions = (page: Page) => overview(page).locator('[data-project-communication]');
 const mailButton = (page: Page) => actions(page).getByRole('button', { name: 'Draft status email', exact: true });
 const chatButton = (page: Page) => actions(page).getByRole('button', { name: 'Chat about project', exact: true });
-const recipient = (page: Page) => actions(page).getByRole('combobox', { name: 'Recipient', exact: true });
-const continueMail = (page: Page) => actions(page).getByRole('button', { name: 'Continue to email', exact: true });
+const chooser = (page: Page) => page.getByLabel('Choose project update recipient', { exact: true });
+const recipientDialog = (page: Page) => page.getByRole('dialog', { name: 'Choose project update recipient', exact: true });
+const recipient = (page: Page) => chooser(page).getByRole('combobox', { name: 'Recipient', exact: true });
+const continueMail = (page: Page) => chooser(page).getByRole('button', { name: 'Continue to email', exact: true });
 const mail = (page: Page) => page.getByRole('dialog', { name: 'New mail', exact: true });
 const brief = (page: Page) => mail(page).getByRole('textbox', { name: 'What should this email say?', exact: true });
 const query = (page: Page) => overview(page).getByRole('searchbox', { name: 'Search this project', exact: true });
@@ -63,9 +65,66 @@ test('drafting a status email uses an explicitly chosen person and fresh complet
     const text = await brief(page).inputValue(); expect(text).toContain(f.person.email); expect(text).toContain('13 open, 2 completed'); expect(text).toContain('Overdue tasks: 11');
     expect(text).toContain('Outstanding blocking commitments: 2'); expect(text).toContain('2026-11-15'); expect(text).toContain('America/Los_Angeles'); expect(text).not.toMatch(/PRIVATE_PROJECT_DETAIL|Private commitment|project-one/);
     await brief(page).fill('Keep this editable project update brief.'); expect(f.executions).toEqual([]); expect(f.sends).toEqual([]); expect(f.writes).toEqual([]);
+    await page.setViewportSize({ width: 1440, height: 800 });
+    await expect(recipientDialog(page)).toHaveCount(0);
+    await expect(brief(page)).toBeFocused();
+    await expect(brief(page)).toHaveValue('Keep this editable project update brief.');
+    await page.setViewportSize({ width: 390, height: 900 });
     await page.screenshot({ path: info.outputPath('project-update-email-phone.png'), fullPage: true });
     await mail(page).getByRole('button', { name: 'Close', exact: true }).click(); await mail(page).getByRole('button', { name: 'Discard draft', exact: true }).click();
     await expect(mailButton(page)).toBeFocused(); await expect(query(page)).toHaveValue('Matching note'); await expect(overview(page).getByRole('group', { name: 'Tasks to show', exact: true }).getByRole('button', { name: 'Completed', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  } finally { f.dispose(); }
+});
+
+test('desktop recipient choice leaves project work in view and hands the chosen contact to email', async ({ page }) => {
+  const desktop = { width: 1440, height: 800 };
+  await page.setViewportSize(desktop);
+  const f = await boot(page);
+  try {
+    const search = overview(page).locator('[data-project-search-input]');
+    const firstTask = overview(page).locator('[data-project-section="task"] .project-work-item').first();
+    await expect(firstTask).toBeInViewport({ ratio: 0.95 });
+    await mailButton(page).press('Enter');
+    await expect(recipientDialog(page)).toBeVisible();
+    await expect(recipient(page)).toBeFocused();
+    await expect(search).toBeInViewport({ ratio: 1 });
+    await expect(firstTask).toBeInViewport({ ratio: 0.95 });
+    await search.evaluate(node => (node as HTMLInputElement).focus());
+    await expect(recipient(page)).toBeFocused();
+    await expect(continueMail(page)).toBeDisabled();
+    await chooser(page).getByRole('button', { name: 'Close recipient choice', exact: true }).click();
+    await expect(recipientDialog(page)).toHaveCount(0);
+    await expect(mailButton(page)).toBeFocused();
+    await expect(firstTask).toBeInViewport({ ratio: 0.95 });
+
+    await mailButton(page).press('Enter');
+    await expect(recipient(page)).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(recipientDialog(page)).toHaveCount(0);
+    await expect(mailButton(page)).toBeFocused();
+
+    await choose(page, f.second.contact_id!);
+    await recipient(page).focus();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(recipientDialog(page)).toHaveCount(0);
+    await expect(recipient(page)).toHaveValue(f.second.contact_id!);
+    await expect(recipient(page)).toBeFocused();
+    await page.setViewportSize(desktop);
+    await expect(recipientDialog(page)).toBeVisible();
+    await expect(recipient(page)).toHaveValue(f.second.contact_id!);
+    await expect(recipient(page)).toBeFocused();
+
+    await continueMail(page).click();
+    await expect(recipientDialog(page)).toHaveCount(0);
+    await expect(brief(page)).toBeFocused();
+    await expect(mail(page).locator('[data-form-array-item="to"]')).toHaveValue(f.second.email);
+    expect(f.executions).toEqual([]);
+    expect(f.sends).toEqual([]);
+    expect(f.writes).toEqual([]);
+    await mail(page).getByRole('button', { name: 'Close', exact: true }).click();
+    await mail(page).getByRole('button', { name: 'Discard draft', exact: true }).click();
+    await expect(mailButton(page)).toBeFocused();
+    await expect(recipientDialog(page)).toHaveCount(0);
   } finally { f.dispose(); }
 });
 
@@ -88,28 +147,38 @@ for (const change of ['email', 'link', 'project'] as const) test(`a changed ${ch
 });
 
 test('failed linked-contact reads remain explicit and can be retried', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   const f = await boot(page);
   try {
     f.fail('contact.get', f.person.contact_id!); await mailButton(page).click(); await expect(recipient(page).locator('option', { hasText: 'Contact unavailable' })).toHaveJSProperty('disabled', true);
     await expect(continueMail(page)).toBeDisabled(); f.fail('contact.get', f.person.contact_id!, false);
-    await actions(page).getByRole('button', { name: 'Reload contacts', exact: true }).click(); await expect(recipient(page)).toContainText(f.person.email); await expect(recipient(page)).toHaveValue(''); expect(f.writes).toEqual([]);
+    await chooser(page).getByRole('button', { name: 'Reload contacts', exact: true }).click(); await expect(recipient(page)).toContainText(f.person.email); await expect(recipient(page)).toHaveValue(''); expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });
 
 for (const mailbox of ['none', 'read_only', 'unavailable'] as const) test(`mailbox readiness ${mailbox} keeps the project and recipient choice available`, async ({ page }) => {
+  const desktop = mailbox === 'read_only';
+  if (desktop) await page.setViewportSize({ width: 1280, height: 620 });
   const f = await boot(page, { mailbox });
   try {
-    await choose(page, f.person.contact_id!); await continueMail(page).click(); await expect(actions(page).getByRole('alert')).toContainText(mailbox === 'none' ? 'Connect a mailbox' : mailbox === 'read_only' ? 'read-only' : 'could not be checked');
+    await choose(page, f.person.contact_id!); await continueMail(page).click();
+    const alert = (desktop ? recipientDialog(page) : actions(page)).getByRole('alert');
+    await expect(alert).toContainText(mailbox === 'none' ? 'Connect a mailbox' : mailbox === 'read_only' ? 'read-only' : 'could not be checked');
+    if (desktop) await expect(alert).toBeFocused();
     await expect(mail(page)).toHaveCount(0); await expect(recipient(page)).toHaveValue(f.person.contact_id!); expect(f.executions).toEqual([]); expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });
 
 for (const operation of ['summary', 'mailbox'] as const) test(`a delayed ${operation} read cannot open an email over a newer project`, async ({ page }) => {
+  if (operation === 'mailbox') await page.setViewportSize({ width: 1280, height: 620 });
   const f = await boot(page);
   try {
     if (operation === 'summary') { f.hold('work_entity.project.attention', 'project-one'); await mailButton(page).click(); }
     else { await choose(page, f.person.contact_id!); f.hold('collection.mail.list', ''); await continueMail(page).click(); }
-    await expect.poll(f.waiting).toBe(true); await visit(page, hash('project-two')); await expect(overview(page)).toHaveAttribute('data-project-overview', 'project-two');
+    await expect.poll(f.waiting).toBe(true);
+    if (operation === 'mailbox') await expect(recipientDialog(page)).toBeVisible();
+    await visit(page, hash('project-two')); await expect(overview(page)).toHaveAttribute('data-project-overview', 'project-two');
+    await expect(recipientDialog(page)).toHaveCount(0);
     f.release(); await expect(overview(page)).toContainText('Another project'); await expect(mail(page)).toHaveCount(0); expect(f.executions).toEqual([]); expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });
@@ -143,9 +212,13 @@ test('a reused project is refused by the Chat action', async ({ page }) => {
 test('an existing project email draft stays protected when Chat is requested', async ({ page }) => {
   const f = await boot(page);
   try {
-    await choose(page, f.person.contact_id!); await continueMail(page).click(); await mail(page).locator('[data-form-field="body"]').fill('Keep this unfinished project email.');
-    const reads = f.reads.length; await chatButton(page).evaluate(node => (node as HTMLButtonElement).click()); await expect(brief(page)).toBeFocused();
-    await expect(mail(page).locator('[data-form-field="body"]')).toHaveValue('Keep this unfinished project email.'); expect(f.reads).toHaveLength(reads); expect(f.sends).toEqual([]); expect(f.executions).toEqual([]); await expect(page).toHaveURL(/#data\/project\/project-one$/);
+    await choose(page, f.person.contact_id!); await continueMail(page).click();
+    const body = mail(page).locator('[data-form-field="body"]');
+    await body.fill('Keep this unfinished project email.');
+    await expect(body).toBeFocused();
+    const reads = f.reads.length; await chatButton(page).evaluate(node => (node as HTMLButtonElement).click());
+    await expect(body).toBeFocused(); await expect(body).toHaveValue('Keep this unfinished project email.');
+    expect(f.reads).toHaveLength(reads); expect(f.sends).toEqual([]); expect(f.executions).toEqual([]); await expect(page).toHaveURL(/#data\/project\/project-one$/);
   } finally { f.dispose(); }
 });
 

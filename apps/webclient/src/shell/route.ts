@@ -623,6 +623,13 @@ export const parseFileSourceSlug = (route: ShellRoute): string | null =>
     ? route.segments[2] || null
     : null;
 
+/** Return from a mailbox-specific Drafts view to that exact mailbox. */
+export const parseMailSourceSlug = (route: ShellRoute): string | null =>
+  route.surface === 'data' && route.segments.length === 3
+    && route.segments[0] === 'mail' && route.segments[1] === 'source'
+    ? route.segments[2] || null
+    : null;
+
 /** Exact, account-qualified Data record route. The `record` marker preserves
  * compatibility with legacy `#data/<tab>/<record_id>` links, while the
  * optional return tail makes the Chat round-trip explicit and shareable inside

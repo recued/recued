@@ -204,20 +204,21 @@ export interface TaskListTools {
 }
 
 export const renderWorkEntityListView = (
-  props: WorkEntityListViewProps & { opening_entity_id?: string; current_entity_id?: string; task_selection?: TaskListSelection; note_selection?: TaskListSelection; toolbar_html?: string; task_tools?: TaskListTools },
+  props: WorkEntityListViewProps & { opening_entity_id?: string; current_entity_id?: string; task_selection?: TaskListSelection; note_selection?: TaskListSelection; toolbar_html?: string; task_tools?: TaskListTools; task_repeat_available?: boolean; search_external?: boolean },
 ): string => {
-  const search = renderSearchInput(
+  const search = props.search_external ? '' : renderWorkEntityListSearch(
     props.search_query,
     props.kind,
     props.booking_lifecycle_filter ?? 'all',
   );
   const filters = props.kind === 'task' && props.task_filters !== undefined
-    ? renderTaskFilters(props.task_filters) : props.kind === 'commitment' && props.commitment_filters
+    ? renderTaskFilters(props.task_filters, props.task_repeat_available) : props.kind === 'commitment' && props.commitment_filters
       ? renderCommitmentFilters(props.commitment_filters) : '';
   const body =
     props.rows.length === 0
       ? renderEmptyState(props.kind,
-          props.task_filters !== undefined && (props.task_filters.completion !== 'all' || props.task_filters.due !== 'all')
+          props.task_filters?.completion === 'paused_repeats' ? 'No paused repeats match these filters.'
+            : props.task_filters !== undefined && (props.task_filters.completion !== 'all' || props.task_filters.due !== 'all')
             ? 'No tasks match these filters.' : props.commitment_filters && (props.commitment_filters.direction !== 'all' || props.commitment_filters.status !== 'all')
               ? 'No commitments match these filters.' : props.empty_state_copy, props.search_query)
       : renderRows(
@@ -231,23 +232,33 @@ export const renderWorkEntityListView = (
   return `
     <div class="work-entity-list-view" data-kind="${e(props.kind)}">
       ${props.kind === 'task' && props.task_filters && props.task_tools
-        ? renderTaskTools(props.search_query, props.task_filters, props.task_tools, props.toolbar_html ?? '')
+        ? renderTaskTools(search, props.task_filters, props.task_tools, props.toolbar_html ?? '', props.task_repeat_available)
         : `${search}${filters}${props.toolbar_html ?? ''}`}
       ${body}
     </div>
   `;
 };
 
-const renderTaskTools = (query: string, filters: NonNullable<WorkEntityListViewProps['task_filters']>, tools: TaskListTools, selection: string): string => {
+const taskStatusOptions = (taskRepeatAvailable?: boolean): readonly (readonly [string, string])[] => [
+  ['all', 'All tasks'], ['open', 'Open'], ['completed', 'Completed'],
+  ...(taskRepeatAvailable ? [['paused_repeats', 'Paused repeats']] as const : []),
+];
+
+const renderTaskTools = (search: string, filters: NonNullable<WorkEntityListViewProps['task_filters']>, tools: TaskListTools, selection: string, taskRepeatAvailable?: boolean): string => {
+  const status = taskStatusOptions(taskRepeatAvailable);
+  const due = filters.completion === 'paused_repeats' ? 'all' : filters.due;
+  // The summary beside Filters names the tasks it keeps ("Open tasks"), as it did before paused
+  // repeats had a status of their own; only the status list says "Open".
   const active = [
-    filters.completion === 'all' ? '' : filters.completion === 'open' ? 'Open tasks' : 'Completed tasks',
-    filters.due === 'all' ? '' : { overdue: 'Overdue', today: 'Due today', next_7_days: 'Next seven days' }[filters.due],
+    filters.completion === 'all' ? '' : filters.completion === 'open' ? 'Open tasks'
+      : filters.completion === 'completed' ? 'Completed tasks' : status.find(([value]) => value === filters.completion)?.[1],
+    due === 'all' ? '' : { overdue: 'Overdue', today: 'Due today', next_7_days: 'Next seven days' }[due],
     tools.scope_label,
   ].filter(Boolean);
-  const count = Number(filters.completion !== 'all') + Number(filters.due !== 'all') + tools.active_scope_filters;
+  const count = Number(filters.completion !== 'all') + Number(due !== 'all') + tools.active_scope_filters;
   return `<div class="work-entity-task-tools" role="group" aria-label="Task filters">
     <div class="work-entity-task-search-row">
-      ${renderSearchInput(query, 'task', 'all')}
+      ${search}
       <button type="button" class="work-entity-task-filter-toggle" data-action="toggle-task-filters"
         aria-label="Task filters" aria-expanded="${tools.filters_open}" aria-controls="work-entity-task-filter-panel">
         ${renderActionIcon('settings')}<span>Filters${count ? ` (${count})` : ''}</span>
@@ -260,19 +271,19 @@ const renderTaskTools = (query: string, filters: NonNullable<WorkEntityListViewP
     <div class="work-entity-task-filter-panel" id="work-entity-task-filter-panel"${tools.filters_open ? '' : ' hidden'}>
       ${tools.scope_filter_html}
       <label class="work-entity-list-filter-label">Task status<select class="work-entity-list-filter" data-action="filter-task-completion" aria-label="Task status">
-        ${[['all', 'All tasks'], ['open', 'Open'], ['completed', 'Completed']].map(([value, label]) => `<option value="${value}"${filters.completion === value ? ' selected' : ''}>${label}</option>`).join('')}
+        ${status.map(([value, label]) => `<option value="${value}"${filters.completion === value ? ' selected' : ''}>${label}</option>`).join('')}
       </select></label>
-      <label class="work-entity-list-filter-label">Due date<select class="work-entity-list-filter" data-action="filter-task-due" aria-label="Due date">
-        ${[['all', 'Any time'], ['overdue', 'Overdue'], ['today', 'Today'], ['next_7_days', 'Next seven days']].map(([value, label]) => `<option value="${value}"${filters.due === value ? ' selected' : ''}>${label}</option>`).join('')}
+      <label class="work-entity-list-filter-label">Due date<select class="work-entity-list-filter" data-action="filter-task-due" aria-label="Due date"${filters.completion === 'paused_repeats' ? ' disabled' : ''}>
+        ${[['all', 'Any time'], ['overdue', 'Overdue'], ['today', 'Today'], ['next_7_days', 'Next seven days']].map(([value, label]) => `<option value="${value}"${due === value ? ' selected' : ''}>${label}</option>`).join('')}
       </select></label>
-      ${filters.due === 'all' ? '' : '<p class="work-entity-list-date-hint">Dates use your local time. Next seven days includes today; overdue shows unfinished tasks.</p>'}
+      ${due === 'all' ? '' : '<p class="work-entity-list-date-hint">Dates use your local time. Next seven days includes today. Overdue shows unfinished tasks.</p>'}
     </div>
     ${active.length ? `<p class="work-entity-task-active-filters">${e(active.join(' · '))}</p>` : ''}
   </div>
   <div class="work-entity-task-context">${tools.source_html}${selection}</div>`;
 };
 
-const renderSearchInput = (
+export const renderWorkEntityListSearch = (
   search_query: string,
   kind: WorkEntityKind,
   booking_lifecycle_filter: WorkEntityListViewProps['booking_lifecycle_filter'],
@@ -307,7 +318,7 @@ const renderSearchInput = (
     </div>
   `;
 
-const renderTaskFilters = (filters: NonNullable<WorkEntityListViewProps['task_filters']>): string => {
+const renderTaskFilters = (filters: NonNullable<WorkEntityListViewProps['task_filters']>, taskRepeatAvailable?: boolean): string => {
   const select = (field: 'completion' | 'due' | 'sort', label: string, options: readonly (readonly [string, string])[]): string => `
     <label class="work-entity-list-filter-label">${label}
       <select class="work-entity-list-filter" data-action="filter-task-${field}" aria-label="${label}">
@@ -315,10 +326,10 @@ const renderTaskFilters = (filters: NonNullable<WorkEntityListViewProps['task_fi
       </select>
     </label>`;
   return `<div class="work-entity-list-search work-entity-task-filters" role="group" aria-label="Task filters">
-    ${select('completion', 'Task status', [['all', 'All tasks'], ['open', 'Open'], ['completed', 'Completed']])}
-    ${select('due', 'Due date', [['all', 'Any time'], ['overdue', 'Overdue'], ['today', 'Today'], ['next_7_days', 'Next seven days']])}
+    ${select('completion', 'Task status', taskStatusOptions(taskRepeatAvailable))}
+    ${filters.completion === 'paused_repeats' ? '' : select('due', 'Due date', [['all', 'Any time'], ['overdue', 'Overdue'], ['today', 'Today'], ['next_7_days', 'Next seven days']])}
     ${select('sort', 'Sort tasks', [['default', 'Open first'], ['due_asc', 'Due date — earliest first']])}
-  </div>${filters.due === 'all' ? '' : '<p class="work-entity-list-date-hint">Dates use your local time. Next seven days includes today; overdue shows unfinished tasks.</p>'}`;
+  </div>${filters.due === 'all' || filters.completion === 'paused_repeats' ? '' : '<p class="work-entity-list-date-hint">Dates use your local time. Next seven days includes today. Overdue shows unfinished tasks.</p>'}`;
 };
 
 const renderCommitmentFilters = (filters: NonNullable<WorkEntityListViewProps['commitment_filters']>): string => {

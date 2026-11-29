@@ -22,11 +22,12 @@
  *  ⛔ CORRECTED 2026-10-10: THE MIRROR FIGURES ABOVE WERE NEVER APPLIED. The
  *  "re-scaled" 5 GB and 2 GB lived only in `collection.{file,mail}.default.*`
  *  runtime keys that nothing read (removed that day, `RETIRED_RUNTIME_SETTINGS`).
- *  Each collection takes its budget from its own instance config with a
+ *  Each collection took its budget from its own instance config with a
  *  built-in default (mail and calendar 512 MiB, received files a fixed 512 MiB),
  *  in the server, which this package cannot import. So this file no longer
  *  compares against the mirrors; the gigabyte floor below keeps every
- *  owner-authored surface above all three. */
+ *  owner-authored surface above all three. Since D-403 (2026-11-27) the copies
+ *  have no budget at all: they take what the disk allows. */
 
 import { describe, expect, it } from 'vitest';
 

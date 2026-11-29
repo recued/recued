@@ -206,6 +206,8 @@ export const buildPressureDetails = (
       used_bytes: info.used,
       quota_bytes: info.quota,
       pct,
+      // D-403 — no quota of its own: measured against what the disk allows.
+      ...(info.limit === 'disk' ? { limit: 'disk' as const } : {}),
     };
     // Phase B: enrich with persisted pressure-window metadata when
     // the state store is wired. Omitted in Phase A composition roots.

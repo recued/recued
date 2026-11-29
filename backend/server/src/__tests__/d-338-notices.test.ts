@@ -186,6 +186,15 @@ describe('D-338 the model sees a notice only when the owner quotes it', () => {
       .toMatchObject({ reply_to_message_id: '801' }));
   });
 
+  it('D-408 slice 7b — a notice about an email keeps the email by its ids, and a quoting reply resolves to it', async () => {
+    const f = fixture();
+    await f.notify({ ...AGENDA, mail_ref: { slug: 'gmail', record_id: 'mail:9' } });
+    const notice = await f.noticeOf();
+    expect(notice.mail_refs).toEqual([{ slug: 'gmail', record_id: 'mail:9' }]);
+    expect(await f.bridge.nativeReply('s', 'telegram', '801')).toEqual({ message_id: notice.id, role: 'notice', text: SEEN,
+      mail_refs: [{ slug: 'gmail', record_id: 'mail:9' }] });
+  });
+
   it('a reply quoting it on the messenger resolves to what the owner saw', async () => {
     const f = fixture();
     await f.notify();

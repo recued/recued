@@ -79,6 +79,8 @@ const LET_THROUGH_REASON: Readonly<Record<RunLetThroughBy, string>> = {
   always: 'the user chose “Always” for this recipe',
   this_run: 'the user approved this run before it started',
   site_pass: 'the user gave this recipe a site pass for that site',
+  // D-402 (2026-11-26, the owner: "do add 'for this job'") — it ends with the job, which the app may want to know.
+  job_pass: 'the user gave this recipe a site pass for that site, for this job',
   grant: 'the user allowed it ahead of time, in this conversation or for this recipe',
   rule: 'a rule the user accepted covers it',
   trigger: 'the user approved ahead what this runs',

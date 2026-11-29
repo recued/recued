@@ -1,5 +1,5 @@
 /** Task view settings persist relative dates; list requests carry one fixed window. */
-export const TASK_COMPLETION_FILTERS = ['all', 'open', 'completed'] as const;
+export const TASK_COMPLETION_FILTERS = ['all', 'open', 'completed', 'paused_repeats'] as const;
 export const TASK_DUE_FILTERS = ['all', 'overdue', 'today', 'next_7_days'] as const;
 export const TASK_VIEW_SORTS = ['default', 'due_asc'] as const;
 
@@ -57,7 +57,7 @@ export const parseTaskListFilter = (value: unknown): TaskListFilter | null => {
  * Resolve on a fresh read; reuse the result for every subsequent page. */
 export const resolveTaskListFilter = (filters: TaskViewFilters, now: number): TaskListFilter => {
   const base = { completion: filters.completion, sort: filters.sort };
-  if (filters.due === 'all') return { ...base, due: { kind: 'all' } };
+  if (filters.due === 'all' || filters.completion === 'paused_repeats') return { ...base, due: { kind: 'all' } };
   if (filters.due === 'overdue') return { ...base, due: { kind: 'overdue', before: now } };
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);

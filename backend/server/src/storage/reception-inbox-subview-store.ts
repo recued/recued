@@ -46,6 +46,7 @@ interface SubviewRow {
   source_record_ref: string;
   dismissed_at: number;
   door_contract_id: string | null;
+  kept_at: number | null;
 }
 
 /** Install the `reception_inbox_subview` table. Idempotent (`IF NOT
@@ -91,6 +92,15 @@ export const ensureReceptionInboxSubviewStoreSchema = (db: Database.Database): v
   if (!existing.has('door_contract_id')) {
     db.exec(`ALTER TABLE ${TABLE} ADD COLUMN door_contract_id TEXT`);
   }
+  // 2026-11-28 (D-173 D10, the owner: "Build all four, with cleanup off by default") — "Keep this
+  // request": a turned-away request the owner keeps as evidence, which the cleanup never takes. NULL is
+  // not kept. Additive, like the two above; a re-reject's upsert does not name them, so it keeps them.
+  if (!existing.has('kept_at')) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN kept_at INTEGER`);
+  }
+  if (!existing.has('kept_by')) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN kept_by TEXT`);
+  }
   // The door index, AFTER the column is guaranteed to exist on BOTH paths — a
   // fresh DB (the CREATE TABLE above declared it) and a migrated one (the ALTER
   // just added it). Unconditional + `IF NOT EXISTS`: putting it inside the
@@ -134,11 +144,35 @@ export const createReceptionInboxSubviewStore = (
          door_contract_id  = excluded.door_contract_id`,
   );
   const listStmt = db.prepare(
-    `SELECT hold_id, status, top_tier_kind, reason, source_record_ref, dismissed_at, door_contract_id
+    `SELECT hold_id, status, top_tier_kind, reason, source_record_ref, dismissed_at, door_contract_id, kept_at
        FROM ${TABLE}
        ORDER BY dismissed_at DESC LIMIT ?`,
   );
-  const purgeStmt = db.prepare(`DELETE FROM ${TABLE} WHERE dismissed_at < ?`);
+  // ⛔ A request the owner keeps is never purged, whatever its age.
+  const purgeStmt = db.prepare(`DELETE FROM ${TABLE} WHERE dismissed_at < ? AND kept_at IS NULL`);
+  const keepStmt = db.prepare(`UPDATE ${TABLE} SET kept_at = coalesce(kept_at, ?), kept_by = coalesce(kept_by, ?) WHERE hold_id = ?`);
+  const releaseStmt = db.prepare(`UPDATE ${TABLE} SET kept_at = NULL, kept_by = NULL WHERE hold_id = ?`);
+  const keptAtStmt = db.prepare(`SELECT kept_at FROM ${TABLE} WHERE hold_id = ?`);
+  const clearableStmt = db.prepare(
+    `SELECT hold_id, source_record_ref FROM ${TABLE}
+       WHERE dismissed_at < ? AND kept_at IS NULL ORDER BY dismissed_at`,
+  );
+  const countForRecordStmt = db.prepare(`SELECT COUNT(*) AS n FROM ${TABLE} WHERE source_record_ref = ?`);
+  const removeStmt = db.prepare(`DELETE FROM ${TABLE} WHERE hold_id = ? AND kept_at IS NULL`);
+  const findStmt = db.prepare(
+    `SELECT hold_id, status, top_tier_kind, reason, source_record_ref, dismissed_at, door_contract_id, kept_at
+       FROM ${TABLE} WHERE hold_id = ?`,
+  );
+  const project = (r: SubviewRow) => ({
+    hold_id: r.hold_id,
+    status: narrowStatus(r.status),
+    top_tier_kind: narrowTopTierKind(r.top_tier_kind),
+    ...(r.reason !== null ? { reason: r.reason } : {}),
+    source_record_ref: r.source_record_ref,
+    dismissed_at: r.dismissed_at,
+    ...(r.door_contract_id !== null ? { door_contract_id: r.door_contract_id } : {}),
+    ...(r.kept_at !== null ? { kept_at: r.kept_at } : {}),
+  });
   // `status = 'dismissed'` ONLY — an `'expired'` row is the clock's doing, not
   // the owner's, and must never read as a rejection. A NULL door matches no id.
   const countRejectsStmt = db.prepare(
@@ -162,15 +196,28 @@ export const createReceptionInboxSubviewStore = (
     },
     list(limit) {
       const rows = listStmt.all(Math.max(0, Math.floor(limit))) as SubviewRow[];
-      return rows.map((r) => ({
-        hold_id: r.hold_id,
-        status: narrowStatus(r.status),
-        top_tier_kind: narrowTopTierKind(r.top_tier_kind),
-        ...(r.reason !== null ? { reason: r.reason } : {}),
-        source_record_ref: r.source_record_ref,
-        dismissed_at: r.dismissed_at,
-        ...(r.door_contract_id !== null ? { door_contract_id: r.door_contract_id } : {}),
-      }));
+      return rows.map(project);
+    },
+    find(hold_id) {
+      const row = findStmt.get(hold_id) as SubviewRow | undefined;
+      return row === undefined ? null : project(row);
+    },
+    keep(input) {
+      if (input.keep) keepStmt.run(input.now, input.by, input.hold_id);
+      else releaseStmt.run(input.hold_id);
+      const row = keptAtStmt.get(input.hold_id) as { kept_at: number | null } | undefined;
+      return row === undefined ? null : { hold_id: input.hold_id, kept_at: row.kept_at };
+    },
+    listClearable(cutoff_ms) {
+      return clearableStmt.all(cutoff_ms) as Array<{ hold_id: string; source_record_ref: string }>;
+    },
+    countForRecord(source_record_ref) {
+      return (countForRecordStmt.get(source_record_ref) as { n: number }).n;
+    },
+    remove(hold_ids) {
+      let removed = 0;
+      db.transaction(() => { for (const id of hold_ids) removed += removeStmt.run(id).changes; })();
+      return removed;
     },
     countRejectsForDoor(door_contract_id, since_ms) {
       // An empty id would be a caller bug; refuse rather than count the world.

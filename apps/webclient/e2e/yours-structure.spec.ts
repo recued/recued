@@ -8,7 +8,9 @@ declare global { interface Window {
 
 installFullAppHooks();
 
-test('The overview keeps its order and deliberate disclosure state with and without comparisons', async ({ page }) => {
+test('The stacked overview keeps its order and disclosure state with and without comparisons', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.clock.setFixedTime(new Date('2027-04-15T12:00:00Z'));
   const route = page.locator('[data-recued-yours]');
   for (const comparisons of [false, true]) {
     await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields=1&yours_provenance=1${comparisons ? '&yours_reading_comparisons=1' : ''}#yours/asset/passport`);
@@ -33,6 +35,63 @@ test('The overview keeps its order and deliberate disclosure state with and with
   }
 });
 
+test('Desktop asset overview keeps recording actions in view and returns focus after a comparison edit', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.clock.setFixedTime(new Date('2027-04-18T12:00:00Z'));
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_reading_comparisons&yours_fail_once#yours/asset/passport`);
+  const route = page.locator('[data-recued-yours]');
+  const overview = route.locator('[data-yours-asset-panel="overview"]');
+  const side = overview.getByRole('complementary', { name: 'Attention and comparisons', exact: true });
+  await expect(side.getByRole('heading', { name: 'Needs attention', exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(overview.getByRole('button', { name: 'Record reading', exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(overview.getByRole('button', { name: 'Record condition', exact: true })).toBeInViewport({ ratio: 1 });
+
+  const comparison = side.getByRole('article', { name: 'Service by distance comparison', exact: true });
+  const update = comparison.getByRole('button', { name: 'Update reading', exact: true });
+  await expect(comparison).toContainText('1000 km below target');
+  await update.click();
+  const form = route.locator('[data-yours-editor]');
+  const cancel = form.getByRole('button', { name: 'Cancel', exact: true });
+  await cancel.click();
+  await expect(update).toBeFocused();
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
+
+  await update.press('Enter');
+  const reading = form.getByLabel('Reading', { exact: true });
+  const value = form.getByLabel('Value', { exact: true });
+  const unit = form.getByLabel('Unit', { exact: true });
+  const observedAt = form.getByLabel('Observed at', { exact: true });
+  const save = form.getByRole('button', { name: 'Save reading', exact: true });
+  await expect(reading).toHaveValue('odometer');
+  await expect(value).toBeFocused();
+  for (const control of [reading, value, unit, observedAt, save, cancel]) await expect(control).toBeInViewport({ ratio: 1 });
+  await value.fill('9750');
+  const observationTime = '2027-04-17T12:00';
+  await observedAt.fill(observationTime);
+  const asOf = await page.evaluate(time => new Date(time).getTime(), observationTime);
+  await save.press('Enter');
+  await expect(form.getByRole('alert')).toContainText('unavailable');
+  await expect(reading).toHaveValue('odometer');
+  await expect(value).toHaveValue('9750');
+  await expect(unit).toHaveValue('km');
+  await expect(observedAt).toHaveValue(observationTime);
+  await expect(save).toBeFocused();
+  await save.press('Enter');
+  await expect(form).toHaveCount(0);
+  await expect(comparison).toContainText('250 km below target');
+  await expect(comparison).toContainText('9750 km');
+  await expect(update).toBeFocused();
+  await expect(update).toBeInViewport({ ratio: 1 });
+
+  await update.press('Enter');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await cancel.click();
+  await expect(overview.getByRole('link', { name: 'Saved reading', exact: true })).toBeFocused();
+  const command = { action: 'asset.update', id: 'passport',
+    patch: { readings: { odometer: { value: 9750, unit: 'km', as_of: asOf, evidence: [] } } } };
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([command, command]);
+});
+
 test('Relationship inputs and rules open the exact saved target', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields=1#yours/asset/passport/view/rules`);
   const route = page.locator('[data-recued-yours]'); const rule = route.locator('[data-yours-rule="meter_service"]');
@@ -50,8 +109,10 @@ test('Relationship inputs and rules open the exact saved target', async ({ page 
 });
 
 test('Uploading keeps an explicit return to the asset and never attaches a file without the owner choosing it', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${HARNESS_URL}?yours=demo&settle_reads=1#yours/asset/passport/view/files`);
-  const route = page.locator('[data-recued-yours]'); await route.getByRole('link', { name: 'Upload a file', exact: true }).click();
+  const route = page.locator('[data-recued-yours]'); const upload = route.getByRole('link', { name: 'Upload a file', exact: true });
+  await expect(upload).toBeInViewport({ ratio: 1 }); await upload.click();
   const handoff = page.locator('[data-yours-file-return]'); await expect(handoff).toContainText('Ana’s passport');
   await handoff.getByRole('link', { name: 'Return to Ana’s passport', exact: true }).click();
   await expect(route.getByRole('heading', { name: 'Ana’s passport', exact: true })).toBeVisible();
@@ -63,12 +124,21 @@ test('Uploading keeps an explicit return to the asset and never attaches a file 
 });
 
 test('Activity groups the recorded times and retains exact source and event kinds on demand', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${HARNESS_URL}?yours=demo&yours_timeline=1#yours/asset/passport/view/activity`);
   const route = page.locator('[data-recued-yours]'); await expect(route.locator('.yours-history-day')).toHaveCount(2);
+  await expect(route.getByRole('region', { name: 'Automatic update handoffs', exact: true })).toHaveCount(0);
   const entries = route.locator('.yours-timeline>li'); await expect(entries).toHaveCount(3);
-  await expect(entries.first().locator('time')).toHaveAttribute('datetime', '2026-10-17T12:00:00.000Z');
   const details = entries.first().locator('details'); await expect(details).toHaveJSProperty('open', false); await details.locator('summary').click();
   await expect(details).toContainText('collection · asset.updated');
+  const timelineReads = await page.evaluate(() => window.__app.rpcCallCount('data.timeline'));
+  await route.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('data.timeline'))).toBe(timelineReads + 1);
+  await expect(route).toHaveAttribute('aria-busy', 'false');
+  await expect(entries.first().locator('time')).toHaveAttribute('datetime', '2026-10-17T12:00:00.000Z');
+  await expect(details).toHaveJSProperty('open', true);
+  await expect(details).toContainText('collection · asset.updated');
+  await expect(entries.locator('details[open]')).toHaveCount(1);
   expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([]);
 });
 
@@ -264,6 +334,75 @@ test('Occasion and habit editors return to their own repeated actions', async ({
 test.describe('Desktop Occasions', () => {
   test.use({ viewport: { width: 1280, height: 650 }, locale: 'en-US', timezoneId: 'America/Los_Angeles' });
 
+  test('The full occasion editor keeps date drafts and options through resize and returns to the selected preview', async ({ page }) => {
+    const desktop = { width: 1280, height: 620 };
+    await page.setViewportSize(desktop);
+    await page.clock.setFixedTime(new Date('2026-11-24T18:00:00Z'));
+    await page.goto(`${HARNESS_URL}?yours=demo&contact_history&yours_occasion_workspace#yours/occasions`);
+    const route = page.locator('[data-recued-yours]');
+    const roster = route.getByRole('group', { name: 'Occasion list', exact: true });
+    const scope = route.getByLabel('Sphere on this page', { exact: true });
+    await scope.selectOption('professional');
+    const clinic = roster.getByRole('button', { name: 'Clinic follow-up', exact: true });
+    await clinic.press('Enter');
+    const preview = route.getByRole('region', { name: 'Occasion preview', exact: true });
+    const edit = preview.getByRole('button', { name: 'Edit occasion', exact: true });
+    await edit.press('Enter');
+
+    const form = route.locator('[data-yours-editor]');
+    const repeat = form.getByLabel('Repeat', { exact: true });
+    const date = form.getByLabel('Date', { exact: true });
+    const annual = form.getByLabel('Annual date (MM-DD)', { exact: true });
+    const time = form.getByLabel('Time (optional)', { exact: true });
+    const alert = form.getByLabel('Alert', { exact: true });
+    const person = form.getByLabel('Person', { exact: true });
+    const privacy = form.getByRole('checkbox', { name: 'Private', exact: true });
+    const calendar = form.getByRole('checkbox', { name: 'In my calendar', exact: true });
+    const cancel = form.getByRole('button', { name: 'Cancel', exact: true });
+
+    await expect(repeat).toHaveValue('after_each');
+    await date.fill('2027-03-11');
+    await time.fill('14:15');
+    await alert.selectOption('60');
+    await person.selectOption('ana');
+    await privacy.check();
+    await calendar.uncheck();
+    await repeat.selectOption('yearly');
+    await annual.fill('04-17');
+    await repeat.focus();
+
+    for (const viewport of [{ width: 390, height: 844 }, desktop]) {
+      await page.setViewportSize(viewport);
+      await expect(repeat).toBeFocused();
+      await expect(repeat).toHaveValue('yearly');
+      await expect(annual).toHaveValue('04-17');
+      await expect(date).toBeHidden();
+      await expect(time).toHaveValue('14:15');
+      await expect(alert).toHaveValue('60');
+      await expect(person).toHaveValue('ana');
+      await expect(privacy).toBeChecked();
+      await expect(calendar).not.toBeChecked();
+    }
+
+    await repeat.selectOption('after_each');
+    await expect(repeat).toBeFocused();
+    await expect(date).toHaveValue('2027-03-11');
+    await expect(annual).toBeHidden();
+    page.once('dialog', dialog => dialog.accept());
+    await cancel.press('Enter');
+    await expect(form).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    await expect(clinic).toHaveAttribute('aria-current', 'true');
+    await expect(scope).toHaveValue('professional');
+    expect(await page.evaluate(() => window.__app.rpcCallCount('yours.change'))).toBe(0);
+    await edit.press('Enter');
+    await expect(date).toHaveValue('2026-11-20');
+    await expect(time).toHaveValue('09:30');
+    await expect(alert).toHaveValue('30');
+    await expect(privacy).not.toBeChecked();
+    await expect(calendar).toBeChecked();
+  });
+
   test('Saving a next date reorders the selected occasion and Back returns to the same row', async ({ page }) => {
     await page.clock.setFixedTime(new Date('2026-11-24T18:00:00Z'));
     await page.goto(`${HARNESS_URL}?yours=demo&contact_history&yours_occasion_workspace#yours/occasions`);
@@ -440,8 +579,11 @@ test('A removed menu action returns focus to its own summary', async ({ page }) 
   await page.goto(`${HARNESS_URL}?yours=demo&yours_provenance=1#yours/asset/passport`);
   const route = page.locator('[data-recued-yours]');
   const row = route.locator('[data-yours-fact="attributes.cover"]').locator('..');
-  const summary = row.getByLabel('More actions for cover', { exact: true }); await summary.click();
-  const action = row.getByRole('button', { name: 'Record as a reading', exact: true }); await action.focus();
+  const summary = row.getByLabel('More actions for cover', { exact: true });
+  await summary.press('Enter');
+  const action = row.getByRole('button', { name: 'Record as a reading', exact: true });
+  await action.focus();
+  await expect(action).toBeFocused();
   await page.evaluate(() => window.__assetSetAttributes('passport', { cover: 25 }));
   await (await holdMenuRefresh(page))();
   await expect(action).toHaveCount(0); await expect(summary).toBeFocused();
@@ -542,6 +684,74 @@ test('A reading opens its own rule and writer flows without surrendering the man
   await route.locator('[data-yours-disclosure="Observation writers"]>summary').click(); await route.getByRole('button', { name: 'Disable writer', exact: true }).click();
   await route.getByRole('navigation', { name: 'Asset sections', exact: true }).getByRole('link', { name: 'Overview', exact: true }).click();
   await expect(reading).toContainText('9500 km'); await expect(reading).toContainText('Entered by you');
+});
+
+test('Desktop rules expose writer actions and return focus to the writer under review', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  await page.setViewportSize(desktop);
+  await page.goto(`${HARNESS_URL}?yours=demo&yours_rule_fields&yours_handoff_writer&yours_multiple_writers#yours/asset/passport/view/rules`);
+  const route = page.locator('[data-recued-yours]');
+  const sections = route.getByRole('navigation', { name: 'Asset sections', exact: true });
+  const writers = route.getByRole('region', { name: 'Observation writers', exact: true });
+  const enroll = writers.getByRole('button', { name: 'Enroll writer', exact: true });
+  const monitor = route.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Asset monitor', exact: true }) });
+  for (const control of [route.getByRole('button', { name: 'Add rule', exact: true }), enroll,
+    monitor.getByRole('button', { name: 'Review writer', exact: true }), monitor.getByText('Odometer reading, Damage condition', { exact: true })]) {
+    await expect(control).toBeInViewport({ ratio: 1 });
+  }
+
+  await sections.getByRole('link', { name: 'Overview', exact: true }).click();
+  const reading = route.locator('[data-yours-reading="odometer"]');
+  await reading.getByRole('button', { name: 'Update reading', exact: true }).click();
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('Value', { exact: true }).fill('9500');
+  await form.getByRole('button', { name: 'Save reading', exact: true }).click();
+  await expect(reading).toContainText('9500 km');
+  await sections.getByRole('link', { name: 'Rules', exact: true }).click();
+  const allRules = route.locator('[data-yours-rule]');
+  await expect(enroll).toBeVisible();
+  await expect(allRules).toHaveCount(2);
+  const savedRules = await allRules.allTextContents();
+
+  const recipe = form.getByLabel('Installed observation recipe', { exact: true });
+  const pressure = form.getByRole('checkbox', { name: 'Pressure · reading', exact: true });
+  for (const candidate of ['health', 'second']) {
+    await enroll.press('Enter');
+    await recipe.selectOption(candidate);
+    if (candidate === 'second') await pressure.check();
+    await form.getByRole('button', { name: 'Enroll writer', exact: true }).press('Enter');
+    await expect(form).toHaveCount(0);
+    await expect(enroll).toBeFocused();
+  }
+
+  const second = route.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Second monitor', exact: true }) });
+  const review = second.getByRole('button', { name: 'Review writer', exact: true });
+  await review.press('Enter');
+  await expect(recipe).toHaveValue('second');
+  await expect(pressure).toBeChecked();
+  await expect(form.getByRole('checkbox', { name: 'Odometer · reading', exact: true })).not.toBeChecked();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await form.getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+  await expect(review).toBeFocused();
+  await page.setViewportSize(desktop);
+  await expect(writers).toBeVisible();
+  await expect(review).toBeFocused();
+
+  await second.getByRole('button', { name: 'Disable writer', exact: true }).click();
+  await expect(second.getByText('Disabled', { exact: true })).toBeVisible();
+  await expect(monitor.getByText('Enabled for these fields', { exact: true })).toBeVisible();
+  expect(await allRules.allTextContents()).toEqual(savedRules);
+  await sections.getByRole('link', { name: 'Overview', exact: true }).click();
+  await expect(reading).toContainText('9500 km');
+  await expect(reading).toContainText('Entered by you');
+  expect(await page.evaluate(() => window.__assetRelationshipWrites)).toEqual([
+    { action: 'binding.save', asset_id: 'passport', recipe_id: 'health', expected_recipe_hash: 'fixture', fields: ['readings.odometer', 'observations.damage'] },
+    { action: 'binding.save', asset_id: 'passport', recipe_id: 'second', expected_recipe_hash: 'second-fixture', fields: ['readings.pressure'] },
+    { action: 'binding.disable', asset_id: 'passport', id: 'writer-second' },
+  ]);
+  expect(await page.evaluate(() => window.__assetFactWrites)).toHaveLength(1);
+  expect(await page.evaluate(() => window.__assetRuleWrites)).toEqual([]);
+  expect(await page.evaluate(() => window.__assetHandoffWrites)).toEqual([]);
 });
 
 test('Adding supporting evidence preserves the value and the explicit automatic-update handoff', async ({ page }, testInfo) => {

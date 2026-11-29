@@ -75,6 +75,9 @@ import type { McpActionStore } from '../../mcp-action-store.js';
 import type { PreflightRunSettled } from '../../preflight-resumer.js';
 import { expiredHoldSettlement, expiredRunSettlement } from '../../chat-held-writes.js';
 import type { Checkpoint } from '@recued/contracts';
+import type { WebhookDeliveryStore } from '../../storage/webhook-delivery-store.js';
+import type { EngagementStore } from '../../storage/engagement-store.js';
+import type { RecuedPlanStore } from '@recued/storage';
 
 export interface ComposeRetentionPrunersDeps {
   readonly backgroundServices: BackgroundServiceRegistry;
@@ -158,6 +161,30 @@ export interface ComposeRetentionPrunersDeps {
         'getAsk' | 'listUnresolvedAsks' | 'cancelAsk' | 'pruneHandledAsks' | 'notify'
       >
     | undefined;
+  /** D-201 — the webhook delivery store's own retention: a payload after 7 days, a delivery and its
+   *  events after 45 (their replay protection), a refused delivery's summary after 7, each only once
+   *  nothing still needs it (pending, an open dead letter, a run waiting on its payload).
+   *
+   *  ⛔⛔ ITS `prune` HAD NO CALLER (found by D-403 slice 5, 2026-11-28). The windows the spec calls
+   *  bounded held only when the owner pruned a webhook by hand in Settings or purged by date in Storage,
+   *  so every delivery and payload was kept for good. The owner: *"hook up the webhook store's auto
+   *  cleanup"*. Absent ⇒ no sweep (db-less harness), same posture as every store here. */
+  readonly webhookDeliveryStore?: Pick<WebhookDeliveryStore, 'pruneBatch'> | undefined;
+  /** The engagement store's inbound-event ledger (HubSpot / Salesforce engagement webhooks): the dedup
+   *  rows past the 24-hour replay window, which only an in-window duplicate check reads.
+   *
+   *  ⛔⛔ ITS COMPACTION HAD NO CALLER: its comment said housekeeping called it, nothing did, so every
+   *  event's row was kept for good. Wired 2026-11-28 (the owner: "do 1"). Absent ⇒ no sweep. */
+  readonly engagementLedger?: Pick<EngagementStore, 'compactInboundEventLedger'> | undefined;
+  /** D-145 — the RecuedPlan store: each plan, a signed record of one AI compose decision, says how long
+   *  it is kept (`audit_policy.retain_for_days`, 90 by default), and nothing deleted one. The pass takes
+   *  each plan once its own days are up; `clearOlderThan`, one cutoff for every plan, is the wrong tool
+   *  and still has no caller. Wired 2026-11-28 (the owner: "do 1"). Absent ⇒ no sweep. */
+  readonly recuedPlanStore?: Pick<RecuedPlanStore, 'list' | 'delete'> | undefined;
+  /** D-173 D10, built 2026-11-28 — the cleanup of turned-away Reception requests
+   *  (`reception-inbox-cleanup.ts`). ⛔ OFF until the owner sets `reception.inbox.auto_cleanup_days`: a pass
+   *  then reads the setting and does nothing. Absent ⇒ no pass (db-less harness). */
+  readonly receptionInboxCleanup?: (() => Promise<unknown>) | undefined;
   /** Time source for `pruneExpired` / `pruneOlderThan`. Defaults to
    *  `Date.now`. Test seam. */
   readonly now?: () => number;
@@ -166,6 +193,20 @@ export interface ComposeRetentionPrunersDeps {
 const HOUR_MS = 3_600_000;
 const MIN_AUDIT_INTERVAL_MS = 60_000;
 const DAY_MS = 24 * HOUR_MS;
+
+/** The webhook retention pass, a batch at a time: at most this many rows a table per transaction, and at
+ *  most this many batches a tick. Measured 2026-11-28 on the server's own encrypted database with its 64 MB
+ *  page cache, 100,000 deliveries: one pass held the server 2.5 s; in batches of 2,000 the longest hold was
+ *  0.25 s (51 batches, so two ticks). Shutdown waits for a tick in flight, so a long backlog drains over a
+ *  few hourly ticks rather than holding the stop. */
+export const WEBHOOK_RETENTION_BATCH = 2_000;
+export const WEBHOOK_RETENTION_BATCHES_PER_TICK = 25;
+
+/** The engagement ledger's compaction, a batch at a time, like the webhook pass. */
+export const ENGAGEMENT_LEDGER_COMPACT_BATCH = 5_000;
+export const ENGAGEMENT_LEDGER_BATCHES_PER_TICK = 20;
+
+const yieldToLoop = (): Promise<void> => new Promise<void>((resolve) => { setImmediate(resolve); });
 
 /** Default staleness window when the runtime-config read fails (the
  *  schema default for `preflight.stale_after_days`). */
@@ -227,6 +268,93 @@ export const composeRetentionPruners = (
           store.pruneExpired(nowOf());
         } catch {
           // Best-effort — a prune failure must not crash the server.
+        }
+      },
+      fireImmediate: true,
+    });
+  }
+
+  // D-201 — the webhook delivery store's retention, which had no caller. Hourly, like the other privacy
+  // stores, and at start-up so a server that ran without it catches up. A batch at a time, the event loop
+  // free between them: see WEBHOOK_RETENTION_BATCH.
+  if (deps.webhookDeliveryStore) {
+    const store = deps.webhookDeliveryStore;
+    deps.backgroundServices.registerInterval({
+      name: 'webhook-delivery-retention',
+      intervalMs: HOUR_MS,
+      tick: async () => {
+        try {
+          for (let batch = 0; batch < WEBHOOK_RETENTION_BATCHES_PER_TICK; batch += 1) {
+            if (!store.pruneBatch(nowOf(), WEBHOOK_RETENTION_BATCH).more) break;
+            await yieldToLoop();
+          }
+        } catch {
+          // Best-effort — a retention failure must not crash the server.
+        }
+      },
+      fireImmediate: true,
+    });
+  }
+
+  // The engagement ledger's compaction, which had no caller: hourly and at start-up, a batch at a time.
+  if (deps.engagementLedger) {
+    const ledger = deps.engagementLedger;
+    deps.backgroundServices.registerInterval({
+      name: 'engagement-inbound-ledger-compact',
+      intervalMs: HOUR_MS,
+      tick: async () => {
+        try {
+          for (let batch = 0; batch < ENGAGEMENT_LEDGER_BATCHES_PER_TICK; batch += 1) {
+            if (ledger.compactInboundEventLedger(nowOf(), ENGAGEMENT_LEDGER_COMPACT_BATCH) < ENGAGEMENT_LEDGER_COMPACT_BATCH) break;
+            await yieldToLoop();
+          }
+        } catch {
+          // Best-effort — a compaction failure must not crash the server.
+        }
+      },
+      fireImmediate: true,
+    });
+  }
+
+  // D-173 D10 — turned-away Reception requests, once the owner has chosen the days. Hourly: off, a pass
+  // reads one setting; on, it reads an index.
+  if (deps.receptionInboxCleanup) {
+    const cleanup = deps.receptionInboxCleanup;
+    deps.backgroundServices.registerInterval({
+      name: 'reception-inbox-cleanup',
+      intervalMs: HOUR_MS,
+      tick: async () => {
+        try {
+          await cleanup();
+        } catch {
+          // Best-effort — a cleanup failure must not crash the server.
+        }
+      },
+      fireImmediate: true,
+    });
+  }
+
+  // D-145 — each RecuedPlan kept for its own `retain_for_days`. Daily: the windows are months.
+  if (deps.recuedPlanStore) {
+    const plans = deps.recuedPlanStore;
+    deps.backgroundServices.registerInterval({
+      name: 'recued-plan-retention',
+      intervalMs: DAY_MS,
+      tick: async () => {
+        try {
+          const now = nowOf();
+          let deleted = 0;
+          for (const plan of await plans.list({ order: 'asc' })) {
+            const days = (plan.audit_policy as { retain_for_days?: unknown } | undefined)?.retain_for_days;
+            // ⛔ A plan whose days cannot be read is kept: a wrong guess would delete an audit record.
+            if (typeof days !== 'number' || !Number.isFinite(days) || days < 0) continue;
+            if (plan.started_at + days * DAY_MS > now) continue;
+            await plans.delete(plan.plan_id);
+            deleted += 1;
+            if (deleted % 200 === 0) await yieldToLoop();
+          }
+        } catch {
+          // Best-effort — a retention failure must not crash the server.
         }
       },
       fireImmediate: true,

@@ -11,6 +11,11 @@
  *  through without a hold, by its id, with its request's key and never its words; and
  *  `chain_unheld_undos`: each change one of them made that the owner undid, and when (Q4, §7.8).
  *
+ *  D-409 slice 3 adds two. `chain_recipe_keys`: each key a recipe's runs learn under (by hand, or by the owner's
+ *  automation), with its recipe and how it was started; such a request is a held run (`openRunRequest`), its
+ *  occasion the run. `chain_call_atoms`: a held call of such a run, learned per address (D-409 ruling 4): each atom's
+ *  signature, sealed, beside its call's answer and outcome.
+ *
  *  🔑 WHY ITS OWN AND NOT D-214'S CASES. A case leaves out messenger chats, keeps no arguments, and
  *  has no "not sure it finished"; Q5 rules messenger chats in, Q3 pins recipients and records, and
  *  Q4 resets on an unsure outcome. These rows are written from the same independent sources a case
@@ -30,11 +35,14 @@ import {
 } from '@recued/crypto';
 import {
   chainCallSignatureHash,
+  chainRecipeKeyHash,
   chainRequestKeyHash,
+  isChainRecipeStart,
   normalizeChainRequestWords,
   type ChainCallAnswer,
   type ChainCallOutcome,
   type ChainCallSignature,
+  type ChainRecipeKey,
 } from '@recued/contracts';
 
 /** The chat sub-key, as the chat store and D-214's span store take it. `null` while the vault is
@@ -60,6 +68,18 @@ export interface ChainEvidenceStore {
   /** A run a request's turn held for the owner's approval. */
   heldRun(input: { readonly run_id: string; readonly request_id: string; readonly at: number }): void;
   requestOfRun(run_id: string): string | undefined;
+  /** D-409 slice 3 — a recipe's run the owner started, or the owner's automation ran, held for approval: its own
+   *  request (`run:<run_id>`), under its recipe's key, its occasion the run, the recipe's name kept as its words. The
+   *  run is noted at once (synchronously), so its answer finds it; the sealed row is written after. A run that holds
+   *  again keeps the request it has. The key's requests older than `CHAIN_RECIPE_REQUEST_KEEP_MS` go as it opens. */
+  openRunRequest(input: {
+    readonly run_id: string;
+    readonly recipe: ChainRecipeKey;
+    readonly name: string;
+    readonly at: number;
+  }): Promise<void>;
+  /** D-409 slice 3 — the recipe key a run's request is under; undefined for a chat's request, or none. */
+  recipeKeyOfRun(run_id: string): ChainRecipeKey | undefined;
   /** The owner's answer to a held call of a request's run. Its first answer is kept: one told twice
    *  changes nothing. `signature` absent ⇒ a call that cannot be named: it is no evidence for any
    *  chain, but a refusal of it still spoils its occasion. A run no request held is not kept. */
@@ -67,6 +87,9 @@ export interface ChainEvidenceStore {
     readonly checkpoint_id: string;
     readonly run_id: string;
     readonly signature?: ChainCallSignature;
+    /** D-409 slice 3 — what the call is learned as, for a recipe's run: one atom per address
+     *  (`chainCallAtoms`). Absent ⇒ its signature, as a chat's call is. */
+    readonly atoms?: readonly ChainCallSignature[];
     readonly answer: ChainCallAnswer;
     readonly at: number;
   }): Promise<boolean>;
@@ -113,6 +136,14 @@ export interface ChainUndone {
    *  a call no chain can name). */
   readonly signature_hashes: readonly string[];
 }
+
+/** D-409 slice 3 — how long a recipe's requests are kept: twice the window, since an undo may come up to 30 days
+ *  after its run and resets the 30 days after it, so a younger request may still be needed. */
+export const CHAIN_RECIPE_REQUEST_KEEP_MS = 60 * 86_400_000;
+
+/** The id a sealed atom is bound to: its call's, and its own hash. */
+export const chainAtomSealId = (checkpoint_id: string, signature_hash: string): string =>
+  `${checkpoint_id}#${signature_hash}`;
 
 /** Seal and open what the owner reads back: the words, a call, a rule's display. Each is bound to its
  *  row (`kind`, `id`). */
@@ -188,6 +219,19 @@ export const ensureChainEvidenceSchema = (db: Database.Database): void => {
     );
     CREATE INDEX IF NOT EXISTS idx_chain_unheld_undos_key ON chain_unheld_undos (key_hash, at);
     CREATE INDEX IF NOT EXISTS idx_chain_unheld_undos_session ON chain_unheld_undos (session_id);
+    -- D-409 slice 3: the keys a recipe's runs learn under, and a held call of theirs per address.
+    CREATE TABLE IF NOT EXISTS chain_recipe_keys (
+      key_hash   TEXT PRIMARY KEY,
+      recipe_id  TEXT NOT NULL,
+      started    TEXT NOT NULL,
+      at         INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS chain_call_atoms (
+      checkpoint_id        TEXT NOT NULL,
+      signature_hash       TEXT NOT NULL,
+      signature_encrypted  TEXT NOT NULL,
+      PRIMARY KEY (checkpoint_id, signature_hash)
+    );
   `);
 };
 
@@ -240,15 +284,37 @@ export const createChainEvidenceStore = (
   const unheldRow = db.prepare('SELECT key_hash, session_id FROM chain_unheld_refs WHERE ref = ?');
   const insertUnheldUndo = db.prepare(`INSERT OR IGNORE INTO chain_unheld_undos (receipt_id, ref, key_hash, session_id, at)
     VALUES (@receipt_id, @ref, @key_hash, @session_id, @at)`);
+  const insertRecipeKey = db.prepare(`INSERT INTO chain_recipe_keys (key_hash, recipe_id, started, at)
+    VALUES (@key_hash, @recipe_id, @started, @at) ON CONFLICT(key_hash) DO UPDATE SET at = excluded.at`);
+  const recipeKeyRow = db.prepare(`SELECT k.recipe_id, k.started FROM chain_runs u
+    JOIN chain_requests r ON r.request_id = u.request_id JOIN chain_recipe_keys k ON k.key_hash = r.key_hash
+    WHERE u.run_id = ?`);
+  const insertAtom = db.prepare(`INSERT OR IGNORE INTO chain_call_atoms (checkpoint_id, signature_hash, signature_encrypted)
+    VALUES (@checkpoint_id, @signature_hash, @signature_encrypted)`);
+  const atomsOfCall = db.prepare('SELECT signature_hash FROM chain_call_atoms WHERE checkpoint_id = ?');
+  // A recipe's requests past keeping, by its key: their calls' atoms, their calls, undos and runs, then them.
+  const oldOfKey = 'SELECT request_id FROM chain_requests WHERE key_hash = @key_hash AND at < @before';
+  const pruneAtoms = db.prepare(`DELETE FROM chain_call_atoms WHERE checkpoint_id IN
+    (SELECT checkpoint_id FROM chain_calls WHERE request_id IN (${oldOfKey}))`);
+  const pruneCalls = db.prepare(`DELETE FROM chain_calls WHERE request_id IN (${oldOfKey})`);
+  const pruneUndos = db.prepare(`DELETE FROM chain_undos WHERE request_id IN (${oldOfKey})`);
+  const pruneRuns = db.prepare(`DELETE FROM chain_runs WHERE request_id IN (${oldOfKey})`);
+  const pruneRequests = db.prepare('DELETE FROM chain_requests WHERE key_hash = @key_hash AND at < @before');
+  const pruneKey = db.transaction((key_hash: string, before: number) => {
+    for (const statement of [pruneAtoms, pruneCalls, pruneUndos, pruneRuns, pruneRequests]) statement.run({ key_hash, before });
+  });
   const deleteUnheldUndos = db.prepare('DELETE FROM chain_unheld_undos WHERE session_id = ?');
   const deleteUnheld = db.prepare('DELETE FROM chain_unheld_refs WHERE session_id = ?');
   const ofSession = 'SELECT request_id FROM chain_requests WHERE session_id = ?';
+  const deleteAtoms = db.prepare(`DELETE FROM chain_call_atoms WHERE checkpoint_id IN
+    (SELECT checkpoint_id FROM chain_calls WHERE request_id IN (${ofSession}))`);
   const deleteCalls = db.prepare(`DELETE FROM chain_calls WHERE request_id IN (${ofSession})`);
   const deleteUndos = db.prepare(`DELETE FROM chain_undos WHERE request_id IN (${ofSession})`);
   const deleteRuns = db.prepare(`DELETE FROM chain_runs WHERE request_id IN (${ofSession})`);
   const deleteTurns = db.prepare(`DELETE FROM chain_turns WHERE request_id IN (${ofSession})`);
   const deleteRequests = db.prepare('DELETE FROM chain_requests WHERE session_id = ?');
   const deleteSession = db.transaction((session_id: string): number => {
+    deleteAtoms.run(session_id);
     deleteCalls.run(session_id);
     deleteUndos.run(session_id);
     deleteRuns.run(session_id);
@@ -290,10 +356,39 @@ export const createChainEvidenceStore = (
       insertRun.run(input.run_id, input.request_id, input.at);
     },
     requestOfRun,
+    async openRunRequest(input) {
+      if (requestOfRun(input.run_id) !== undefined) return;
+      const request_id = `run:${input.run_id}`;
+      const key_hash = chainRecipeKeyHash(input.recipe);
+      // The run first, and synchronously: its answer must find its request before the sealed row is written.
+      insertRun.run(input.run_id, request_id, input.at);
+      insertRecipeKey.run({ key_hash, recipe_id: input.recipe.recipe_id, started: input.recipe.started, at: input.at });
+      pruneKey(key_hash, input.at - CHAIN_RECIPE_REQUEST_KEEP_MS);
+      insertRequest.run({
+        request_id,
+        key_hash,
+        occasion: request_id,
+        session_id: `recipe:${key_hash}`,
+        words_encrypted: await seal('request', request_id, input.name.trim() || input.recipe.recipe_id),
+        at: input.at,
+      });
+    },
+    recipeKeyOfRun(run_id) {
+      const row = recipeKeyRow.get(run_id) as { recipe_id?: unknown; started?: unknown } | undefined;
+      return row !== undefined && typeof row.recipe_id === 'string' && isChainRecipeStart(row.started)
+        ? { recipe_id: row.recipe_id, started: row.started }
+        : undefined;
+    },
     async recordAnswer(input) {
       const request_id = requestOfRun(input.run_id);
       if (request_id === undefined) return false;
       const signature = input.signature;
+      // Sealed before anything is written, so a call is kept with its atoms or not at all.
+      const atoms = signature === undefined || input.atoms === undefined ? [] : await Promise.all(input.atoms.map(async (atom) => {
+        const signature_hash = chainCallSignatureHash(atom);
+        return { signature_hash, signature_encrypted: await seal('call', chainAtomSealId(input.checkpoint_id, signature_hash), JSON.stringify(atom)) };
+      }));
+      for (const atom of atoms) insertAtom.run({ checkpoint_id: input.checkpoint_id, ...atom });
       insertCall.run({
         checkpoint_id: input.checkpoint_id,
         run_id: input.run_id,
@@ -321,9 +416,14 @@ export const createChainEvidenceStore = (
         ? approved.filter((call) => call.checkpoint_id === input.checkpoint_id)
         : approved.length === 1 ? approved : [];
       const key_hash = (requestKey.get(request_id) as { key_hash?: string } | undefined)?.key_hash;
+      // A call learned per address is on a rule by its atoms.
+      const atomsOf = (checkpoint_id: string): string[] =>
+        (atomsOfCall.all(checkpoint_id) as Array<{ signature_hash: string }>).map((row) => row.signature_hash);
       return {
         ...(key_hash !== undefined ? { key_hash } : {}),
-        signature_hashes: made.flatMap((call) => (call.signature_hash !== null ? [call.signature_hash] : [])),
+        signature_hashes: made.flatMap((call) => [
+          ...(call.signature_hash !== null ? [call.signature_hash] : []), ...atomsOf(call.checkpoint_id),
+        ]),
       };
     },
     unheldRef(input) {

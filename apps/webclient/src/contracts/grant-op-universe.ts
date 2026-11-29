@@ -31,7 +31,7 @@ export interface GrantUniverseEntry {
   kind: GrantEntryKind;
   /** Display label (operation_id / collection / topic). */
   label: string;
-  /** Ops only — the ingredient/domain group label. */
+  /** Ingredient, domain, or recipe publisher group label. */
   group: string;
   /** Catalog ops only — the catalog `ingredient_id` (= the pack composition's
    *  slug, one catalog ingredient per composition), so the by-PACK view can

@@ -23,6 +23,9 @@
  *
  *  Everything here is pure: no I/O, no clock (callers pass `now`). */
 
+import {
+  RECIPIENT_SOURCES, isRecipientSource, type WriteRecipients,
+} from './ai-decided-writes.js';
 import { executionSourceContractId, type ExecutionSource } from './commits.js';
 import { OWNER_CONTRACT_ID } from './contract-definition.js';
 import { tier1CallTitle } from './grant-switch-guide.js';
@@ -242,14 +245,17 @@ export interface StopAllowingResult {
  *  - `always`: the "Always, for this recipe" the owner gave the run's caller (F3);
  *  - `this_run`: the owner's "Yes, this time" for this run, before it started (F3);
  *  - `site_pass`: a site pass for the recipe's browser writes (D-335 slice F);
+ *  - `job_pass`: an AI app's pass for them on a site until its job ends (D-402, 2026-11-23);
  *  - `grant`: "Allow in this chat", a session or batch grant, or a delegation (D-177, D-202);
  *  - `rule`: a chain rule the owner accepted (D-348);
  *  - `trigger`: a trigger's or a scheduled prompt's pre-approval (D-341 B);
  *  - `switch`: the chat's "Don't ask about browser actions" (D-341 slice A). */
-export type RunLetThroughBy = 'always' | 'this_run' | 'site_pass' | 'grant' | 'rule' | 'trigger' | 'switch';
-export const RUN_LET_THROUGH_ORDER: ReadonlyArray<RunLetThroughBy> = ['always', 'this_run', 'site_pass', 'grant', 'rule', 'trigger', 'switch'];
-/** The kinds a "Stop allowing" ends (ruling 12): what stands beyond this run, for its caller and recipe. */
-export const RUN_LET_THROUGH_STOPPABLE: ReadonlySet<RunLetThroughBy> = new Set(['always', 'site_pass', 'grant', 'rule']);
+export type RunLetThroughBy = 'always' | 'this_run' | 'site_pass' | 'job_pass' | 'grant' | 'rule' | 'trigger' | 'switch';
+export const RUN_LET_THROUGH_ORDER: ReadonlyArray<RunLetThroughBy> = ['always', 'this_run', 'site_pass', 'job_pass', 'grant', 'rule',
+  'trigger', 'switch'];
+/** The kinds a "Stop allowing" ends (ruling 12): what stands beyond this run, for its caller and recipe. A job's pass
+ *  is one: it stands until the job ends, and "Stop allowing" ends every pass of the app's for the recipe. */
+export const RUN_LET_THROUGH_STOPPABLE: ReadonlySet<RunLetThroughBy> = new Set(['always', 'site_pass', 'job_pass', 'grant', 'rule']);
 
 /** D-402 slice F5 (§7.10) — which of a run's writes ran without asking, and what let them: on the run's
  *  response, for the owner's run page and, in words, for the model. A browser batch is one write. */
@@ -305,6 +311,9 @@ export interface TriggerPreapprovalView extends TriggerPreapprovalRow {
   /** The recipe's steps that ask an AI (ruling 8): its AI decides what these writes carry. Empty
    *  for a recipe without one, or one that is gone. */
   readonly ai_steps: readonly string[];
+  /** D-409 slice 4 — the writes it covers that reach someone, and whom (`describeTriggerPreapprovalReach`). Absent
+   *  when none names whom it reaches, and from a server before it. */
+  readonly reach?: readonly TriggerPreapprovalReach[];
   /** The owner's words for it. */
   readonly description: string;
 }
@@ -531,15 +540,118 @@ export const triggerPreapprovalWhen = (kind: TriggerPreapprovalKind, recipe: str
 /** A label set mid-sentence: a sentence's capital lowered, an op id left as it is. */
 const midSentence = (label: string): string => (/^[A-Z][a-z]/u.test(label) ? `${label[0]!.toLowerCase()}${label.slice(1)}` : label);
 
+// ── D-409 slice 4 — a pre-approval says whom it reaches ──────────────────────────────────────────────
+// The owner (2026-11-28): *"choose knowingly"*. "Always allow for this trigger" covers a recipe's writes, not whom
+// they reach, so wherever it is offered or shown it says whom each one reaches (`writeRecipients`).
+
+/** One write a pre-approval covers that names whom it reaches. */
+export interface TriggerPreapprovalReach {
+  /** The write in the owner's words (`write_labels`). */
+  readonly label: string;
+  readonly recipients: WriteRecipients;
+}
+
+/** Whom the trigger's own event names, by trigger. */
+const EVENT_RECIPIENT: Readonly<Record<TriggerPreapprovalKind, string>> = {
+  webhook: 'whoever its webhook call names',
+  reception: 'whoever fills in its form',
+  event_trigger: 'whoever its event names',
+  auto_run: 'whoever its event names',
+  schedule: 'whoever its run is given',
+  prompt_schedule: 'whoever its scheduled prompt names',
+};
+
+/** "a", "a and b", "a, b and c". */
+const joinAnd = (parts: readonly string[]): string =>
+  parts.length <= 1 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]!}`;
+
+/** The recipe's own recipients: up to three, then how many more. */
+const listedRecipients = (values: readonly string[]): string =>
+  values.length <= 3 ? joinAnd(values) : `${values.slice(0, 2).join(', ')} and ${String(values.length - 2)} more`;
+
+/** Whom a write reaches, in the owner's words, for the trigger that runs it: "whoever writes to you",
+ *  "ann@example.com and ben@example.com", "the people in its settings and whoever its AI picks". A value Recued
+ *  cannot trace reads "anyone". */
+export const writeRecipientsInWords = (recipients: WriteRecipients, kind: TriggerPreapprovalKind): string => {
+  if (recipients.sources.includes('unknown')) return 'anyone';
+  const parts: string[] = [];
+  for (const source of recipients.sources) {
+    const words = source === 'ai' ? 'whoever its AI picks'
+      : source === 'sender' ? 'whoever writes to you'
+        : source === 'visitor' ? 'whoever fills in its form'
+          : source === 'event' ? EVENT_RECIPIENT[kind]
+            : source === 'found' ? 'the people it looks up'
+              // A recipe a scheduled prompt starts takes its settings from the prompt's AI.
+              : source === 'settings' ? (kind === 'prompt_schedule' ? EVENT_RECIPIENT.prompt_schedule : 'the people in its settings')
+                : source === 'connection' ? 'the address its connection names'
+                  : recipients.fixed.length > 0 ? listedRecipients(recipients.fixed) : 'the people the recipe names';
+    if (!parts.includes(words)) parts.push(words);
+  }
+  return joinAnd(parts);
+};
+
+/** "Who it reaches: whoever writes to you." For writes that reach different people, each by its name: "Who it
+ *  reaches: whoever writes to you (send an email); #general (post a message)." Undefined when none names whom. */
+export const describeTriggerPreapprovalReach = (
+  reach: readonly TriggerPreapprovalReach[] | undefined,
+  kind: TriggerPreapprovalKind,
+): string | undefined => {
+  if (reach === undefined || reach.length === 0) return undefined;
+  const phrases = reach.map((write) => writeRecipientsInWords(write.recipients, kind));
+  if (new Set(phrases).size === 1) return `Who it reaches: ${phrases[0]!}.`;
+  return `Who it reaches: ${reach.map((write, i) => `${phrases[i]!} (${midSentence(write.label)})`).join('; ')}.`;
+};
+
+/** A stored reach read back (it round-trips through a checkpoint's JSON), or undefined: one this version cannot read
+ *  says nothing rather than something wrong. */
+export const readTriggerPreapprovalReach = (value: unknown): TriggerPreapprovalReach[] | undefined => {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 20) return undefined;
+  const reach: TriggerPreapprovalReach[] = [];
+  for (const item of value) {
+    if (!record(item) || typeof item.label !== 'string' || item.label.trim() === '' || item.label.length > 200) return undefined;
+    const recipients = item.recipients;
+    if (!record(recipients) || !Array.isArray(recipients.sources) || recipients.sources.length === 0
+      || !recipients.sources.every(isRecipientSource)) return undefined;
+    const fixed = recipients.fixed;
+    if (!Array.isArray(fixed) || fixed.length > 50
+      || !fixed.every((value): value is string => typeof value === 'string' && value.trim() !== '' && value.length <= 320)) return undefined;
+    const sources = recipients.sources as readonly unknown[];
+    reach.push({ label: item.label, recipients: { sources: RECIPIENT_SOURCES.filter((source) => sources.includes(source)), fixed: [...fixed] } });
+  }
+  return reach;
+};
+
 /** "Once a run", "Up to 3 times a run"; for a row with no count (ruling 5), "Every time it runs". */
 export const triggerPreapprovalPerRun = (max_per_run: number): string =>
   max_per_run === TRIGGER_PREAPPROVAL_WHOLE_RECIPE ? 'Every time it runs'
     : max_per_run === 1 ? 'Once a run' : `Up to ${String(max_per_run)} times a run`;
 
-/** Its terms, where the owner sees one: "Once a run · used 4 times · until you end it". */
+/** Its terms, where the owner sees one: "Once a run · used 4 times · until you turn it off". */
 export const triggerPreapprovalTerms = (row: Pick<TriggerPreapprovalRow, 'max_per_run' | 'uses'>): string =>
   `${triggerPreapprovalPerRun(row.max_per_run)} · `
-    + `${row.uses === 0 ? 'not used yet' : row.uses === 1 ? 'used once' : `used ${String(row.uses)} times`} · until you end it`;
+    + `${row.uses === 0 ? 'not used yet' : row.uses === 1 ? 'used once' : `used ${String(row.uses)} times`} · until you turn it off`;
+
+/** D-409 ruling 13 (the owner: "then the text should say what it does") — the off switch for an automation's
+ *  "Always allow". It ends that and anything else that lets the automation's runs of the recipe go without asking
+ *  ("Allow this session", a learned rule); the automation keeps running. Ruling 14 (the owner: "should it be
+ *  something like turn off always allow?"): the label names what it turns off, never the automation. */
+export const TRIGGER_PREAPPROVAL_TURN_OFF = 'Turn off Always allow';
+
+/** "Its schedule keeps running it", "It keeps running on its own": what goes on once it is turned off. */
+export const triggerPreapprovalKeepsRunning = (kind: TriggerPreapprovalKind): string =>
+  kind === 'auto_run' ? 'It keeps running on its own'
+    : kind === 'prompt_schedule' ? 'It keeps running on its schedule'
+      : `${TRIGGER_WORDS[kind][0]!.toUpperCase()}${TRIGGER_WORDS[kind].slice(1)} keeps running it`;
+
+/** What "Turn off Always allow" says before it turns it off: "Its schedule keeps running it. From now on it asks you before
+ *  these changes." */
+export const triggerPreapprovalTurnOffConfirm = (kind: TriggerPreapprovalKind): string =>
+  `${triggerPreapprovalKeepsRunning(kind)}. From now on it asks you before these changes.`;
+
+/** What it says once turned off, its card gone, so it names what is off: "Always allow is off. Its schedule keeps
+ *  running it, and asks you before these changes." */
+export const triggerPreapprovalTurnedOff = (kind: TriggerPreapprovalKind): string =>
+  `Always allow is off. ${triggerPreapprovalKeepsRunning(kind)}, and asks you before these changes.`;
 
 /** What the owner is told about a recipe that asks an AI, beside its pre-approvals (ruling 8). */
 export const TRIGGER_PREAPPROVAL_AI_NOTE = 'Its AI decides what it writes.';
@@ -558,11 +670,16 @@ export const describeTriggerPreapproval = (
   recipe_name: string,
   labels: readonly string[] = row.writes,
   ai_steps: readonly string[] = [],
-): string =>
-  `${recipe_name}, ${triggerPreapprovalWhen(row.trigger.kind, 'it')}, may do ${labels.length === 1 ? 'this' : 'these'} `
+  /** D-409 slice 4 — whom its writes reach, said before its AI. */
+  reach?: readonly TriggerPreapprovalReach[],
+): string => {
+  const reaches = describeTriggerPreapprovalReach(reach, row.trigger.kind);
+  return `${recipe_name}, ${triggerPreapprovalWhen(row.trigger.kind, 'it')}, may do ${labels.length === 1 ? 'this' : 'these'} `
     + `without asking: ${labels.map(midSentence).join('; ')}. `
+    + `${reaches !== undefined ? `${reaches} ` : ''}`
     + `${ai_steps.length > 0 ? `${triggerPreapprovalAiNote(row.writes)} ` : ''}`
-    + `${triggerPreapprovalPerRun(row.max_per_run)}, until you end it.`;
+    + `${triggerPreapprovalPerRun(row.max_per_run)}, until you turn it off.`;
+};
 
 /** B6 — a recipe a scheduled prompt starts, in the owner's words: "Save readings, when your scheduled
  *  prompt Morning bills runs it, may do this without asking: …". Its AI decides what it writes: the
@@ -572,10 +689,14 @@ export const describePromptRecipePreapproval = (
   recipe_name: string,
   prompt_title: string,
   labels: readonly string[] = row.writes,
-): string =>
-  `${recipe_name}, when your scheduled prompt ${prompt_title} runs it, may do ${labels.length === 1 ? 'this' : 'these'} `
-    + `without asking: ${labels.map(midSentence).join('; ')}. ${TRIGGER_PREAPPROVAL_AI_NOTE} `
-    + `${triggerPreapprovalPerRun(row.max_per_run)}, until you end it.`;
+  /** D-409 slice 4 — whom its writes reach, said before its AI. */
+  reach?: readonly TriggerPreapprovalReach[],
+): string => {
+  const reaches = describeTriggerPreapprovalReach(reach, 'prompt_schedule');
+  return `${recipe_name}, when your scheduled prompt ${prompt_title} runs it, may do ${labels.length === 1 ? 'this' : 'these'} `
+    + `without asking: ${labels.map(midSentence).join('; ')}. ${reaches !== undefined ? `${reaches} ` : ''}${TRIGGER_PREAPPROVAL_AI_NOTE} `
+    + `${triggerPreapprovalPerRun(row.max_per_run)}, until you turn it off.`;
+};
 
 // ── D-341 slice B2 — granted from an ask ───────────────────────────────────────────────────────
 
@@ -594,6 +715,8 @@ export interface TriggerPreapprovalOffer {
   readonly asks_ai?: true;
   /** B6 — a recipe a scheduled prompt started: the version of the prompt's text that started it. */
   readonly prompt_sha256?: string;
+  /** D-409 slice 4 — the recipe's writes that reach someone, and whom: the offer says so. */
+  readonly reach?: readonly TriggerPreapprovalReach[];
 }
 
 /** A persisted offer read back (it round-trips through the checkpoint's JSON), or undefined: an
@@ -618,6 +741,10 @@ export const readTriggerPreapprovalOffer = (value: unknown): TriggerPreapprovalO
     // B6 — a recipe a scheduled prompt started; any other kind never carries one.
     ...(kind === 'prompt_schedule' && typeof value.prompt_sha256 === 'string' && /^[0-9a-f]{64}$/u.test(value.prompt_sha256)
       ? { prompt_sha256: value.prompt_sha256 } : {}),
+    ...(() => {
+      const reach = readTriggerPreapprovalReach(value.reach);
+      return reach !== undefined ? { reach } : {};
+    })(),
   };
 };
 
@@ -645,29 +772,42 @@ export const TRIGGER_PREAPPROVAL_ASK_GRANT = { max_per_run: 1 } as const;
 
 /** What the answer lets happen, said before the question: its own paragraph, like the site
  *  answers' (`renderBrowserPassBlock`). It says where to end it: there is no end date. */
-export const describeTriggerPreapprovalOffer = (offer: TriggerPreapprovalOffer, recipe_name: string): string =>
+export const describeTriggerPreapprovalOffer = (
+  offer: TriggerPreapprovalOffer,
+  recipe_name: string,
+  /** D-409 slice 2 — the ask already said its AI decides what it writes, of the write it holds: said once. */
+  opts: { readonly ai_said?: boolean } = {},
+): string =>
   // B6 — a recipe a scheduled prompt starts: named, since the prompt is what runs on its schedule.
   offer.prompt_sha256 !== undefined
     ? `“${triggerPreapprovalOfferOption(offer).label}” stops asking about this write when it runs ${recipe_name} on its `
-      + 'schedule, once a run, until you end it on the scheduled prompt\'s page or under Contracts. Its AI decides what it '
-      + 'writes. A change to its prompt or to the recipe asks you again.'
+      + 'schedule, once a run, until you turn it off on the scheduled prompt\'s page or under Contracts.'
+      + reachSaid(offer)
+      + `${opts.ai_said === true ? '' : ` ${TRIGGER_PREAPPROVAL_AI_NOTE}`} A change to its prompt or to the recipe asks you again.`
   : offer.op === TRIGGER_PREAPPROVAL_BROWSER_OP
     ? `“${triggerPreapprovalOfferOption(offer).label}” stops asking about its browser actions, on any site, `
       + `${triggerPreapprovalWhen(offer.trigger.kind, recipe_name)}, up to `
-      + `${String(TRIGGER_PREAPPROVAL_BROWSER_PER_RUN)} a run, until you end it on the `
+      + `${String(TRIGGER_PREAPPROVAL_BROWSER_PER_RUN)} a run, until you turn it off on the `
       + `${TRIGGER_NOUNS[offer.trigger.kind]}'s page or under Contracts. Sites you blocked, putting your files into `
       + 'a page and sign-in codes still ask. Its AI decides what it does. A change to its prompt asks you again.'
     : offer.trigger.kind === 'prompt_schedule'
       ? `“Always allow for this ${TRIGGER_NOUNS[offer.trigger.kind]}” stops asking about this write `
-        + `${triggerPreapprovalWhen(offer.trigger.kind, recipe_name)}, once a run, until you end it on the `
+        + `${triggerPreapprovalWhen(offer.trigger.kind, recipe_name)}, once a run, until you turn it off on the `
         + `${TRIGGER_NOUNS[offer.trigger.kind]}'s page or under Contracts.`
-        + `${offer.asks_ai === true ? ` ${TRIGGER_PREAPPROVAL_AI_NOTE}` : ''} A change to its prompt asks you again.`
+        + `${offer.asks_ai === true && opts.ai_said !== true ? ` ${TRIGGER_PREAPPROVAL_AI_NOTE}` : ''} A change to its prompt asks you again.`
       // D-402 ruling 10 — a trigger's "Always allow" covers every write of the recipe's version.
       : `“Always allow for this ${TRIGGER_NOUNS[offer.trigger.kind]}” stops asking about what ${recipe_name} writes `
-        + `${triggerPreapprovalWhen(offer.trigger.kind, 'it')}, until you end it on the `
+        + `${triggerPreapprovalWhen(offer.trigger.kind, 'it')}, until you turn it off on the `
         + `${TRIGGER_NOUNS[offer.trigger.kind]}'s page or under Contracts. Deleting, anything that needs your review `
         + 'and anything set to ask every time still ask.'
-        + `${offer.asks_ai === true ? ` ${TRIGGER_PREAPPROVAL_AI_NOTE}` : ''} A change to the recipe asks you again.`;
+        + reachSaid(offer)
+        + `${offer.asks_ai === true && opts.ai_said !== true ? ` ${TRIGGER_PREAPPROVAL_AI_NOTE}` : ''} A change to the recipe asks you again.`;
+
+/** D-409 slice 4 — " Who it reaches: …", or nothing. */
+const reachSaid = (offer: Pick<TriggerPreapprovalOffer, 'reach' | 'trigger'>): string => {
+  const said = describeTriggerPreapprovalReach(offer.reach, offer.trigger.kind);
+  return said !== undefined ? ` ${said}` : '';
+};
 
 // ── D-341 slice B2b — granted on the trigger's page ────────────────────────────────────────────
 
@@ -682,6 +822,8 @@ export interface TriggerPreapprovalChoiceWrite {
   readonly offerable: boolean;
   /** Why not, in the owner's words, when it is not. */
   readonly reason?: string;
+  /** D-409 slice 4 — whom it reaches, when it names anyone: the page says so beside it. */
+  readonly recipients?: WriteRecipients;
 }
 
 /** One recipe a trigger starts, with what its page may grant for it. */

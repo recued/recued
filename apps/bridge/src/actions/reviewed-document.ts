@@ -1,7 +1,7 @@
 /** Chrome's document ID is the dispatch target, not a tab lookup hint.
  * Functions injected below are deliberately self-contained. They do not
  * capture extension variables across Chrome's serialization boundary. */
-import { BRIDGE_REVIEW_DOCUMENT_LIMIT, isBridgeDocumentIdentity, isBrowserClickRefusal,
+import { BRIDGE_REVIEW_DOCUMENT_LIMIT, isBridgeDocumentIdentity, isBrowserClickRefusal, readBrowserClickPoint, readBrowserClickModifiers,
   type BridgeAction, type BridgeDocumentIdentity } from '@recued/contracts';
 import type { ActionExecutorOutcome } from '../queue/dispatcher.js';
 import { clickPageElement, fillPageField, readNavigationGuard, readPageField } from './page-fields.js';
@@ -126,6 +126,10 @@ export const executeReviewedBridgeDocument = async (
   if (navigationGuard === null || navigationGuard && (action !== 'click' || !named.ref || navigationGuard.before_url !== document.url)) return blocked();
   const clickCount = args.click_count;
   if (clickCount !== undefined && (action !== 'click' || clickCount !== 2 || navigationGuard)) return blocked();
+  const clickPoint = readBrowserClickPoint(args.click_point);
+  if (args.click_point !== undefined && (action !== 'click' || clickPoint === undefined || navigationGuard)) return blocked();
+  const clickModifiers = readBrowserClickModifiers(args.click_modifiers);
+  if (args.click_modifiers !== undefined && (action !== 'click' || clickModifiers === undefined || navigationGuard)) return blocked();
   let results: Awaited<ReturnType<DocumentScripting['executeScript']>>;
   // Read, fill and click run the field functions the ordinary executor runs,
   // with the reviewed address checked inside the same injection (`page-fields.ts`).
@@ -134,7 +138,8 @@ export const executeReviewedBridgeDocument = async (
     : action === 'fill'
       ? scripting.executeScript({ target, func: fillPageField, args: [named.selector ?? '', args.value, document.url, ...ref] })
       : scripting.executeScript({ target, func: clickPageElement, args: [named.selector ?? '', document.url,
-        ...(clickCount === 2 ? [named.ref ?? null, null, null, null, null, null, null, null, clickCount]
+        ...(clickCount === 2 || clickPoint || clickModifiers ? [named.ref ?? null, null, null, null, null, null, null, null, clickCount ?? null,
+          ...(clickModifiers ? [clickPoint ?? null, clickModifiers] : clickPoint ? [clickPoint] : [])]
           : [...ref, ...(navigationGuard ? [null, navigationGuard.after_url] : [])])] }));
   } catch {
     // An injection rejection can follow navigation or loss of acknowledgement.

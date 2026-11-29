@@ -177,6 +177,7 @@ export interface UploadCreateInput {
   readonly size_cap_bytes: number;
   readonly fingerprint?: string | null;
   readonly source_ip_hash?: string | null;
+  readonly file_update?: import('@recued/contracts').FileVersionUpdateTarget;
   readonly now?: number;
 }
 
@@ -367,6 +368,7 @@ export const createUploadChunkCore = <F>(
         mime_reported: input.mime_reported,
         scratch_path,
         source_ip_hash: input.source_ip_hash ?? null,
+        ...(input.file_update ? { file_update: input.file_update } : {}),
         now,
         ttl_ms: ttlMs,
       });

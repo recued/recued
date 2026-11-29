@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { dirname, join } from 'node:path';
 import { FILE_PREVIEW_MAX_BYTES, type FilePreviewConverter, type RunAnchorStatus, type RecipeDefinition, type FileLifecycleMutation } from '@recued/contracts';
 import { createConnectionStore } from '../../../../backend/server/src/storage/connection-store.js';
 import { createWorkEntityStore, ensureWorkEntitySchema } from '../../../../backend/server/src/storage/work-entity-store.js';
@@ -8,6 +9,8 @@ import { wireFileSourceBoot } from '../../../../backend/server/src/file-source-b
 import type { ChatBroadcastEmitter } from '../../../../backend/server/src/chat-orchestrator.js';
 import { createCollectionRegistry } from '../../../../backend/server/src/collections/registry.js';
 import { makeFileReadRpcHandlers } from '../../../../backend/server/src/file-read-rpc-handler.js';
+import { makeUploadHandlers } from '../../../../backend/server/src/upload-handler.js';
+import { createWebclientUploadService } from '../../../../backend/server/src/upload/webclient-upload-service.js';
 import type { WsClient } from '../../../../backend/server/src/ws-server.js';
 import { createQueueFixture } from './chat-queue-backend.js';
 import { handleFileRead } from '../../../../backend/server/src/collections/file/file-read-handler.js';
@@ -107,11 +110,16 @@ export const createFileLifecycleFixture = async (broadcast: ChatBroadcastEmitter
     ws: null,
     realm: 'e2e',
     instance_id: 'paired-test',
+    token_instance_id: 'paired-test',
     display_name: 'file-lifecycle-e2e',
     connected_at: 0,
   };
+  const upload = createWebclientUploadService({ db: f.db, blobs: f.blobs!,
+    uploadsRoot: join(dirname(f.blobs!.root), 'version-uploads'), inboundFileCollection: f.files! });
+  const uploadHandlers = makeUploadHandlers({ service: upload })!.handlers;
   const fileId = f.files!.list({ platform: 'file', slug: 'received', limit: 10 })[0]!.record_id;
   return { ...f, fileId, cloudSource, previewConversion: conversionControl,
+    uploadFrame: (frame: Uint8Array) => upload.handleChunkFrame('paired-test', frame),
     close() {
       if (pendingConversion) {
         const finisher = takeResumedRunFinisher(pendingConversion.run);
@@ -135,9 +143,14 @@ export const createFileLifecycleFixture = async (broadcast: ChatBroadcastEmitter
       if (method === 'data.file.attachments.get') return handlers[method]({ record_id: String(args.record_id) }, client);
       if (method === 'data.file.read') return handlers[method]({ ...args, record_id: String(args.record_id) }, client);
       if (method === 'data.file.usage') return handlers[method](args as Parameters<typeof handlers[typeof method]>[0], client);
+      if (method === 'data.file.versions.restore') return handlers[method](args as unknown as Parameters<typeof handlers[typeof method]>[0], client);
       if (method === 'data.file.rename') return handlers[method]({ record_id: String(args.record_id), revision: String(args.revision), filename: String(args.filename) }, client);
       if (method === 'data.file.mutate') return handlers[method]({ record_id: String(args.record_id), revision: String(args.revision),
-        action: args.action as FileLifecycleMutation['action'] }, client);
+        action: args.action as FileLifecycleMutation['action'], ...(args.delete_scope ? { delete_scope: args.delete_scope as FileLifecycleMutation['delete_scope'] } : {}) }, client);
+      if (Object.hasOwn(uploadHandlers, method)) {
+        const handle = uploadHandlers[method as keyof typeof uploadHandlers] as (input: never, context: WsClient) => Promise<unknown>;
+        return handle(args as never, client);
+      }
       if (method === 'collection.listInstances') return { instances: [{ platform: 'file', slug: 'received', adapter_type: 'received',
         auth_state: 'healthy', last_synced_at: Date.now(), caps: { read: 'yes', write: 'no', delete: 'no', watch: 'none', mirror: 'full', auth: 'none', path_style: 'posix' } }] };
       if (method === 'collection.list') return { records: f.files!.list({ platform: 'file', slug: 'received', limit: 100,

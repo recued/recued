@@ -78,6 +78,15 @@ describe('D-225 — the drift badge', () => {
     expect(badge.action).toBe('generate');
   });
 
+  it('⛔ never offers to generate a pack beside one that already serves the server', () => {
+    // D-225 amendment (2026-11-27): the owner removed the duplicate generated
+    // pack; an offer here would bring it straight back.
+    const badge = mcpPackBadge(status({ status: 'no_pack', covered_by: ['officeroutines'] }));
+    expect(badge.tone).toBe('ok');
+    expect(badge.action).toBeUndefined();
+    expect(badge.detail).not.toMatch(/officeroutines/);
+  });
+
   it('every status produces a non-empty label and detail', () => {
     // No status may render as a blank the eye slides past.
     for (const s of ['no_pack', 'unknown', 'current', 'drifted'] as const) {

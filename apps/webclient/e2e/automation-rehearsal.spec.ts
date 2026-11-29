@@ -8,6 +8,102 @@ const runAndReview = async (page: Page) => {
   await page.getByRole('button', { name: 'Review configuration activation', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Review exact configuration', exact: true })).toBeVisible();
 };
+
+test('desktop rehearsal keeps review actions in view and returns focus through resize and expiry', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.goto('/automation-rehearsal-harness.html?route=1&seed=1&kind=trigger');
+  await page.getByRole('button', { name: 'Back to Triggers', exact: true }).click();
+  await page.locator('[data-recued-trigger-workspace] button.automation-rule-select').click();
+  const pane = page.getByRole('region', { name: 'Trigger details', exact: true });
+  await pane.locator('summary').filter({ hasText: /^Rehearsal and reviewed activation$/ }).click();
+  await runAndReview(page);
+
+  const dialog = page.getByRole('dialog', { name: 'Review exact configuration', exact: true });
+  const heading = dialog.getByRole('heading', { name: 'Review exact configuration', exact: true });
+  const body = dialog.getByRole('region', { name: 'Review details', exact: true });
+  const close = dialog.getByRole('button', { name: 'Close', exact: true });
+  const activate = dialog.getByRole('button', { name: 'Activate reviewed configuration', exact: true });
+  const review = page.getByRole('button', { name: 'Review configuration activation', exact: true });
+  await expect(heading).toBeFocused();
+  await expect(dialog).toContainText('Fixture automation · Saved scenario version 1');
+  await expect(body.getByRole('region', { name: 'Scenario results' })).toContainText('1 passed · 0 failed');
+  const configuration = body.getByRole('region', { name: 'Configuration comparison' });
+  await expect(configuration.locator('pre').first()).toContainText('"enabled": false');
+  await expect(configuration.locator('pre').last()).toContainText('"enabled": true');
+  const readScroll = () => body.evaluate(node => node.scrollTop);
+  const reviewScroll = await body.evaluate(node => node.scrollHeight - node.clientHeight);
+  expect(reviewScroll).toBeGreaterThan(0);
+  await body.press('End');
+  await expect.poll(readScroll).toBe(reviewScroll);
+  await page.evaluate(() => dispatchEvent(new Event('refresh-automation')));
+  await expect(body).toBeFocused();
+  expect(await readScroll()).toBe(reviewScroll);
+  await expect(close).toBeInViewport({ ratio: 1 });
+  await expect(activate).toBeInViewport({ ratio: 1 });
+
+  await page.keyboard.press('Tab'); await expect(close).toBeFocused();
+  await page.keyboard.press('Tab'); await expect(activate).toBeFocused();
+  await page.keyboard.press('Tab'); await expect(body).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(review).toBeFocused();
+  await review.press('Enter');
+  await expect(heading).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(dialog).toHaveCount(0);
+  const inline = page.getByRole('region', { name: 'Activation review', exact: true });
+  await expect(inline.getByRole('heading', { name: 'Review exact configuration', exact: true })).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(heading).toBeFocused();
+  await page.evaluate(() => { const instant = Date.now() + 16 * 60_000; Date.now = () => instant; });
+  await expect(dialog.getByRole('status')).toContainText('Scenario test expired');
+  await expect(activate).toBeDisabled();
+  await activate.dispatchEvent('click');
+  await close.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Test saved configuration', exact: true })).toBeFocused();
+  expect((await fixture(page)).calls.filter((item: { method: string }) => item.method === 'automation.rehearsal.activate')).toHaveLength(0);
+});
+
+test('desktop rehearsal recovers the original activation after closing a lost reply', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.goto('/automation-rehearsal-harness.html?scenario=lost-activation&seed=1&hold-activation');
+  await runAndReview(page);
+  const dialog = page.getByRole('dialog', { name: 'Review exact configuration', exact: true });
+  const activate = dialog.getByRole('button', { name: 'Activate reviewed configuration', exact: true });
+  const close = dialog.getByRole('button', { name: 'Close', exact: true });
+  const writeCalls = async () => (await fixture(page)).calls.filter((item: { method: string }) => item.method === 'automation.rehearsal.activate');
+
+  await activate.press('Enter');
+  await expect(activate).toHaveAttribute('aria-busy', 'true');
+  await expect(close).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeVisible();
+  await activate.dispatchEvent('click');
+  await expect.poll(async () => (await writeCalls()).length).toBe(1);
+  await page.evaluate(() => dispatchEvent(new Event('finish-rehearsal')));
+  await expect(dialog.getByRole('alert')).toContainText('Activation reply lost');
+  await expect(dialog.getByRole('alert')).toBeInViewport({ ratio: 1 });
+  await expect(activate).toBeFocused();
+  await close.press('Enter');
+  const review = page.getByRole('button', { name: 'Review configuration activation', exact: true });
+  await expect(review).toBeFocused();
+  await page.evaluate(() => { const instant = Date.now() + 16 * 60_000; Date.now = () => instant; });
+  await review.press('Enter');
+  await expect(dialog.getByRole('status')).toContainText('Retry activation to check the recorded request');
+  await activate.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  const status = page.getByRole('status');
+  await expect(status).toContainText('Committed configuration revision 1');
+  await expect(status).toBeFocused();
+  const calls = await writeCalls();
+  expect(calls).toHaveLength(2);
+  expect(calls[1]?.args).toEqual(calls[0]?.args);
+  const saved = await fixture(page);
+  expect(saved.applied).toBe(1);
+  expect(saved.calls.filter((item: { method: string }) => item.method === 'automation.rehearsal.prepare')).toHaveLength(1);
+});
+
 for (const width of [280]) {
   test(`distinguishes saved proof from working and unadded scenario edits at ${width}px`, async ({ page }) => {
     await open(page, width);

@@ -977,6 +977,31 @@ describe('D-200 Slice 6g.4 — bootstrapReceptionRoute: pair selector', () => {
     route.dispose();
   });
 
+  it('opens it by itself when the form has an "Always allow" in force, so its "End it" shows (D-409 ruling 12)', async () => {
+    const fakeDoc = makeFakeDocument();
+    const root = makeFakeElement('div');
+    const { shell } = makeFakeShell();
+    const fc = makeFakeConn();
+    const on = (method: string, payload?: unknown): Promise<unknown> => method === 'collection.contract.triggerPreapprovalChoices'
+      ? (fc.calls.push({ method, payload }), Promise.resolve({ recipes: [{ recipe_id: 'intake', recipe_name: 'Intake',
+        ai_steps: [], writes: [], preapprovals: [{ id: 'tpa_1', state: 'live' }] }] }))
+      : fc.conn(method, payload);
+    const route = bootstrapReceptionRoute({
+      ...baseOpts(root, fakeDoc, shell, on),
+      initialSection: 'endpoints',
+      initialSubview: 'pair',
+      initialKind: '-intake_1',
+    });
+    await flush();
+    const content = root.childList[0]!.childList.find(n=>n.attrs.has('data-recued-reception-route-content'))!;
+    const section = content.childList[1]!.childList[0]!;
+    expect(section.childList[0]!.textContent).toBe('What it may do without asking');
+    expect((section as unknown as { open?: boolean }).open).toBe(true);
+    // Still asked once: the page's question was this form's.
+    expect(fc.calls.filter((call) => call.method === 'collection.contract.triggerPreapprovalChoices')).toHaveLength(1);
+    route.dispose();
+  });
+
   it('routes an intake-row pair action with the endpoint id as an encoded segment', () => {
     const fakeDoc = makeFakeDocument();
     const root = makeFakeElement('div');

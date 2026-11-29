@@ -112,6 +112,7 @@ import {
  *  WITH it; two stylesheets drift exactly the way two renderers do, just less
  *  visibly. */
 export const RECIPE_RESULT_HOST_ATTR = 'data-recued-result-host';
+export const RECIPE_RESULT_WIDE_TABLE_ATTR = 'data-recued-result-wide-table';
 /** D-display-mode P5 — stamped when this panel is a screen rather than a pane.
  *  An ATTRIBUTE and not a class so the type scale below can key off it without
  *  competing with the class list the detail section already carries. */
@@ -2275,8 +2276,10 @@ const renderTableResultSection = (
     </div>
     ${editState.error === null ? '' : `<p role="alert" class="recipes-result-file-error">${e(editState.error)}</p>`}`;
 
+  const columnCount = columns.length + Number(selectable) + Number(canCompose);
+  const wideTable = columnCount >= 5 || groupField !== null;
   const table = `
-    <div class="recipes-result-table-wrap" data-recued-scroll-rail>
+    <div class="recipes-result-table-wrap" data-recued-scroll-rail${wideTable ? ` ${RECIPE_RESULT_WIDE_TABLE_ATTR}` : ''}>
       <table class="recipes-result-table">
         <thead>
           <tr>${selectable ? `<th class="recipes-result-select-cell"><input type="checkbox"
@@ -2297,8 +2300,7 @@ const renderTableResultSection = (
         No rows yet. Add a row to get started.
       </td></tr>`
     : bodyEntries.map(({ row, rowIndex, groupLabel, groupCount }) => groupLabel !== undefined
-      ? `<tr class="recipes-result-group-row"><th scope="rowgroup" colspan="${
-        String(columns.length + (canCompose ? 1 : 0) + (selectable ? 1 : 0))}">${
+      ? `<tr class="recipes-result-group-row"><th scope="rowgroup" colspan="${String(columnCount)}">${
         e(groupLabel)} <span
         class="recipes-result-group-count">${String(groupCount ?? 0)}</span></th></tr>`
       : `

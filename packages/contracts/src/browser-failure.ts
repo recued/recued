@@ -284,10 +284,16 @@ export const readBrowserFailure = (error: unknown): BrowserFailure | undefined =
   if (details.ready_failure !== undefined && (!isBrowserReadinessFailure(details.ready_failure) || value.slug !== 'dom-act'
     || error.code !== 'DOM_CHECK_FAILED' || !progress(details.batch_progress) || details.ready_failure.step !== details.batch_progress.failed_step
     || details.check_failure !== undefined || details.binding_mismatch !== undefined || details.navigation_boundary !== undefined)) return undefined;
+  // A selector miss after a completed step can carry a diagnostic view if
+  // every earlier effect has a receipt and the page is still identified.
+  const selectorMiss = error.code === 'DOM_SELECTOR_NOT_FOUND' && progress(details.batch_progress)
+    && details.batch_progress.completed_steps.length > 0
+    && details.batch_progress.effects.every(effect => effect.attempted === effect.acknowledged);
   if (details.failure_observation !== undefined && (!isBrowserFailureObservation(details.failure_observation) || value.slug !== 'dom-act'
     || !progress(details.batch_progress) || details.failure_observation.step !== details.batch_progress.failed_step
     || details.batch_progress.current_page !== details.failure_observation.current_page
     || !isBrowserConditionFailure(details.check_failure) && !isBrowserReadinessFailure(details.ready_failure) && !isBrowserDocumentBindingMismatch(details.binding_mismatch)
+      && !selectorMiss
     || details.post_action !== undefined)) return undefined;
   if (details.binding_mismatch !== undefined && (!isBrowserDocumentBindingMismatch(details.binding_mismatch) || value.slug !== 'dom-act'
     || error.code !== 'DOM_SELECTOR_MISSING' || !progress(details.batch_progress) || details.batch_progress.current_page !== details.binding_mismatch.page

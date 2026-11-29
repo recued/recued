@@ -19,6 +19,8 @@ import type {
   StoragePurgePreviewRequest,
   StoragePurgeRunRequest,
   StoragePurgeRunResult,
+  StorageKeepFromRequest,
+  StorageKeepFromResult,
 } from '../owner-storage.js';
 import type { WriteRuleRow, WriteRuleSuggestionRow } from '../write-approval-rule.js';
 import type { BodyNumbersMode } from '../body-numbers.js';
@@ -35,15 +37,18 @@ import type { ArchiveRemoteBackup, ArchiveRemoteDestination, ArchiveRemoteTarget
 import type { BackupWatchdogDrillStart, BackupWatchdogDrillUpdate, BackupWatchdogSave, BackupWatchdogStatus } from '../backup-watchdog.js';
 import type {
   MailWorkCreateRequest, MailWorkDeleteRequest, MailWorkDeleteResult, MailWorkDetail, MailWorkListRequest, MailWorkListResult,
-  MailWorkSearchResult, MailWorkUpdateRequest,
+  MailWorkSearchResult, MailWorkThreadChatRequest, MailWorkThreadChatResult, MailWorkUpdateRequest,
+  MailWorkChatThreadsRequest, MailWorkChatThreadsResult, MailWorkThreadChatStatus, MailWorkThreadChatStatusRequest,
+  MailWorkReviseDraftRequest, MailWorkReplyPrepareSetRequest, MailWorkReplyPrepareState,
 } from '../mail-work.js';
 import type { ListPageFields, ListPageRequest } from './list-page.js';
+import type { RecordChatOpenResult, RecordChatRequest, RecordChatStatus } from '../record-chat.js';
 import type { MissedSchedulePolicy } from '../missed-schedule-policy.js';
 import type { SpreadsheetImportDeclaration } from '../spreadsheet-import.js';
 import type { MailboxSetting } from '../mailbox-settings.js';
 import type { BrowserSetting } from '../browser-settings.js';
 import type { RecipeSimulationRequest, RecipeSimulationResult } from '../recipe-simulation.js';
-import type { MailDraft, MailDraftSummary, MailDraftCreateRequest, MailDraftUpdateRequest, MailDraftDeleteRequest } from '../mail-drafts.js';
+import type { MailDraft, MailDraftSummary, MailDraftCreateRequest, MailDraftUpdateRequest, MailDraftDeleteRequest, MailDraftListRequest } from '../mail-drafts.js';
 import type {
   MailFactEmailContent,
   MailFactEmailRef,
@@ -111,6 +116,7 @@ import type {
   EngagementsResolverArgs,
   EngagementsResolverResult,
 } from '../engagement.js';
+import type { ProjectCopySourceRequest, ProjectCopySourcePage, ProjectCopyRequest, ProjectCopyResult } from '../project-copy.js';
 import type {
   WorkEntityLinkedFromRpcRequest,
   WorkEntityLinkedFromRpcResponse,
@@ -248,6 +254,8 @@ import type {
   WebhookDeliveryListResponse,
   WebhookDeliveryRetentionPruneRequest,
   WebhookDeliveryRetentionPruneResponse,
+  WebhookDeliveryKeepRequest,
+  WebhookDeliveryKeepResponse,
   WebhookDeadLetterActionRequest,
   WebhookDeadLetterActionResponse,
   WebhookDeadLetterListRequest,
@@ -1094,6 +1102,8 @@ export interface ServerRecentNotification {
 export interface ServerPendingAskDetail {
   readonly label: string;
   readonly value: string;
+  /** D-409 — an AI step wrote this value: the card shows it whole, a message up to 4,096 characters. */
+  readonly ai_written?: true;
 }
 
 export interface ServerPendingAsk {
@@ -1655,6 +1665,7 @@ export type ServerRpcRegistry = {
   'mail.follow_up.delivery_report.get': RpcMethodSpec<{ id: string }, MailFollowUpReplyTarget>;
   'mail.follow_up.reply.get': RpcMethodSpec<{ id: string }, MailFollowUpReplyTarget>;
   'mail.follow_up.reply_notification.set': RpcMethodSpec<MailFollowUpReplyNotification, MailFollowUp>;
+  'mail.follow_up.reply_preparation.set': RpcMethodSpec<import('../mail-follow-up.js').MailFollowUpReplyPreparation, MailFollowUp>;
   'mail.follow_up.list': RpcMethodSpec<MailFollowUpList | undefined, MailFollowUpPage>;
   'mail.follow_up.send.capabilities': RpcMethodSpec<undefined, {
     available: boolean; scheduled?: boolean; waiting_for?: boolean;
@@ -1668,6 +1679,19 @@ export type ServerRpcRegistry = {
   'mail.follow_up.send.get': RpcMethodSpec<{ id: string }, import('../mail-follow-up-send.js').MailFollowUpSendIntent | null>;
   'mail.follow_up.send.cancel': RpcMethodSpec<{ id: string; expected_revision: number }, import('../mail-follow-up-send.js').MailFollowUpSendIntent>;
   'mail.work.list': RpcMethodSpec<MailWorkListRequest | undefined, MailWorkListResult>;
+  'mail.work.thread_chat': RpcMethodSpec<MailWorkThreadChatRequest, MailWorkThreadChatResult>;
+  /** D-408 — whether an email's thread has a Chat with history. Links nothing. */
+  'mail.work.thread_chat_status': RpcMethodSpec<MailWorkThreadChatStatusRequest, MailWorkThreadChatStatus>;
+  /** D-408 — the threads a Chat follows, with what is new since its last answer. */
+  'mail.work.chat_threads': RpcMethodSpec<MailWorkChatThreadsRequest, MailWorkChatThreadsResult>;
+  /** D-408 — hand a saved reply draft to its thread's Chat (linking one if needed), so an answer can revise it. */
+  'mail.work.revise_draft': RpcMethodSpec<MailWorkReviseDraftRequest, MailWorkThreadChatResult>;
+  /** D-408 slice 8 — prepare an answer when a new reply arrives in this Chat's linked email, or stop. */
+  'mail.work.reply_prepare.set': RpcMethodSpec<MailWorkReplyPrepareSetRequest, MailWorkReplyPrepareState>;
+  /** D-408 slice 3 — the lasting Chat of a contact, calendar event, project, booking or commitment, linked on first open. */
+  'record_chat.open': RpcMethodSpec<RecordChatRequest, RecordChatOpenResult>;
+  /** D-408 slice 3 — whether that record has a Chat with history. Links nothing. */
+  'record_chat.status': RpcMethodSpec<RecordChatRequest, RecordChatStatus>;
   'mail.work.get': RpcMethodSpec<{ id: string }, MailWorkDetail>;
   'mail.work.create': RpcMethodSpec<MailWorkCreateRequest, MailWorkDetail>;
   'mail.work.update': RpcMethodSpec<MailWorkUpdateRequest, MailWorkDetail>;
@@ -1675,7 +1699,7 @@ export type ServerRpcRegistry = {
   'mail.work.search': RpcMethodSpec<{ query: string }, MailWorkSearchResult>;
   'mail.work.delete': RpcMethodSpec<MailWorkDeleteRequest, MailWorkDeleteResult>;
   'mail.drafts.get': RpcMethodSpec<{ draft_id: string }, MailDraft>;
-  'mail.drafts.list': RpcMethodSpec<{ cursor?: string; limit?: number; query?: string; sender_mail_instance?: string }, { drafts: MailDraftSummary[]; next_cursor: string | null }>;
+  'mail.drafts.list': RpcMethodSpec<MailDraftListRequest, { drafts: MailDraftSummary[]; next_cursor: string | null }>;
   'mail.drafts.update': RpcMethodSpec<MailDraftUpdateRequest, MailDraft>;
   'mail.drafts.delete': RpcMethodSpec<MailDraftDeleteRequest, { deleted: true }>;
   'preapproval.prepare': RpcMethodSpec<PreparePreapproval, PreapprovalResult>;
@@ -4221,6 +4245,13 @@ export type ServerRpcRegistry = {
     WebhookDeliveryRetentionPruneResponse
   >;
 
+  /** D-201 (2026-11-28) — keep one delivery past retention ("Keep this message"), or stop keeping it.
+   *  Owner only. */
+  'webhook.delivery.keep': RpcMethodSpec<
+    WebhookDeliveryKeepRequest,
+    WebhookDeliveryKeepResponse
+  >;
+
   /** D-201 Slice 10B — one ingress's unresolved dead letters, newest first,
    *  with the server's count against its review limit. Owner only. */
   'webhook.delivery.dead_letter.list': RpcMethodSpec<
@@ -4779,8 +4810,8 @@ export type ServerRpcRegistry = {
   >;
   /** D-341 slice B1 — let a webhook, a schedule or an event trigger run one recipe's named writes
    *  without asking: for the recipe's installed version (pinned here; any change ends it), once a run
-   *  unless `max_per_run` says more (100 at most), `max_uses` times (100 at most) for `ttl_ms` (30
-   *  days at most), the ceilings when absent. `bad_request` when a write is not one of the recipe's
+   *  unless `max_per_run` says more (100 at most), until the owner ends it (ruling 10: no use cap, no
+   *  end date). `bad_request` when a write is not one of the recipe's
    *  own steps' ops or the trigger does not start the recipe; `not_found` when the recipe is not
    *  installed. Never covers a `destructive` op or one held at `approval: 'always'`. Owner surface
    *  only, reserved out of MCP with the rest of `collection.contract.`. Audited
@@ -4795,8 +4826,10 @@ export type ServerRpcRegistry = {
     void,
     { preapprovals: TriggerPreapprovalView[] }
   >;
-  /** D-341 slice B1 — end a trigger pre-approval now; its trigger's next write asks again. Audited
-   *  `trigger_preapproval_revoked`; `not_found` for an unknown id. */
+  /** D-341 slice B1 — end a trigger pre-approval now; its trigger's next write asks again. D-409 ruling 13: and the
+   *  session grants and rules its automation's runs of the recipe carry ("Allow this session", a learned rule), so
+   *  nothing lets them go without asking; the automation keeps running. Audited `trigger_preapproval_revoked`, with
+   *  what else it ended; `not_found` for an unknown id. */
   'collection.contract.revokeTriggerPreapproval': RpcMethodSpec<
     { id: string },
     { preapproval: TriggerPreapprovalView }
@@ -6570,6 +6603,7 @@ export type ServerRpcRegistry = {
     void,
     {
       sources: ReadonlyArray<import('../source-primitive.js').SourceRegistration>;
+      task_repeat_available?: true;
     }
   >;
   /* ⛔ `set_enabled` / `set_default` / `clear_default` were DELETED with the
@@ -6601,6 +6635,8 @@ export type ServerRpcRegistry = {
   'work_entity.search': RpcMethodSpec<WorkEntitySearchRpcRequest, WorkEntitySearchRpcResponse>;
   'work_entity.project.attention': RpcMethodSpec<WorkEntityProjectAttentionRpcRequest, WorkEntityProjectAttentionRpcResponse>;
   'work_entity.project.items': RpcMethodSpec<WorkEntityProjectItemsRpcRequest, WorkEntityProjectItemsRpcResponse>;
+  'work_entity.project.copy.source': RpcMethodSpec<ProjectCopySourceRequest, ProjectCopySourcePage>;
+  'work_entity.project.copy.create': RpcMethodSpec<ProjectCopyRequest, ProjectCopyResult>;
   'work_entity.list': RpcMethodSpec<
     WorkEntityListRpcRequest,
     WorkEntityListRpcResponse
@@ -6622,6 +6658,10 @@ export type ServerRpcRegistry = {
   'work_entity.task.mark_done': RpcMethodSpec<
     WorkEntityTaskMarkDoneRpcRequest,
     WorkEntityTaskMarkDoneRpcResponse
+  >;
+  'work_entity.task.repeat.change': RpcMethodSpec<
+    import('../task-repeat.js').TaskRepeatChangeRequest,
+    { entity: Extract<import('../work-entities.js').WorkEntity, { _kind: 'task' }> }
   >;
   /** D-325 — semantic closes from the owner's Today and entity surfaces. */
   'work_entity.commitment.fulfill': RpcMethodSpec<
@@ -6719,6 +6759,9 @@ export type ServerRpcRegistry = {
   'storage.purge.preview': RpcMethodSpec<StoragePurgePreviewRequest, StoragePurgePreview>;
   /** D-403 — delete them, as previewed: the same kind, cutoff and count, within the token's minute. */
   'storage.purge.run': RpcMethodSpec<StoragePurgeRunRequest, StoragePurgeRunResult>;
+  /** D-403 — move a mailbox's or a calendar's start date back: its copies from then on are fetched
+   *  again, as copies, never news. It restarts that collection's sync, so the pause refuses it. */
+  'storage.copies.keep_from': RpcMethodSpec<StorageKeepFromRequest, StorageKeepFromResult>;
   'records.outbox.list': RpcMethodSpec<RecordsOutboxListRequest, RecordsOutboxOverview>;
   /** P2/F2 change review — a bounded keyset page of a pack's change history.
    *  ⛔ NOT `records.outbox.list`, which is the DELIVERY diagnostic (ordered by
@@ -6771,9 +6814,10 @@ export type ServerRpcRegistry = {
   'data.file.attachments.conversation': RpcMethodSpec<import('../file-lifecycle.js').ConversationFileListRequest, import('../file-lifecycle.js').ConversationFileListResult>;
   'data.file.attachments.list': RpcMethodSpec<import('../file-lifecycle.js').FileAttachmentListRequest, import('../file-lifecycle.js').FileAttachmentListResult>;
   'data.file.attachments.get': RpcMethodSpec<{ record_id: string }, import('../file-lifecycle.js').FileAttachmentSelection>;
-  'data.file.usage': RpcMethodSpec<{ record_id: string }, import('../file-lifecycle.js').FileLifecyclePreview>;
+  'data.file.usage': RpcMethodSpec<import('../file-lifecycle.js').FileUsageRequest, import('../file-lifecycle.js').FileLifecyclePreview>;
   'data.file.rename': RpcMethodSpec<import('../file-lifecycle.js').FileRenameRequest, import('../file-lifecycle.js').FileLifecyclePreview>;
   'data.file.mutate': RpcMethodSpec<import('../file-lifecycle.js').FileLifecycleMutation, import('../file-lifecycle.js').FileLifecyclePreview>;
+  'data.file.versions.restore': RpcMethodSpec<import('../file-lifecycle.js').FileRestoreVersionRequest, import('../file-lifecycle.js').FileLifecyclePreview>;
 
   // ── data.mirror.search read pair-RPC (D-174 #22 — feeds the mirror
   //    drill-down's name→entity_id picker). Keyword-searches the local
@@ -7160,7 +7204,10 @@ export type ServerRpcRegistry = {
    *  via `onDeleted`. */
   /** Owner's bounded message reader and send-capable reply handoff. */
   'collection.mail.message.attachments': RpcMethodSpec<import('../mail-compose/message.js').MailMessageAttachmentsRequest, import('../mail-compose/message.js').MailMessageAttachmentsSnapshot>;
-  'collection.mail.message.get': RpcMethodSpec<import('../mail-compose/message.js').MailMessageRef, import('../mail-compose/message.js').MailMessageSnapshot>;
+  'collection.mail.message.get': RpcMethodSpec<
+    import('../mail-compose/message.js').MailMessageRef | import('../mail-compose/message.js').MailReplyOriginalRequest,
+    import('../mail-compose/message.js').MailMessageSnapshot
+  >;
   /** Paired owner's explicit read/star action, verified by the mailbox before reflection. */
   'collection.mail.message.updateState': RpcMethodSpec<import('../mail-compose/message.js').MailMessageStateChange, import('../mail-compose/message.js').MailMessageStateResult>;
   'collection.mail.conversation.get': RpcMethodSpec<import('../mail-compose/message.js').MailConversationRequest, import('../mail-compose/message.js').MailConversationSnapshot>;
@@ -7741,6 +7788,7 @@ export type ServerRpcRegistry = {
   >;
   'chat.session.get': RpcMethodSpec<import('../chat.js').ChatSessionGetRequest, unknown>;
   'chat.session.create': RpcMethodSpec<{ title?: string; creation_id?: string }, { session_id: string }>;
+  'chat.session.branch': RpcMethodSpec<import('../chat.js').ChatSessionBranchRequest, import('../chat.js').ChatSessionBranchResult>;
   'chat.session.rename': RpcMethodSpec<import('../chat.js').ChatSessionRenameRequest, import('../chat.js').ChatSessionRenameResult>;
   'chat.session.delete': RpcMethodSpec<{ session_id: string }, { ok: true }>;
   'chat.session.mark_seen': RpcMethodSpec<{ session_id: string }, { ok: true }>;
@@ -8781,6 +8829,20 @@ export type ServerRpcRegistry = {
     import('../reception-inbox.js').ReceptionInboxRejectInput,
     import('../reception-inbox.js').ReceptionInboxRejectResult
   >;
+  // 2026-11-28 (D-173 D10) — keep one turned-away request past the cleanup, and export them all. Owner only.
+  'reception.inbox.keep': RpcMethodSpec<
+    import('../reception-inbox.js').ReceptionInboxKeepInput,
+    import('../reception-inbox.js').ReceptionInboxKeepResult
+  >;
+  'reception.inbox.export': RpcMethodSpec<
+    Record<string, never> | undefined,
+    import('../reception-inbox.js').ReceptionInboxExportResult
+  >;
+  // 2026-11-28 — remove one turned-away request (its file in Data → Files goes only through Data → Files).
+  'reception.inbox.remove': RpcMethodSpec<
+    import('../reception-inbox.js').ReceptionInboxRemoveInput,
+    import('../reception-inbox.js').ReceptionInboxRemoveResult
+  >;
 
   // ── recued.com account binding (D-175 P5) ───────────────────────
   //
@@ -9115,8 +9177,15 @@ export const SERVER_RPC_METHODS = [
   'mail.follow_up.get', 'mail.follow_up.start', 'mail.follow_up.check', 'mail.follow_up.cancel', 'mail.follow_up.reschedule', 'mail.follow_up.list',
   'mail.follow_up.send.capabilities', 'mail.follow_up.send.get', 'mail.follow_up.send.cancel',
   'mail.follow_up.task.get', 'mail.follow_up.task.set', 'mail.follow_up.task.list', 'mail.follow_up.task.create', 'mail.follow_up.task.context',
-  'mail.follow_up.reply.get', 'mail.follow_up.delivery_report.get', 'mail.follow_up.replacement.create', 'mail.follow_up.reply_notification.set',
+  'mail.follow_up.reply.get', 'mail.follow_up.delivery_report.get', 'mail.follow_up.replacement.create', 'mail.follow_up.reply_notification.set', 'mail.follow_up.reply_preparation.set',
   'mail.work.list',
+  'mail.work.thread_chat',
+  'mail.work.thread_chat_status',
+  'mail.work.chat_threads',
+  'mail.work.revise_draft',
+  'mail.work.reply_prepare.set',
+  'record_chat.open',
+  'record_chat.status',
   'mail.work.get',
   'mail.work.create',
   'mail.work.update',
@@ -9478,6 +9547,8 @@ export const SERVER_RPC_METHODS = [
   'webhook.delivery.rejected.list',
   // D-201 Slice 5B2B2B1 — owner-triggered, eligibility-respecting retention.
   'webhook.delivery.retention.prune',
+  // D-201 (2026-11-28) — the owner keeps one delivery past retention.
+  'webhook.delivery.keep',
   // D-201 Slice 10B — owner review of dead letters: inspect, try again, close.
   'webhook.delivery.dead_letter.list',
   'webhook.delivery.dead_letter.requeue',
@@ -9770,10 +9841,13 @@ export const SERVER_RPC_METHODS = [
   'work_entity.search',
   'work_entity.project.attention',
   'work_entity.project.items',
+  'work_entity.project.copy.source',
+  'work_entity.project.copy.create',
   'work_entity.list',
   'work_entity.get',
   'work_entity.upsert',
   'work_entity.task.mark_done',
+  'work_entity.task.repeat.change',
   'work_entity.commitment.fulfill',
   'work_entity.commitment.cancel',
   'work_entity.refund_credits.read',
@@ -9804,6 +9878,7 @@ export const SERVER_RPC_METHODS = [
   'storage.kinds.read',
   'storage.purge.preview',
   'storage.purge.run',
+  'storage.copies.keep_from',
   'records.outbox.list',
   'records.changes.list',
   'records.outbox.retire',
@@ -9824,6 +9899,7 @@ export const SERVER_RPC_METHODS = [
   'data.file.usage',
   'data.file.rename',
   'data.file.mutate',
+  'data.file.versions.restore',
   'data.mirror.search',
   'data.contact.engagements.list',
   'server.getBootstrap',
@@ -9988,6 +10064,7 @@ export const SERVER_RPC_METHODS = [
   'chat.session.get',
   'chat.session.mark_seen',
   'chat.session.create',
+  'chat.session.branch',
   'chat.session.rename',
   'chat.session.delete',
   'chat.session.export',
@@ -10217,6 +10294,10 @@ export const SERVER_RPC_METHODS = [
   'reception.inbox.list',
   'reception.inbox.approve',
   'reception.inbox.reject',
+  // 2026-11-28 (D-173 D10) — keep a turned-away request; export them; remove one.
+  'reception.inbox.keep',
+  'reception.inbox.export',
+  'reception.inbox.remove',
   // D-175 P5 — recued.com account binding pair-RPC. Reserved local-UI
   // only — `account.` is in `MCP_RESERVED_RPC_PREFIXES` (the MCP ratchet
   // asserts the prefix stays reserved).

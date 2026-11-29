@@ -47,7 +47,7 @@ const SINGLE: Readonly<Record<string, (args: Readonly<Record<string, unknown>>) 
 };
 
 /** The steps after which the batch reads the tab again, to say what the step changed. */
-const READS_AFTER = new Set(['type', 'click', 'press', 'seek', 'submit', 'hover', 'drag', 'scroll', 'go', 'back', 'reload', 'close', 'upload']);
+const READS_AFTER = new Set(['type', 'click', 'press', 'seek', 'submit', 'hover', 'wheel', 'drag', 'scroll', 'go', 'back', 'reload', 'close', 'upload']);
 
 /** One step of an Act batch. Undefined for a kind this does not know: the batch refuses it itself. */
 const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserCommand[] | undefined => {
@@ -72,9 +72,11 @@ const actStepCommands = (step: Readonly<Record<string, unknown>>): BrowserComman
       if (byText) commands.push(onPage('inspect'));
       commands.push(onPage('click', { ...within,
         ...(step.count === 2 ? { click_count: 2 } : {}),
+        ...(step.point !== undefined ? { click_point: step.point } : {}),
+        ...(step.modifiers !== undefined ? { click_modifiers: step.modifiers } : {}),
         ...(typeof step.download_wait === 'number' ? { download_wait_ms: step.download_wait * 1000 } : {}) }));
       break;
-    case 'press': case 'submit': case 'hover': case 'download':
+    case 'press': case 'submit': case 'hover': case 'wheel': case 'download':
       if (byText) commands.push(onPage('inspect'));
       commands.push(onPage(step.do === 'download' ? 'download_file' : step.do));
       break;

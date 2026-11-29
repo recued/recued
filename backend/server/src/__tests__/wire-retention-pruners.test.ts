@@ -2,7 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Checkpoint } from '@recued/contracts';
 import { buildAuditEntry } from '@recued/storage';
 
-import { composeRetentionPruners } from '../composition/bin/wire-retention-pruners.js';
+import { createInMemoryCollection, createRecuedPlanStore } from '@recued/storage';
+import type { RecuedPlan } from '@recued/contracts';
+import {
+  composeRetentionPruners,
+  WEBHOOK_RETENTION_BATCH,
+  WEBHOOK_RETENTION_BATCHES_PER_TICK,
+  ENGAGEMENT_LEDGER_COMPACT_BATCH,
+  ENGAGEMENT_LEDGER_BATCHES_PER_TICK,
+} from '../composition/bin/wire-retention-pruners.js';
 import { HELD_WRITE_EXPIRED_MESSAGE } from '../chat-held-writes.js';
 
 type RegisteredInterval = {
@@ -597,3 +605,166 @@ describe('composeRetentionPruners now seam and call independence', () => {
     expect(secondStore.pruneExpired).toHaveBeenCalledWith(222);
   });
 });
+
+// D-201 (2026-11-28, the owner: "hook up the webhook store's auto cleanup") — the webhook delivery store's
+// retention had no caller, so its 7- and 45-day windows held only when the owner pruned by hand.
+describe('D-201 — the webhook delivery store\'s retention runs on its own', () => {
+  const store = (results: boolean[]) => {
+    const calls: Array<[number, number]> = [];
+    let i = 0;
+    return {
+      calls,
+      pruneBatch: vi.fn((at: number, limit: number) => {
+        calls.push([at, limit]);
+        const more = results[i] ?? false;
+        i += 1;
+        return { payloads_deleted: 0, outbox_rows_deleted: 0, events_deleted: 0, deliveries_deleted: 0, rejected_summaries_deleted: 0, more };
+      }),
+    };
+  };
+
+  it('⛔⛔ REGISTERS, hourly and at start-up — its `prune` had no caller at all', () => {
+    const registration = composeWithDeps({ webhookDeliveryStore: store([]) })
+      .find((r) => r.name === 'webhook-delivery-retention');
+    expect(registration).toMatchObject({ intervalMs: 3_600_000, fireImmediate: true });
+  });
+
+  it('⚠ and does NOT register without the store — the db-less posture', () => {
+    expect(composeWithDeps().map((r) => r.name)).not.toContain('webhook-delivery-retention');
+  });
+
+  it('works a batch at a time with the injected clock, while a batch says there is more', async () => {
+    const s = store([true, true, false, true]);
+    const [registration] = composeWithDeps({ webhookDeliveryStore: s, now: () => 4_242 })
+      .filter((r) => r.name === 'webhook-delivery-retention');
+    await registration!.tick();
+    // Three batches: the third said it was done, so the fourth result is never asked for.
+    expect(s.calls).toEqual([[4_242, WEBHOOK_RETENTION_BATCH], [4_242, WEBHOOK_RETENTION_BATCH], [4_242, WEBHOOK_RETENTION_BATCH]]);
+  });
+
+  it('⛔ stops at its batches a tick: shutdown waits for a tick in flight, so a backlog drains over ticks', async () => {
+    const s = store(Array.from({ length: WEBHOOK_RETENTION_BATCHES_PER_TICK + 10 }, () => true));
+    const [registration] = composeWithDeps({ webhookDeliveryStore: s })
+      .filter((r) => r.name === 'webhook-delivery-retention');
+    await registration!.tick();
+    expect(s.calls).toHaveLength(WEBHOOK_RETENTION_BATCHES_PER_TICK);
+  });
+
+  it('⛔ lets the server run between batches', async () => {
+    // Something queued on the event loop while the tick works runs before its second batch.
+    const order: string[] = [];
+    const s = {
+      pruneBatch: vi.fn(() => {
+        order.push('batch');
+        if (order.length === 1) setImmediate(() => order.push('server'));
+        return { payloads_deleted: 0, outbox_rows_deleted: 0, events_deleted: 0, deliveries_deleted: 0, rejected_summaries_deleted: 0, more: order.filter((o) => o === 'batch').length < 2 };
+      }),
+    };
+    const [registration] = composeWithDeps({ webhookDeliveryStore: s })
+      .filter((r) => r.name === 'webhook-delivery-retention');
+    await registration!.tick();
+    expect(order).toEqual(['batch', 'server', 'batch']);
+  });
+
+  it('a throwing batch does not crash the tick', async () => {
+    const s = { pruneBatch: vi.fn(() => { throw new Error('db gone'); }) };
+    const [registration] = composeWithDeps({ webhookDeliveryStore: s })
+      .filter((r) => r.name === 'webhook-delivery-retention');
+    await expect(Promise.resolve(registration!.tick())).resolves.toBeUndefined();
+  });
+});
+
+// 2026-11-28 (the owner: "do 1") — two more cleanups that had no caller.
+describe('the engagement ledger\'s compaction and each plan\'s own retention run on their own', () => {
+  it('⛔⛔ the ledger compacts hourly and at start-up, a batch at a time, until a batch comes back short', async () => {
+    const calls: Array<[number, number | undefined]> = [];
+    const results = [ENGAGEMENT_LEDGER_COMPACT_BATCH, ENGAGEMENT_LEDGER_COMPACT_BATCH, 17, ENGAGEMENT_LEDGER_COMPACT_BATCH];
+    const ledger = { compactInboundEventLedger: vi.fn((now: number, limit?: number) => { calls.push([now, limit]); return results[calls.length - 1] ?? 0; }) };
+    const [registration] = composeWithDeps({ engagementLedger: ledger, now: () => 777 })
+      .filter((r) => r.name === 'engagement-inbound-ledger-compact');
+    expect(registration).toMatchObject({ intervalMs: 3_600_000, fireImmediate: true });
+    await registration!.tick();
+    expect(calls).toEqual([[777, ENGAGEMENT_LEDGER_COMPACT_BATCH], [777, ENGAGEMENT_LEDGER_COMPACT_BATCH], [777, ENGAGEMENT_LEDGER_COMPACT_BATCH]]);
+    // And never more than its batches a tick.
+    const full = { compactInboundEventLedger: vi.fn(() => ENGAGEMENT_LEDGER_COMPACT_BATCH) };
+    const [again] = composeWithDeps({ engagementLedger: full }).filter((r) => r.name === 'engagement-inbound-ledger-compact');
+    await again!.tick();
+    expect(full.compactInboundEventLedger).toHaveBeenCalledTimes(ENGAGEMENT_LEDGER_BATCHES_PER_TICK);
+  });
+
+  it('⛔⛔ each plan goes once its own days are up; one whose days cannot be read stays', async () => {
+    const DAY = 86_400_000;
+    const NOW = 1_000 * DAY;
+    const plan = (plan_id: string, ageDays: number, retain_for_days: unknown) =>
+      ({ plan_id, started_at: NOW - ageDays * DAY, audit_policy: { retain_for_days, high_assurance: false, redact_user_request: false } });
+    const stored = [plan('old-90', 100, 90), plan('young-90', 30, 90), plan('old-365', 100, 365), plan('zero', 1, 0),
+      plan('broken', 500, 'ninety'), plan('negative', 500, -1)];
+    const deleted: string[] = [];
+    const plans = {
+      list: vi.fn(async (opts?: { order?: string }) => { expect(opts).toEqual({ order: 'asc' }); return stored; }),
+      delete: vi.fn(async (id: string) => { deleted.push(id); return true; }),
+    };
+    const [registration] = composeWithDeps({ recuedPlanStore: plans, now: () => NOW })
+      .filter((r) => r.name === 'recued-plan-retention');
+    expect(registration).toMatchObject({ intervalMs: 86_400_000, fireImmediate: true });
+    await registration!.tick();
+    expect(deleted).toEqual(['old-90', 'zero']);
+  });
+
+  it('⚠ neither registers without its store, and a failing pass does not crash the tick', async () => {
+    const names = composeWithDeps().map((r) => r.name);
+    expect(names).not.toContain('engagement-inbound-ledger-compact');
+    expect(names).not.toContain('recued-plan-retention');
+    const [ledgerTick] = composeWithDeps({ engagementLedger: { compactInboundEventLedger: () => { throw new Error('db gone'); } } })
+      .filter((r) => r.name === 'engagement-inbound-ledger-compact');
+    await expect(Promise.resolve(ledgerTick!.tick())).resolves.toBeUndefined();
+    const [planTick] = composeWithDeps({ recuedPlanStore: { list: async () => { throw new Error('db gone'); }, delete: async () => true } })
+      .filter((r) => r.name === 'recued-plan-retention');
+    await expect(Promise.resolve(planTick!.tick())).resolves.toBeUndefined();
+  });
+});
+
+describe('each plan\'s own retention, over the real plan store', () => {
+  it('⛔ reads the days a real, validated plan carries, and deletes only the plans past them', async () => {
+    const DAY = 86_400_000;
+    const NOW = 1_800_000_000_000;
+    const store = createRecuedPlanStore(createInMemoryCollection<RecuedPlan>());
+    // As the plan store's own tests build one: the validator gates every append.
+    const plan = (plan_id: string, ageDays: number, retain_for_days: number): RecuedPlan => ({
+      plan_id, goal_id: 'goal-1', user_request: 'compose a reply', considered_sources: [], capacity_checks: [],
+      included_context: [], omitted_context: [], selection_trace: { recipe_candidates_considered: 0, recipe_candidates_selected: [],
+        recipe_candidates_dropped: [], commitment_context_pulled: false, commitment_rows_count: 0, catalog_section_counts: {},
+        catalog_short_circuited: false },
+      model_tier: 'fast', ai_provider: 'anthropic', ai_model_id: 'claude-haiku-4-5', primitive_calls: [], status: 'completed',
+      user_visible_internal_steps: [], user_response: 'ok', user_events: [], provenance_links: [],
+      audit_policy: { retain_for_days, high_assurance: false, redact_user_request: false },
+      started_at: NOW - ageDays * DAY, completed_at: NOW - ageDays * DAY + 1_000,
+    } as RecuedPlan);
+    await store.append(plan('past-its-90', 120, 90));
+    await store.append(plan('within-its-90', 60, 90));
+    await store.append(plan('within-its-365', 120, 365));
+    const [registration] = composeWithDeps({ recuedPlanStore: store, now: () => NOW })
+      .filter((r) => r.name === 'recued-plan-retention');
+    await registration!.tick();
+    const left = (await store.list({ order: 'asc' })).map((p) => p.plan_id).sort();
+    expect(left).toEqual(['within-its-365', 'within-its-90']);
+  });
+});
+
+// D-173 D10 (2026-11-28) — the cleanup of turned-away Reception requests: registered whenever it can run;
+// whether it clears anything is the owner's setting, read inside each pass.
+describe('the Reception inbox cleanup', () => {
+  it('registers hourly and at start-up, runs the pass, and a failing pass does not crash the tick', async () => {
+    let ran = 0;
+    const [registration] = composeWithDeps({ receptionInboxCleanup: async () => { ran += 1; } })
+      .filter((r) => r.name === 'reception-inbox-cleanup');
+    expect(registration).toMatchObject({ intervalMs: 3_600_000, fireImmediate: true });
+    await registration!.tick();
+    expect(ran).toBe(1);
+    expect(composeWithDeps().map((r) => r.name)).not.toContain('reception-inbox-cleanup');
+    const [failing] = composeWithDeps({ receptionInboxCleanup: async () => { throw new Error('db gone'); } })
+      .filter((r) => r.name === 'reception-inbox-cleanup');
+    await expect(Promise.resolve(failing!.tick())).resolves.toBeUndefined();
+  });
+});
+

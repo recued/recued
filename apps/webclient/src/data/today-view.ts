@@ -513,6 +513,8 @@ const renderCluster = (cluster: SituationCluster | undefined, summary?: string, 
     ${answers && item.basis !== 'declared' ? renderDismissals(cluster, index, answers.actionAttr, answers.busy) : ''}</li>`).join('')}
   ${cluster.omitted ? `<li>${cluster.omitted} more related items</li>` : ''}</ul>`;
 
+export const TODAY_DESKTOP_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
+
 export const TODAY_VIEW_STYLES = `
 ${TASK_DUE_STYLES}
 .today-action { display:inline-flex; align-items:center; justify-content:center; gap:6px; }
@@ -592,7 +594,7 @@ ${TASK_DUE_STYLES}
 
 /* Keep the stacked reading order and the same native fields across resizes. */
 .today-layout, .today-priority, .today-later, .today-attention { display:contents; }
-@media (min-width:1280px) and (hover:hover) and (pointer:fine) {
+@media ${TODAY_DESKTOP_MEDIA} {
   .today-notice p { margin:0; }
   .today-notice p + p { margin-block-start:var(--wc-space-sm, 8px); }
   .today-layout:has(> .today-attention) {
@@ -639,6 +641,28 @@ ${TASK_DUE_STYLES}
   .today-attention .today-group { margin-block-start:var(--wc-space-sm, 8px); }
   .today-attention .today-group h3 { margin-block:12px 0; }
 }
+
+.today-reminder-action-panel, [data-today-reminders-compact] .today-reminder-row-content { display:contents; }
+[data-today-reminders-compact] .today-row {
+  grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:3px 8px; padding-block:8px;
+}
+[data-today-reminders-compact] .today-reminder-row-content > a { grid-area:1 / 1; min-width:0; font-weight:600; line-height:1.35; }
+[data-today-reminders-compact] .today-row > time { grid-area:2 / 1; min-width:0; font-size:12px; line-height:1.35; }
+[data-today-reminders-compact] .today-row > time br { display:none; }
+[data-today-reminders-compact] .today-reminder-zone::before { content:" · "; }
+[data-today-reminders-compact] .today-reminder-row-content > .today-meta { grid-area:3 / 1; margin:0; }
+[data-today-reminders-compact] .today-reminder-actions-toggle {
+  grid-area:1 / 2 / 3; align-self:center; justify-self:end; min-height:36px; font-weight:600;
+}
+[data-today-reminders-compact] .today-reminder-actions-toggle[aria-expanded="true"] { background:var(--surface-sunk); }
+[data-today-reminders-compact] .today-reminder-action-panel { display:block; grid-column:1 / -1; min-width:0; }
+.today-reminder-action-panel[hidden] { display:none; }
+[data-today-reminders-compact] .today-reminder-action-panel .today-task-actions { gap:6px; margin-top:4px; }
+[data-today-reminders-compact] .today-reminder-action-panel :is(.today-task-actions button,.today-refresh) { min-height:36px; }
+[data-today-reminders-compact] .today-reminder-confirm {
+  display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; padding:8px; border-radius:6px; background:var(--surface-sunk);
+}
+[data-today-reminders-compact] .today-reminder-confirm p { flex-basis:100%; margin:0; }
 `;
 
 /** D-267 — the Today zero-state's one action. Today is now what bare `#data`

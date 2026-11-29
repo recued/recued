@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installCalendarRecoveryFixture } from './helpers/calendar-recovery-fixture.js';
 import { installTaskCalendarFixture } from './helpers/task-calendar-fixture.js';
@@ -174,7 +175,7 @@ test.describe('Find a time', () => {
     try {
       const source = serializeSourceRecordAddress(f.source());
       await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple${source}`); await page.waitForFunction(() => window.__app?.ready === true);
-      await page.locator('.data-mail-message').getByRole('button', { name: 'Create event', exact: true }).click();
+      await openMailActions(page); await page.locator('.data-mail-message').getByRole('button', { name: 'Create event', exact: true }).click();
       const form = page.getByRole('region', { name: 'Event from email', exact: true }); await prepare(page, form); const notes = await form.getByLabel('Notes (optional)', { exact: true }).inputValue();
       await search(page); await suggestions(page).getByRole('button').first().click();
       await expect(form.getByLabel('Notes (optional)', { exact: true })).toHaveValue(notes); expect(f.requests).toEqual([]);

@@ -24,6 +24,10 @@ import {
   BRIDGE_NAVIGATE_OUTPUT_KEYS,
   BRIDGE_CLOSE_OUTPUT_KEYS,
   BRIDGE_HOVER_OUTPUT_KEYS,
+  BRIDGE_WHEEL_OUTPUT_KEYS,
+  BRIDGE_DRAG_OUTPUT_KEYS,
+  BRIDGE_GENERATED_DOWNLOAD_KEY,
+  BRIDGE_GENERATED_DOWNLOADS_KEY,
   type BridgeCommand,
   type BridgeDocumentIdentity,
   type BridgeIngredientRef,
@@ -31,7 +35,8 @@ import {
   parseBrowserCollectSpec,
 } from '@recued/contracts';
 import { collectBrowserPages } from '../bridges/browser-collect.js';
-import { outlinePage, PAGE_COVER_NOTE_TAIL } from '../bridges/page-outline.js';
+import { browserControlEvidence } from '../bridges/browser-control-evidence.js';
+import { outlinePage, PAGE_COVER_NOTE_START, PAGE_COVER_NOTE_TAIL } from '../bridges/page-outline.js';
 import { createReviewedBrowserFixture } from './d-261-browser-fixture.js';
 
 const STRUCTURE = `<!doctype html><html><head><title>Sibling positions</title></head><body>
@@ -287,7 +292,7 @@ const HIDDEN_IN_COMPONENT = `<!doctype html><html><head><title>Hidden in a compo
 <script>customElements.define('consent-box', class extends HTMLElement {
   constructor() {
     super();
-    this.attachShadow({ mode: 'closed' }).innerHTML = '<div aria-hidden="true"><div role="dialog" aria-modal="true" aria-label="Cookies"'
+    this.attachShadow({ mode: 'closed' }).innerHTML = '<div aria-hidden="true"><div id="shadow-cookies" role="dialog" aria-modal="true" aria-label="Cookies"'
       + ' style="position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:400px;padding:24px;background:#fff;z-index:10">'
       + '<p>We use cookies</p><button id="accept">Accept</button></div></div>';
   }
@@ -425,7 +430,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const reviewed: BridgeDocumentIdentity | undefined = path === 'reviewed' ? found : undefined;
     if (path === 'reviewed' && !reviewed) throw new Error(`the bridge did not inventory ${at}`);
     const send = async (action: 'inspect' | 'reread' | 'describe' | 'fill' | 'click' | 'press' | 'list_tabs' | 'open_tab'
-      | 'navigate' | 'go_back' | 'reload_page' | 'close_tab' | 'hover' | 'wait_for_element',
+      | 'navigate' | 'go_back' | 'reload_page' | 'close_tab' | 'hover' | 'wheel' | 'drag' | 'wait_for_element',
       args: Record<string, unknown>, expects?: readonly string[]) => {
       const command: BridgeCommand = { command_id: randomUUID(), recipe_run_id: 'page-inspect', step_id: action,
         ingredient: granted, action, target_domain_pattern: pattern, args,
@@ -446,7 +451,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const { fixture, inspect } = await open('ordinary');
     await fixture.page.evaluate(() => {
       document.body.innerHTML = '<label>Category<select multiple id="category"><option value="home" selected>Home</option>'
-        + '<option value="work" selected>Work</option><option hidden>private-hidden-choice</option>'
+        + '<option value="work" label="Work &amp; travel" selected>Work</option><option hidden>private-hidden-choice</option>'
         + '<optgroup disabled><option>Locked</option></optgroup></select></label>'
         + '<div role="dialog" aria-modal="true"><button role="combobox" aria-label="Custom category" aria-controls="popup" aria-expanded="true">Home</button></div>'
         + '<div role="listbox" id="popup"><div role="option" aria-selected="false">Work</div></div>'
@@ -457,6 +462,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(html).toContain(' multiple');
     expect(html).toContain('aria-controls="popup"');
     expect(html).toContain('aria-checked="mixed"');
+    expect(html).toMatch(/<option value="work" label="Work &amp; travel"(?: ref="e\d+")? selected>Work<\/option>/);
     expect(html).toContain('<option disabled>Locked</option>');
     expect(html).not.toContain('private-hidden-choice');
   }, 60_000);
@@ -768,6 +774,570 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       error: { code: 'value_not_applied', message: 'It is disabled, so no key was pressed in it.' } });
   }, 120_000);
 
+  it('ordinary: printable keys replace the selection and textarea Enter offers a cancellable line break', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="reference" value="Q7-72" maxlength="5">'
+        + '<textarea id="note">Dock release</textarea><output id="edits"></output>';
+      const log = document.querySelector('#edits')!;
+      for (const control of document.querySelectorAll('input, textarea')) {
+        for (const type of ['beforeinput', 'input']) {
+          control.addEventListener(type, event => {
+            const { inputType, data } = event as InputEvent;
+            log.append([control.id, type, inputType, data ?? ''].join(':') + '\n');
+          });
+        }
+      }
+      const reference = document.querySelector<HTMLInputElement>('#reference')!;
+      reference.focus();
+      reference.setSelectionRange(1, 2);
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const press = (id: string, key: string) => send('press', { page, selector: '#' + id, key });
+    const reference = fixture.page.locator('#reference');
+    expect(await press('reference', 'Shift+x')).toMatchObject({ status: 'ok' });
+    expect(await reference.inputValue()).toBe('QX-72');
+    expect(await reference.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([2, 2]);
+
+    const note = fixture.page.locator('#note');
+    await note.evaluate((textarea: HTMLTextAreaElement) => {
+      textarea.focus();
+      textarea.setSelectionRange(4, 4);
+      textarea.addEventListener('beforeinput', event => event.preventDefault(), { once: true });
+    });
+    expect(await press('note', 'Enter')).toMatchObject({ status: 'ok' });
+    expect(await note.inputValue()).toBe('Dock release');
+    expect(await press('note', 'Enter')).toMatchObject({ status: 'ok' });
+    expect(await note.inputValue()).toBe('Dock\n release');
+    expect((await fixture.page.locator('#edits').textContent())?.trimEnd().split('\n')).toEqual([
+      'reference:beforeinput:insertText:X', 'reference:input:insertText:X',
+      'note:beforeinput:insertLineBreak:', 'note:beforeinput:insertLineBreak:', 'note:input:insertLineBreak:',
+    ]);
+  }, 120_000);
+
+  it('ordinary: Escape respects a nonmodal dialog’s current close policy', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<dialog id="help"><button id="close-help" autofocus>Close help</button></dialog>'
+        + '<output id="help-events"></output>';
+      const help = document.querySelector<HTMLDialogElement>('#help')!;
+      for (const event of ['cancel', 'close']) {
+        help.addEventListener(event, () => document.querySelector('#help-events')!.append(event + ' '));
+      }
+      help.show();
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const press = { page, ref: refFor(htmlOf(read), 'close-help')!, key: 'Escape' };
+    const panel = fixture.page.locator('#help');
+    const events = fixture.page.locator('#help-events');
+    expect(await send('press', press)).toMatchObject({ status: 'ok' });
+    expect(await panel.evaluate((dialog: HTMLDialogElement) => [dialog.open, document.activeElement?.id]))
+      .toEqual([true, 'close-help']);
+    expect(await events.textContent()).toBe('');
+    await panel.evaluate(dialog => dialog.setAttribute('closedby', 'closerequest'));
+    expect(await send('press', press)).toMatchObject({ status: 'ok' });
+    expect(await panel.evaluate((dialog: HTMLDialogElement) => dialog.open)).toBe(false);
+    await expect.poll(() => events.textContent()).toBe('cancel close ');
+  }, 120_000);
+
+  it('ordinary: Tab selects a text input on focus and restores a textarea caret', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="start">Start</button><input id="existing" value="LX-306">'
+        + '<textarea id="notes">Review</textarea><output id="ranges"></output>';
+      const output = document.querySelector('#ranges')!;
+      for (const field of document.querySelectorAll('input,textarea') as NodeListOf<HTMLInputElement | HTMLTextAreaElement>) {
+        field.setSelectionRange(2, 2);
+        field.addEventListener('focus', () => output.append(`${field.id}:${field.selectionStart},${field.selectionEnd} `));
+      }
+      document.querySelector<HTMLButtonElement>('#start')!.focus();
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const tab = (selector: string) => send('press', { page, selector, key: 'Tab' });
+    expect(await tab('#start')).toMatchObject({ status: 'ok' });
+    expect(await fixture.page.locator('#existing').evaluate((field: HTMLInputElement) => [field.selectionStart, field.selectionEnd, field.value]))
+      .toEqual([0, 6, 'LX-306']);
+    expect(await tab('#existing')).toMatchObject({ status: 'ok' });
+    expect(await fixture.page.locator('#notes').evaluate((field: HTMLTextAreaElement) => [field.selectionStart, field.selectionEnd]))
+      .toEqual([2, 2]);
+    expect(await fixture.page.locator('#ranges').textContent()).toBe('existing:0,6 notes:2,2 ');
+  }, 120_000);
+
+  it('ordinary: an authored access key activates its recipient before keydown and rejects ambiguous bindings', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const platform = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="lookup" value="AC-201"><button id="preview" type="button" accesskey="r">Review</button>'
+        + '<button id="other" type="button">Other</button><output id="events"></output>';
+      document.querySelector<HTMLInputElement>('#lookup')!.focus();
+      const events = document.querySelector('#events')!;
+      document.querySelector('#preview')!.addEventListener('click', event => events.append(`click:${(event as MouseEvent).detail} `));
+      document.addEventListener('keydown', event => events.append(`down:${(event.target as Element).id}:${event.defaultPrevented} `));
+      document.addEventListener('keyup', event => events.append(`up:${(event.target as Element).id} `));
+      return navigator.platform;
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const shortcut = () => send('press', { page, selector: '#lookup', key: platform.startsWith('Mac') ? 'Control+Alt+r' : 'Alt+r' });
+    const events = fixture.page.locator('#events');
+    expect(await shortcut()).toMatchObject({ status: 'ok' });
+    expect(await events.textContent()).toBe('click:0 down:lookup:true up:preview ');
+    expect(await fixture.page.locator('#lookup').inputValue()).toBe('AC-201');
+
+    await fixture.page.locator('#other').evaluate(button => { button.setAttribute('accesskey', 'r'); });
+    await events.evaluate(output => { output.textContent = ''; });
+    expect(await shortcut()).toMatchObject({ status: 'ok' });
+    expect(await events.textContent()).toBe('down:lookup:false up:lookup ');
+  }, 120_000);
+
+  it('ordinary: number caret arrows edit only the intended digit and honor a canceled arrow', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<label>Package count <input id="count" type="number" value="146"></label>'
+        + '<output id="events"></output>';
+      const count = document.querySelector<HTMLInputElement>('#count')!;
+      const events = document.querySelector('#events')!;
+      for (const kind of ['beforeinput', 'input']) count.addEventListener(kind, event => {
+        events.append(`${kind}:${(event as InputEvent).inputType}:${count.value} `);
+      });
+      count.select();
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = (key: string) => send('press', { page, selector: '#count', key });
+    for (const key of ['ArrowLeft', 'ArrowRight', 'Backspace']) {
+      expect(await press(key)).toMatchObject({ status: 'ok' });
+    }
+    const count = fixture.page.locator('#count');
+    expect(await count.inputValue()).toBe('46');
+    expect(await fixture.page.locator('#events').textContent())
+      .toBe('beforeinput:deleteContentBackward:146 input:deleteContentBackward:46 ');
+
+    await count.evaluate((field: HTMLInputElement) => { field.value = '146'; field.select(); });
+    expect(await press('ArrowLeft')).toMatchObject({ status: 'ok' });
+    await count.evaluate(field => field.addEventListener('keydown', event => event.preventDefault(), { once: true }));
+    expect(await press('ArrowRight')).toMatchObject({ status: 'ok' });
+    expect(await press('Backspace')).toMatchObject({ status: 'ok' });
+    expect(await count.inputValue()).toBe('146');
+  }, 120_000);
+
+  it('ordinary: an EditContext edit reports its replaced range and honors page veto and selection changes', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="note" role="textbox" aria-label="Route note" tabindex="0">Route B-61</div>'
+        + '<output id="events"></output>';
+      const EditContext = (window as unknown as { EditContext: new (init: {
+        text: string;
+        selectionStart: number;
+        selectionEnd: number;
+      }) => EventTarget & { text: string; updateSelection(start: number, end: number): void } }).EditContext;
+      const edit = new EditContext({ text: 'Route B-61', selectionStart: 6, selectionEnd: 7 });
+      const note = document.querySelector<HTMLElement>('#note')!;
+      const events = document.querySelector('#events')!;
+      (note as HTMLElement & { editContext: typeof edit }).editContext = edit;
+      note.addEventListener('beforeinput', event => {
+        events.append(`beforeinput:${(event as InputEvent).data} `);
+        if (note.dataset.veto) event.preventDefault();
+      });
+      note.addEventListener('keydown', () => {
+        if (note.dataset.move) edit.updateSelection(0, 0);
+        else edit.updateSelection(6, 7);
+      });
+      edit.addEventListener('textupdate', event => {
+        const update = event as Event & { text: string; updateRangeStart: number; updateRangeEnd: number;
+          selectionStart: number; selectionEnd: number };
+        events.append(`textupdate:${update.text}:${update.updateRangeStart},${update.updateRangeEnd}:${update.selectionStart},${update.selectionEnd} `);
+        note.textContent = edit.text;
+      });
+      note.focus();
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = () => send('press', { page, selector: '#note', key: 'Shift+C' });
+    const note = fixture.page.locator('#note');
+    const events = fixture.page.locator('#events');
+    await note.evaluate(editor => { editor.dataset.veto = 'yes'; });
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await note.textContent()).toBe('Route B-61');
+    expect(await events.textContent()).toBe('beforeinput:C ');
+
+    await note.evaluate(editor => { delete editor.dataset.veto; editor.dataset.move = 'yes'; });
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await note.textContent()).toBe('Route B-61');
+    expect(await events.textContent()).toBe('beforeinput:C ');
+
+    await note.evaluate(editor => {
+      delete editor.dataset.move;
+      (editor as HTMLElement & { editContext: { updateSelection(start: number, end: number): void } })
+        .editContext.updateSelection(6, 7);
+    });
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await note.textContent()).toBe('Route C-61');
+    expect(await events.textContent()).toBe('beforeinput:C beforeinput:C textupdate:C:6,7:7,7 ');
+  }, 120_000);
+
+  it('ordinary: a link drag supplies the resolved link and lets the page replace the payload', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const linkUrl = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<a id="source" href="/tracking?week=4&amp;view=all#scan">North &amp; Pier</a>'
+        + '<button type="button" id="bin" style="display:block;margin:32px 0">Import link</button><output id="receipt"></output>';
+      const source = document.querySelector<HTMLAnchorElement>('#source')!;
+      const bin = document.querySelector('#bin')!;
+      source.addEventListener('dragstart', event => {
+        if (!source.dataset.override) return;
+        event.dataTransfer!.setData('text/uri-list', new URL('/override', location.href).href);
+      });
+      bin.addEventListener('dragover', event => {
+        if ((event as DragEvent).dataTransfer!.types.includes('text/uri-list')) event.preventDefault();
+      });
+      bin.addEventListener('drop', event => {
+        const transfer = (event as DragEvent).dataTransfer!;
+        document.querySelector('#receipt')!.textContent = JSON.stringify(['text/uri-list', 'text/plain', 'text/html']
+          .map(type => transfer.getData(type)));
+        event.preventDefault();
+      });
+      return source.href;
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#source', drop: { selector: '#bin' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const receipt = fixture.page.locator('#receipt');
+    const html = `<a href="${linkUrl.replace('&', '&amp;')}">North &amp; Pier</a>`;
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(JSON.parse(await receipt.textContent() ?? '[]')).toEqual([linkUrl, linkUrl, html]);
+    await fixture.page.locator('#source').evaluate(source => { source.dataset.override = 'yes'; });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(JSON.parse(await receipt.textContent() ?? '[]')).toEqual([new URL('/override', linkUrl).href, linkUrl, html]);
+  }, 120_000);
+
+  it('ordinary: a rich text drop inserts at the hit range and honors cancellation and undo', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<span id="label" draggable="true" style="display:inline-block;margin-bottom:32px">Label</span>'
+        + '<div id="draft" contenteditable="true" style="width:320px;height:96px;padding:8px">'
+        + '<p style="margin:0;line-height:24px">Freight <strong>draft</strong></p>'
+        + '<p id="slot" style="margin:0;line-height:64px"><br></p></div><output id="events"></output>';
+      const draft = document.querySelector('#draft')!;
+      const events = document.querySelector('#events')!;
+      document.querySelector('#label')!.addEventListener('dragstart', event => {
+        (event as DragEvent).dataTransfer!.setData('text/plain', 'RD-772');
+      });
+      draft.addEventListener('drop', event => events.append('drop:' + (event.target as Element).id + ' '));
+      draft.addEventListener('beforeinput', event => {
+        const start = (event as InputEvent).getTargetRanges()[0]?.startContainer as Element | undefined;
+        events.append('before:' + start?.id + ' ');
+      });
+      draft.addEventListener('input', event => events.append('input:' + (event as InputEvent).inputType + ' '));
+      draft.addEventListener('beforeinput', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#label', drop: { selector: '#draft' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const slot = fixture.page.locator('#slot');
+    const events = fixture.page.locator('#events');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await slot.textContent()).toBe('');
+    expect(await events.textContent()).toBe('drop:slot before:slot ');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await slot.textContent()).toBe('RD-772');
+    expect(await events.textContent()).toBe('drop:slot before:slot drop:slot before:slot input:insertFromDrop ');
+    expect(await fixture.page.locator('#draft strong').textContent()).toBe('draft');
+    const key = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta+z' : 'Control+z');
+    expect(await send('press', { page, selector: '#draft', key })).toMatchObject({ status: 'ok' });
+    expect(await slot.textContent()).toBe('');
+    expect(await fixture.page.locator('#draft strong').textContent()).toBe('draft');
+  }, 120_000);
+
+  it('ordinary: Shift+End extends an existing read-only selection without changing its value', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<textarea readonly id="published" style="width:320px">Route L-42 reviewed</textarea>';
+      const field = document.querySelector<HTMLTextAreaElement>('#published')!;
+      field.focus();
+      field.setSelectionRange(6, 8);
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = (key: string) => send('press', { page, selector: '#published', key });
+    const field = fixture.page.locator('#published');
+    const range = () => field.evaluate((node: HTMLTextAreaElement) => [node.selectionStart, node.selectionEnd]);
+    expect(await press('Shift+End')).toMatchObject({ status: 'ok' });
+    expect(await range()).toEqual([6, 19]);
+    expect(await press('Backspace')).toMatchObject({ status: 'ok' });
+    expect(await field.inputValue()).toBe('Route L-42 reviewed');
+    await field.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(6, 6));
+    expect(await press('Shift+End')).toMatchObject({ status: 'ok' });
+    expect(await range()).toEqual([6, 6]);
+  }, 120_000);
+
+  it('ordinary: a positioned CSS scroll button gets a live ref and honors click veto and stale styles', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="wrap"><section id="scroller" aria-label="Dispatch bays">'
+        + '<article>North</article><article>East</article><article>South</article></section></div>';
+      const style = document.createElement('style');
+      style.id = 'scroll-style';
+      style.textContent = '#wrap{position:relative;width:320px}#scroller{display:flex;width:320px;height:120px;'
+        + 'overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}'
+        + '#scroller article{flex:0 0 320px;scroll-snap-align:start}'
+        + '#scroller::scroll-button(inline-end){content:"→" / "Next item";position:absolute;top:8px;right:8px;width:100px;height:32px}';
+      document.head.append(style);
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const ref = /<button type="button" ref="(e\d+)">Next item<\/button>/.exec(htmlOf(opening))?.[1];
+    expect(ref).toMatch(/^e\d+$/);
+    expect(outlinePage(htmlOf(opening)).shown.some(line => line.includes('Next item') && line.includes('(' + ref + ')'))).toBe(true);
+    const scroller = fixture.page.locator('#scroller');
+    const offset = () => scroller.evaluate(node => node.scrollLeft);
+    const click = () => send('click', { page, ref }, ['clicked', BRIDGE_GENERATED_DOWNLOAD_KEY, BRIDGE_GENERATED_DOWNLOADS_KEY]);
+    expect(await send('click', { page, selector: '#scroller', point: { x: 50, y: 24 } })).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(0);
+    await scroller.evaluate(node => node.addEventListener('click', event => event.preventDefault(), { once: true }));
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await offset()).toBe(0);
+    expect(await click()).toMatchObject({ status: 'ok' });
+    await expect.poll(offset).toBe(320);
+    await fixture.page.locator('#scroll-style').evaluate((node: HTMLStyleElement) => {
+      const sheet = node.sheet!;
+      sheet.deleteRule(sheet.cssRules.length - 1);
+    });
+    expect(await click()).toMatchObject({ status: 'error' });
+    expect(await offset()).toBe(320);
+  }, 120_000);
+
+  it('ordinary: a plain-text drop uses the native editor and preserves cancellation and undo', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<span id="token" draggable="true">Freight label</span>'
+        + '<textarea id="draft" style="display:block;margin:32px 0">Prior</textarea><output id="events"></output>';
+      document.querySelector('#token')!.addEventListener('dragstart', event => {
+        (event as DragEvent).dataTransfer!.setData('text/plain', 'FD-416');
+      });
+      const events = document.querySelector('#events')!;
+      const draft = document.querySelector<HTMLTextAreaElement>('#draft')!;
+      draft.addEventListener('drop', () => events.append('drop '));
+      for (const kind of ['beforeinput', 'input']) draft.addEventListener(kind, event => {
+        events.append(`${kind}:${(event as InputEvent).inputType} `);
+      });
+      draft.addEventListener('beforeinput', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const drag = () => send('drag', { page, selector: '#token', drop: { selector: '#draft' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const draft = fixture.page.locator('#draft');
+    const events = fixture.page.locator('#events');
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await draft.inputValue()).toBe('Prior');
+    expect(await events.textContent()).toBe('drop beforeinput:insertFromDrop ');
+
+    await events.evaluate(output => { output.textContent = ''; });
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await draft.inputValue()).toBe('PriorFD-416');
+    expect(await events.textContent()).toBe('drop beforeinput:insertFromDrop input:insertFromDrop ');
+    const key = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta+z' : 'Control+z');
+    expect(await send('press', { page, selector: '#draft', key })).toMatchObject({ status: 'ok' });
+    expect(await draft.inputValue()).toBe('Prior');
+  }, 120_000);
+
+  it('ordinary: a drag copies only the selection inside the named source to the page drop handler', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="source">Route code <span id="code">SL-438</span></p>'
+        + '<p id="other">Other code</p><div id="intake" role="region" aria-label="Intake bin"'
+        + ' style="padding:20px;margin:32px 0"><span id="received"></span></div><output id="origins"></output>';
+      getSelection()!.selectAllChildren(document.querySelector('#code')!);
+      const intake = document.querySelector('#intake')!;
+      const receipt = document.querySelector('#received')!;
+      for (const kind of ['dragstart', 'dragend']) document.addEventListener(kind, event => {
+        const origin = event.target as Node;
+        if (origin.nodeType === Node.TEXT_NODE) document.querySelector('#origins')!.append(`${kind}:${origin.parentElement?.id} `);
+      });
+      intake.addEventListener('dragover', event => event.preventDefault());
+      intake.addEventListener('drop', event => {
+        event.preventDefault();
+        receipt.append((event as DragEvent).dataTransfer!.getData('text/plain'));
+      });
+    });
+    const opening = await inspect({});
+    const page = String(opening.outputs!.page);
+    const html = htmlOf(opening);
+    const ref = refFor(html, 'source')!;
+    const drop = refFor(html, 'intake')!;
+    expect(ref).toMatch(/^e\d+$/);
+    expect(drop).toMatch(/^e\d+$/);
+    expect(outlinePage(html).shown.some(line => line.includes('Intake bin') && line.includes(`(${drop}`))).toBe(true);
+    const drag = () => send('drag', { page, ref, drop: { ref: drop } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    expect(await drag()).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await fixture.page.locator('#received').textContent()).toBe('SL-438');
+    expect(await fixture.page.locator('#origins').textContent()).toBe('dragstart:code dragend:code ');
+    await fixture.page.locator('#other').evaluate(node => getSelection()!.selectAllChildren(node));
+    expect(await send('drag', { page, selector: '#source', drop: { selector: '#intake' } }, BRIDGE_DRAG_OUTPUT_KEYS))
+      .toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await fixture.page.locator('#received').textContent()).toBe('SL-438');
+    expect(await fixture.page.locator('#code').textContent()).toBe('SL-438');
+    await fixture.page.evaluate(() => getSelection()!.removeAllRanges());
+    expect(refFor(htmlOf(await inspect({})), 'intake')).toBeUndefined();
+  }, 120_000);
+
+  it('ordinary: dragging the live textarea selection uses its visible glyphs and excludes protected fields', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const text = 'Manifest\nZ\nKeep these lines';
+    await fixture.page.evaluate(value => {
+      document.body.innerHTML = '<textarea readonly id="note" style="display:block;width:240px;height:20px;'
+        + 'font:16px/20px monospace;padding:0"></textarea><input id="protected" autocomplete="one-time-code" value="416230">'
+        + '<button id="bin" style="display:block;margin:32px 0">Drop here</button><output></output>';
+      const note = document.querySelector<HTMLTextAreaElement>('#note')!;
+      note.value = value;
+      note.focus();
+      note.setSelectionRange(9, 10);
+      note.scrollTop = 20;
+      const receipt = document.querySelector('output')!;
+      const bin = document.querySelector('#bin')!;
+      document.addEventListener('dragstart', event => {
+        const caret = document.caretPositionFromPoint(event.clientX, event.clientY);
+        if (event.target === note && caret?.offsetNode === note && (caret.offset === 9 || caret.offset === 10)) {
+          receipt.append('selected:');
+        }
+      });
+      bin.addEventListener('dragover', event => event.preventDefault());
+      bin.addEventListener('drop', event => {
+        receipt.append((event as DragEvent).dataTransfer!.getData('text/plain'));
+        event.preventDefault();
+      });
+    }, text);
+    const page = String((await inspect({})).outputs!.page);
+    const drag = (selector: string) => send('drag', { page, selector, drop: { selector: '#bin' } }, BRIDGE_DRAG_OUTPUT_KEYS);
+    const receipt = fixture.page.locator('output');
+    const note = fixture.page.locator('#note');
+    expect(await drag('#note')).toMatchObject({ status: 'ok', outputs: { dropped: true } });
+    expect(await receipt.textContent()).toBe('selected:Z');
+    expect(await note.evaluate((field: HTMLTextAreaElement) => [field.value, field.selectionStart, field.selectionEnd]))
+      .toEqual([text, 9, 10]);
+
+    await note.evaluate(field => { field.scrollTop = 0; });
+    expect(await drag('#note')).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    await fixture.page.locator('#protected').evaluate((field: HTMLInputElement) => {
+      field.focus();
+      field.select();
+    });
+    expect(await drag('#protected')).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await receipt.textContent()).toBe('selected:Z');
+  }, 120_000);
+
+  it('ordinary: Space activates on release unless the page cancels it or moves focus', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="preview">Preview</button><button id="other">Other</button><output id="events"></output>';
+      const button = document.querySelector<HTMLButtonElement>('#preview')!;
+      const events = document.querySelector('#events')!;
+      for (const type of ['keydown', 'keyup', 'click']) button.addEventListener(type, () => events.append(`${type} `));
+      button.addEventListener('click', event => {
+        if (event.shiftKey) events.append(`shift=${event.shiftKey},detail=${event.detail} `);
+      });
+    });
+    const read = await inspect({});
+    const press = { page: String(read.outputs!.page), ref: refFor(htmlOf(read), 'preview')!, key: 'Space' };
+    const button = fixture.page.locator('#preview');
+    const events = fixture.page.locator('#events');
+
+    await button.evaluate(node => node.addEventListener('keyup', event => event.preventDefault(), { once: true }));
+    expect(await send('press', press)).toMatchObject({ status: 'ok' });
+    expect(await events.textContent()).toBe('keydown keyup ');
+
+    await events.evaluate(node => { node.textContent = ''; });
+    await send('press', press);
+    expect(await events.textContent()).toBe('keydown keyup click ');
+
+    await events.evaluate(node => { node.textContent = ''; });
+    await send('press', { ...press, key: 'Shift+Space' });
+    expect(await events.textContent()).toBe('keydown keyup click shift=true,detail=0 ');
+
+    await events.evaluate(node => { node.textContent = ''; });
+    await button.evaluate(node => node.addEventListener('keyup', () => document.querySelector<HTMLButtonElement>('#other')!.focus(), { once: true }));
+    await send('press', press);
+    expect(await events.textContent()).toBe('keydown keyup ');
+    expect(await fixture.page.evaluate(() => document.activeElement?.id)).toBe('other');
+  }, 120_000);
+
+  it('ordinary: point clicks step the native number spinner and respect canceled or hidden controls', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="count" type="number" min="0" max="6" step="0.2" value="4"'
+        + ' style="box-sizing:border-box;width:160px;height:32px"><output id="events"></output>';
+      const input = document.querySelector<HTMLInputElement>('#count')!;
+      const events = document.querySelector('#events')!;
+      for (const type of ['mousedown', 'input', 'pointerup', 'mouseup', 'change', 'click']) {
+        input.addEventListener(type, () => events.append(`${type}:${input.value} `));
+      }
+    });
+    const input = fixture.page.locator('#count');
+    const events = fixture.page.locator('#events');
+    const page = String((await inspect({})).outputs!.page);
+    const click = (x: number, y: number) => send('click', { page, selector: '#count', click_point: { x, y } });
+    expect(await click(152, 8)).toMatchObject({ status: 'ok' });
+    expect(await events.textContent()).toBe('mousedown:4 input:4.2 pointerup:4.2 mouseup:4.2 change:4.2 click:4.2 ');
+    expect(await click(152, 24)).toMatchObject({ status: 'ok' });
+    expect(await input.inputValue()).toBe('4');
+    expect(await click(80, 8)).toMatchObject({ status: 'ok' });
+    expect(await input.inputValue()).toBe('4');
+
+    await input.evaluate(node => node.addEventListener('beforeinput', event => event.preventDefault(), { once: true }));
+    expect(await click(152, 8)).toMatchObject({ status: 'ok' });
+    expect(await input.inputValue()).toBe('4');
+    await fixture.page.addStyleTag({ content: '#count::-webkit-inner-spin-button { display: none }' });
+    expect(await click(152, 8)).toMatchObject({ status: 'ok' });
+    expect(await input.inputValue()).toBe('4');
+    expect((await events.textContent())?.match(/change:/g)).toHaveLength(2);
+  }, 120_000);
+
+  it('ordinary: outside clicks dismiss nested auto popovers and preserve manual popovers and invokers', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="outside">Work area</button>'
+        + '<div id="parent" popover style="inset:90px auto auto 36px;margin:0">'
+        + '<button id="inside">Inside parent</button>'
+        + '<button id="trigger" popovertarget="child">Toggle child</button>'
+        + '<div id="child" popover style="inset:160px auto auto 36px;margin:0">Child</div></div>'
+        + '<div id="manual" popover="manual" style="inset:230px auto auto 36px;margin:0">Manual</div>';
+      for (const id of ['parent', 'child', 'manual']) document.getElementById(id)!.showPopover();
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const openPopovers = () => fixture.page.locator(':popover-open').evaluateAll(elements => elements.map(element => element.id));
+    const click = (selector: string) => send('click', { page, selector });
+    expect(await openPopovers()).toEqual(['parent', 'child', 'manual']);
+    expect(await click('#inside')).toMatchObject({ status: 'ok' });
+    expect(await openPopovers()).toEqual(['parent', 'manual']);
+
+    await click('#trigger');
+    expect(await openPopovers()).toEqual(['parent', 'child', 'manual']);
+    await click('#trigger');
+    expect(await openPopovers()).toEqual(['parent', 'manual']);
+    await click('#outside');
+    expect(await openPopovers()).toEqual(['manual']);
+  }, 120_000);
+
+  it('ordinary: Alt+Down requires page activation for the select picker and preserves its choice', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const url = base + '/keys?native-picker';
+    await fixture.page.route(url, route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>'
+      // The browser-managed in-page picker stays open in headless macOS.
+      + '<style>select, ::picker(select) { appearance: base-select; }</style>'
+      + '<button id="activate">Activate page</button>'
+      + '<select id="lane" aria-label="Lane" autofocus><option>North</option><option>South</option></select>' }));
+    try {
+      await fixture.page.goto(url);
+      const page = String((await inspect({})).outputs!.page);
+      const openPicker = () => send('press', { page, selector: '#lane', key: 'Alt+Down' });
+      const state = () => fixture.page.locator('#lane').evaluate((field: HTMLSelectElement) => ({
+        open: field.matches(':open'), value: field.value,
+      }));
+      expect(await openPicker()).toMatchObject({ status: 'error', error: {
+        code: 'value_not_applied', message: 'Opening this native dropdown requires a user gesture in this tab.',
+      } });
+      expect(await state()).toEqual({ open: false, value: 'North' });
+      await fixture.page.locator('#activate').click();
+      expect(await openPicker()).toMatchObject({ status: 'ok' });
+      expect(await state()).toEqual({ open: true, value: 'North' });
+    } finally {
+      await fixture.page.unroute(url);
+    }
+  }, 120_000);
+
   it('ordinary: Space on a link scrolls its panel and Enter follows it', async () => {
     const { inspect, send, fixture } = await open('ordinary', '/keys');
     await fixture.page.evaluate(() => {
@@ -794,6 +1364,65 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     await fixture.page.waitForURL(/\/second$/);
   }, 120_000);
 
+  it('ordinary: Space pages a focused pane and honors canceled keypress', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="log" tabindex="0" style="height:160px;overflow:auto">'
+        + '<div style="height:700px">Activity entries</div></div><output></output><div style="height:1500px">Other content</div>';
+      const pane = document.querySelector('#log')!;
+      pane.addEventListener('scrollend', () => { document.querySelector('output')!.value = String(pane.scrollTop); });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const pane = fixture.page.locator('#log');
+    const press = (key: string) => send('press', { page, selector: '#log', key });
+    const positions = () => pane.evaluate(element => [element.scrollTop, scrollY]);
+    await pane.evaluate(element => element.addEventListener('keypress', event => event.preventDefault(), { once: true }));
+    expect(await press('Space')).toMatchObject({ status: 'ok' });
+    expect(await positions()).toEqual([0, 0]);
+    expect(await press('Space')).toMatchObject({ status: 'ok' });
+    expect(await positions()).toEqual([140, 0]);
+    expect(await fixture.page.locator('output').textContent()).toBe('140');
+    expect(await press('Shift+Space')).toMatchObject({ status: 'ok' });
+    expect(await positions()).toEqual([0, 0]);
+  }, 120_000);
+
+  it('ordinary: the native search clear click commits on blur and respects a hidden button or a click veto', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const point = { x: 231, y: 14 };
+    const setup = (mode: 'normal' | 'hidden' | 'veto') => fixture.page.evaluate(mode => {
+      const css = mode === 'hidden' ? 'input::-webkit-search-cancel-button{display:none}input{text-align:right}' : '';
+      document.body.innerHTML = '<style>' + css + '</style><label>Filter <input id="query" type="search"'
+        + ' style="box-sizing:border-box;width:240px;height:28px"></label><button id="next">Next</button><output></output>';
+      const field = document.querySelector<HTMLInputElement>('#query')!;
+      const log = document.querySelector('output')!;
+      field.defaultValue = mode === 'hidden' ? 'a' : 'Gate 14';
+      field.focus();
+      if (mode === 'veto') field.addEventListener('click', event => event.preventDefault(), { once: true });
+      for (const name of ['click', 'input', 'search', 'change', 'blur']) {
+        field.addEventListener(name, () => { log.value += name + ':' + field.value + '|'; });
+      }
+    }, mode);
+    const field = fixture.page.locator('#query');
+    const log = fixture.page.locator('output');
+    const next = fixture.page.locator('#next');
+    for (const mode of ['normal', 'hidden', 'veto'] as const) {
+      await setup(mode);
+      const box = (await field.boundingBox())!;
+      await fixture.page.mouse.click(box.x + point.x, box.y + point.y);
+      await next.focus();
+      const native = await log.textContent();
+      const expected = mode === 'normal' ? '' : mode === 'hidden' ? 'a' : 'Gate 14';
+      expect(await field.inputValue()).toBe(expected);
+      if (mode === 'normal') expect(native).toBe('click:Gate 14|input:|search:|change:|blur:|');
+      await setup(mode);
+      const page = String((await inspect({})).outputs!.page);
+      expect(await send('click', { page, selector: '#query', click_point: point })).toMatchObject({ status: 'ok' });
+      await next.focus();
+      expect(await field.inputValue()).toBe(expected);
+      expect(await log.textContent()).toBe(native);
+    }
+  }, 120_000);
+
   it('ordinary: Home and End move or extend native text selection with the saved anchor', async () => {
     const { inspect, send, fixture } = await open('ordinary', '/keys');
     await fixture.page.evaluate(() => {
@@ -811,17 +1440,24 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const selection = (id: string) => fixture.page.locator('#' + id).evaluate((field: HTMLInputElement | HTMLTextAreaElement) => ({
       start: field.selectionStart, end: field.selectionEnd, direction: field.selectionDirection, value: field.value,
     }));
+    const documentModifier = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? '' : 'Control+');
     for (const [id, key, start, end, direction] of [
       ['handoff', 'Shift+End', 5, 5, 'none'], ['handoff', 'Shift+Home', 5, 10, 'backward'],
       ['handoff', 'Home', 5, 10, 'backward'], ['handoff', 'End', 5, 5, 'none'],
       ['wrapped-note', 'Shift+End', 3, 3, 'none'],
+      ['wrapped-note', documentModifier + 'Shift+Home', 20, 20, 'none'],
+      ['wrapped-note', documentModifier + 'Shift+End', 7, 20, 'backward'],
+      ...(documentModifier ? [['wrapped-note', 'Control+Home', 20, 20, 'none']] as const : []),
     ] as const) {
       await place(id, start, end, direction);
       await fixture.page.keyboard.press(key);
       const native = await selection(id);
       await place(id, start, end, direction);
-      expect(await send('press', { page, ref: refFor(html, id)!, key })).toMatchObject({ status: 'ok' });
+      const outcome = await send('press', { page, ref: refFor(html, id)!, key });
+      expect(outcome).toMatchObject({ status: 'ok' });
       expect(await selection(id)).toEqual(native);
+      const selected = native.value.slice(native.start ?? 0, native.end ?? 0);
+      expect(outcome.outputs?.selected_text).toBe(key.includes('Shift+') && selected ? selected : undefined);
     }
     await place('handoff', 5);
     await fixture.page.locator('#handoff').evaluate(field =>
@@ -829,6 +1465,1033 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const before = await selection('handoff');
     expect(await send('press', { page, ref: refFor(html, 'handoff')!, key: 'Shift+End' })).toMatchObject({ status: 'ok' });
     expect(await selection('handoff')).toEqual(before);
+  }, 120_000);
+
+  it('ordinary: Home and End extend a selection inside the rich editor', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="note" contenteditable="true" style="width:32ch;font:18px monospace">'
+        + '<p><strong>Dock</strong> <em>seals</em> ready</p><p>Bay review</p></div>';
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const note = fixture.page.locator('#note');
+    const place = () => note.evaluate((editor: HTMLElement) => {
+      editor.focus();
+      document.getSelection()!.collapse(editor.querySelector('strong')!.firstChild!, 4);
+    });
+    const selection = () => note.evaluate(() => document.getSelection()!.toString());
+    const markup = await note.innerHTML();
+    for (const key of ['Shift+End', 'Shift+Home']) {
+      await place();
+      await fixture.page.keyboard.press(key);
+      const expected = await selection();
+      await place();
+      expect(await send('press', { page, selector: '#note', key })).toMatchObject({ status: 'ok' });
+      expect(await selection()).toBe(expected);
+      expect(await note.innerHTML()).toBe(markup);
+    }
+  }, 120_000);
+
+  it('ordinary: typed date digits preserve incomplete parts and advance to the next segment', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="date" type="date" value="2027-07-31"><output id="edits"></output>';
+      const date = document.querySelector<HTMLInputElement>('#date')!;
+      date.addEventListener('keypress', event => { if (event.key === '9') event.preventDefault(); });
+      for (const event of ['input', 'change']) date.addEventListener(event, () =>
+        document.querySelector('#edits')!.append(event + ':' + date.value + '\n'));
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const date = fixture.page.locator('#date');
+    // The segments come in the order of Chrome's UI language, which the Bridge reads (`calendarCursor`,
+    // `chrome.i18n.getUILanguage()`): month first in American English, day first in British. ⛔ Chrome takes that
+    // language from the Mac it runs on, and on macOS no launch flag sets it, so the sweep's other Mac, in British
+    // English, failed the American sequence here (2026-11-28). Either way the month is typed 0, a refused 9, then 2,
+    // and the day 2 then 8.
+    const language = await fixture.browser.serviceWorkers()[0]!.evaluate(() =>
+      (globalThis as unknown as { chrome: { i18n: { getUILanguage(): string } } }).chrome.i18n.getUILanguage());
+    const order = new Intl.DateTimeFormat(language, { year: 'numeric', month: 'numeric', day: 'numeric', calendar: 'gregory',
+      timeZone: 'UTC' }).formatToParts(new Date(0)).map(part => part.type).filter(type => ['year', 'month', 'day'].includes(type)).join(' ');
+    expect(['month day year', 'day month year'], `no sequence here for ${language}'s date order`).toContain(order);
+    const [typed, edits] = order === 'month day year'
+      ? [[['0', ''], ['9', ''], ['2', ''], ['2', '2027-02-02'], ['8', '2027-02-28']],
+        ['input:', 'change:', 'input:2027-02-02', 'change:2027-02-02', 'input:2027-02-28', 'change:2027-02-28']]
+      : [[['2', '2027-07-02'], ['8', '2027-07-28'], ['0', ''], ['9', ''], ['2', '2027-02-28']],
+        ['input:2027-07-02', 'change:2027-07-02', 'input:2027-07-28', 'change:2027-07-28', 'input:', 'change:',
+          'input:2027-02-28', 'change:2027-02-28']];
+    for (const [key, value] of typed) {
+      expect(await send('press', { page, selector: '#date', key })).toMatchObject({ status: 'ok' });
+      expect(await date.inputValue()).toBe(value);
+    }
+    expect((await fixture.page.locator('#edits').textContent())?.trimEnd().split('\n')).toEqual(edits);
+  }, 120_000);
+
+  it('ordinary: Left and Right match native caret movement, extension and cancellation', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="lane" value="Bay 👩‍🔧J">'
+        + '<input id="rtl" dir="rtl" value="אבגד">'
+        + '<input id="word" value="Depot clearance Caton-Blue">'
+        + '<textarea id="vertical" style="writing-mode:vertical-rl">ABC\nDEF\nGHI</textarea>'
+        + '<input id="locked" readonly value="Keep this">';
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const html = htmlOf(read);
+    const wordModifier = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Alt' : 'Control');
+    for (const [id, start, keys] of [
+      ['lane', null, ['Shift+ArrowLeft', 'Shift+ArrowLeft', 'Shift+ArrowRight', 'ArrowLeft']],
+      ['rtl', 0, ['Shift+ArrowLeft', 'ArrowRight']],
+      ['word', null, ['Shift+' + wordModifier + '+ArrowLeft', wordModifier + '+ArrowRight']],
+      ['vertical', 1, ['Shift+ArrowLeft', 'Shift+ArrowRight']],
+      ['locked', null, ['Shift+ArrowLeft', 'Shift+' + wordModifier + '+ArrowLeft']],
+    ] as const) {
+      const field = fixture.page.locator('#' + id);
+      const place = () => field.evaluate((control: HTMLInputElement | HTMLTextAreaElement, from) => {
+        control.focus();
+        const at = from ?? control.value.length;
+        control.setSelectionRange(at, at);
+      }, start);
+      const snapshot = () => field.evaluate((control: HTMLInputElement | HTMLTextAreaElement) => {
+        const { value, selectionStart, selectionEnd, selectionDirection } = control;
+        return { value, selectionStart, selectionEnd, selectionDirection,
+          selected: value.slice(selectionStart ?? 0, selectionEnd ?? 0) };
+      });
+      await place();
+      const native: Array<Awaited<ReturnType<typeof snapshot>>> = [];
+      for (const key of keys) {
+        await fixture.page.keyboard.press(key);
+        native.push(await snapshot());
+      }
+      await place();
+      for (const [index, key] of keys.entries()) {
+        const actual = await send('press', { page, ref: refFor(html, id)!, key });
+        const expected = native[index]!;
+        expect(actual).toMatchObject({ status: 'ok' });
+        expect(await snapshot()).toEqual(expected);
+        expect(actual.outputs?.selected_text).toBe(key.startsWith('Shift+') ? expected.selected || undefined : undefined);
+      }
+    }
+
+    const lane = fixture.page.locator('#lane');
+    await lane.evaluate((field: HTMLInputElement) => {
+      field.focus();
+      field.setSelectionRange(0, 0);
+      field.addEventListener('keydown', event => event.preventDefault(), { once: true });
+    });
+    const canceled = await send('press', { page, ref: refFor(html, 'lane')!, key: 'Shift+ArrowRight' });
+    expect(canceled).toMatchObject({ status: 'ok' });
+    expect(canceled.outputs).not.toHaveProperty('selected_text');
+    expect(await lane.evaluate((field: HTMLInputElement) => [field.selectionStart, field.selectionEnd])).toEqual([0, 0]);
+  }, 120_000);
+
+  it('ordinary: Up and Down match native textarea movement and range extension', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const text = 'Dock-A/SR-21 hold\nB/9\nDock-C/SR-62 ready';
+    await fixture.page.evaluate(value => {
+      document.body.innerHTML = '<textarea id="handoff" style="font:16px/1.5 monospace;width:26rem;height:18rem"></textarea>'
+        + '<textarea id="vertical" dir="rtl" style="writing-mode:vertical-rl;height:18rem"></textarea>'
+        + '<textarea id="locked" readonly></textarea>';
+      for (const field of document.querySelectorAll('textarea')) field.value = value;
+    }, text);
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const html = htmlOf(read);
+    const keys = ['Shift+ArrowDown', 'Shift+ArrowDown', 'Shift+ArrowUp', 'ArrowUp'];
+    for (const id of ['handoff', 'vertical', 'locked']) {
+      const field = fixture.page.locator('#' + id);
+      const place = () => field.evaluate((note: HTMLTextAreaElement) => {
+        note.focus();
+        note.setSelectionRange(7, 7);
+      });
+      const snapshot = () => field.evaluate((note: HTMLTextAreaElement) => ({
+        value: note.value, start: note.selectionStart, end: note.selectionEnd, direction: note.selectionDirection,
+        selected: note.value.slice(note.selectionStart, note.selectionEnd),
+      }));
+      await place();
+      const expected: Array<Awaited<ReturnType<typeof snapshot>>> = [];
+      for (const key of keys) {
+        await fixture.page.keyboard.press(key);
+        expected.push(await snapshot());
+      }
+      if (id === 'handoff') expect(expected[0]?.selected).toBe('SR-21 hold\nB/9');
+      await place();
+      for (const [i, key] of keys.entries()) {
+        const outcome = await send('press', { page, ref: refFor(html, id)!, key });
+        expect(outcome).toMatchObject({ status: 'ok' });
+        expect(await snapshot()).toEqual(expected[i]);
+        expect(outcome.outputs?.selected_text).toBe(key.startsWith('Shift+') ? expected[i]!.selected || undefined : undefined);
+      }
+    }
+    const field = fixture.page.locator('#handoff');
+    await field.evaluate((note: HTMLTextAreaElement) => {
+      note.focus();
+      note.setSelectionRange(7, 7);
+      note.addEventListener('keydown', event => event.preventDefault(), { once: true });
+    });
+    const canceled = await send('press', { page, ref: refFor(html, 'handoff')!, key: 'Shift+ArrowDown' });
+    expect(canceled).toMatchObject({ status: 'ok' });
+    expect(canceled.outputs).not.toHaveProperty('selected_text');
+    expect(await field.evaluate((note: HTMLTextAreaElement) => [note.selectionStart, note.selectionEnd])).toEqual([7, 7]);
+  }, 120_000);
+
+  it('ordinary: a scoped wheel gesture honors a canceled default and otherwise scrolls its pane', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.style.minHeight = '200vh';
+      document.body.innerHTML = '<section id="timeline" tabindex="0" style="height:120px;overflow:auto">'
+        + '<div style="height:600px">Departure timeline</div></section><output></output>';
+      const pane = document.querySelector<HTMLElement>('#timeline')!;
+      const log = document.querySelector('output')!;
+      let first = true;
+      pane.addEventListener('wheel', event => {
+        if (first) event.preventDefault();
+        first = false;
+        log.value += `${event.deltaX},${event.deltaY},${event.deltaMode},${event.defaultPrevented}\n`;
+      }, { passive: false });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const pane = fixture.page.locator('#timeline');
+    for (const [prevented, offset] of [[true, 0], [false, 120]] as const) {
+      const result = await send('wheel', { page, selector: '#timeline', direction: 'down', pixels: 120 }, BRIDGE_WHEEL_OUTPUT_KEYS);
+      expect(result).toMatchObject({ status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: prevented } });
+      expect(await pane.evaluate(element => [element.scrollTop, window.scrollY])).toEqual([offset, 0]);
+    }
+    expect(await fixture.page.locator('output').textContent()).toBe('0,120,0,true\n0,120,0,false\n');
+  }, 120_000);
+
+  it('ordinary: moving from a hovered child to another control sends native pointer boundaries', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<div id="group" style="margin-top:60px"><button id="preview"><span id="label">Preview</span></button>'
+        + ' <button id="review">Review</button></div><output></output>';
+      const log = document.querySelector('output')!;
+      for (const id of ['group', 'preview', 'label', 'review']) {
+        const element = document.getElementById(id)!;
+        const boundary = ['pointerenter', 'pointerout', 'pointerleave', 'pointerover', 'mouseout', 'mouseleave'];
+        for (const type of [...boundary, 'click']) {
+          element.addEventListener(type, event => {
+            if (event.target !== element) return;
+            if (!log.hasAttribute('data-record')) return;
+            const related = (event as MouseEvent).relatedTarget as Element | null;
+            log.value += [id, type, related?.id ?? '', event.composed].join(':') + ' ';
+          });
+        }
+      }
+    });
+    const preview = fixture.page.locator('#label');
+    const review = fixture.page.locator('#review');
+    const log = fixture.page.locator('output');
+    const record = () => log.evaluate(element => element.setAttribute('data-record', ''));
+    await setup();
+    await preview.hover();
+    await record();
+    await review.click();
+    const native = await log.textContent();
+    expect(native).toContain('preview:pointerleave:review:false');
+    expect(native).toContain('review:pointerenter:label:false');
+    // The real cursor is still over Review. Drawn again under it, the new Review is entered by Chrome's
+    // own hover update whenever that runs (pointerover from the old, detached Review, then the enters), and
+    // under load that was after recording began (2026-11-28, the release's exported suite, twice). Parked
+    // in the empty corner, the cursor is over nothing the log watches.
+    await fixture.page.mouse.move(0, 0);
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    expect(await send('hover', { page, selector: '#label' }, BRIDGE_HOVER_OUTPUT_KEYS)).toMatchObject({ status: 'ok' });
+    await record();
+    expect(await send('click', { page, selector: '#review' })).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    expect(await log.textContent()).toBe(native);
+  }, 120_000);
+
+  it('ordinary: a primary click carries native pointer metadata and preserves activation', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<label><input id="confirmation" type="checkbox"> Confirm</label><output></output>';
+      const checkbox = document.querySelector<HTMLInputElement>('#confirmation')!;
+      const log = document.querySelector('output')!;
+      checkbox.addEventListener('click', event => {
+        if (checkbox.dataset.cancel === 'true') event.preventDefault();
+        log.value = JSON.stringify(event instanceof PointerEvent
+          ? [event.pointerType, event.pointerId, event.isPrimary, event.button, event.buttons, event.detail, event.defaultPrevented]
+          : []);
+      });
+    });
+    const checkbox = fixture.page.locator('#confirmation');
+    const log = fixture.page.locator('output');
+    await setup();
+    await checkbox.click();
+    const native = await log.textContent();
+    expect(native).toBe('["mouse",1,false,0,0,1,false]');
+    expect(await checkbox.isChecked()).toBe(true);
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    const click = () => send('click', { page, selector: '#confirmation' });
+    expect(await click()).toMatchObject({ status: 'ok', outputs: { clicked: true } });
+    expect(await log.textContent()).toBe(native);
+    expect(await checkbox.isChecked()).toBe(true);
+    await checkbox.evaluate(field => field.setAttribute('data-cancel', 'true'));
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe('["mouse",1,false,0,0,1,true]');
+    expect(await checkbox.isChecked()).toBe(true);
+  }, 120_000);
+
+  it('ordinary: a selected text block has a live click ref and its selection veto is honored', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="passage" style="width:240px;margin:0;font:16px/24px monospace">North <em>gate</em> now open</p>'
+        + '<p id="elsewhere">An unselected paragraph</p>';
+      const passage = document.querySelector('#passage')!;
+      const word = passage.querySelector('em')!.firstChild!;
+      document.getSelection()!.setBaseAndExtent(word, 0, word, 4);
+      passage.addEventListener('selectstart', event => event.preventDefault(), { once: true });
+    });
+    const opening = (await inspect({})).outputs!;
+    const outline = outlinePage(String(opening.html));
+    const ref = outline.controls.find(control => control.names.includes('North gate now open'))?.ref;
+    expect(ref).toMatch(/^e\d+$/);
+    expect(outline.shown.join('\n')).toContain(`[p: North gate now open](${ref})`);
+    expect(outline.controls.some(control => control.names.includes('An unselected paragraph'))).toBe(false);
+    const click = () => send('click', { page: String(opening.page), ref, point: { x: 170, y: 12 } });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    const selection = () => fixture.page.evaluate(() => document.getSelection()!.toString());
+    expect(await selection()).toBe('gate');
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await selection()).toBe('');
+    expect(await fixture.page.locator('#passage em').textContent()).toBe('gate');
+  }, 120_000);
+
+  it('ordinary: an atomic text block selects its rendered runs after the page allows selection', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="copy-block" tabindex="0" style="user-select:all;width:320px;margin:0;font:16px/24px monospace">'
+        + '<span hidden>Retired </span>Dispatch <strong>CK-204</strong> ready</p>';
+      const block = document.querySelector<HTMLElement>('#copy-block')!;
+      block.focus();
+      block.addEventListener('selectstart', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const click = () => send('click', { page, selector: '#copy-block', click_point: { x: 112, y: 12 } });
+    const selection = () => fixture.page.evaluate(() => {
+      const range = document.getSelection()!;
+      return [range.toString(), range.anchorNode?.textContent, range.anchorOffset, range.focusNode?.textContent, range.focusOffset];
+    });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect((await selection())[0]).toBe('');
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await selection()).toEqual(['Dispatch CK-204 ready', 'Dispatch ', 0, ' ready', 6]);
+  }, 120_000);
+
+  it('ordinary: a Shift-click extends backward in the editor after the page permits it', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p id="editor" style="width:240px;margin:0;font:16px/24px monospace" contenteditable>'
+        + 'Load <strong>north</strong> gate</p>';
+      const editor = document.querySelector<HTMLElement>('#editor')!;
+      editor.focus();
+      document.getSelection()!.collapse(editor.lastChild, 2);
+      editor.addEventListener('selectstart', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const shiftClick = () => send('click', { page, selector: '#editor', click_modifiers: ['Shift'], click_point: { x: 68, y: 12 } });
+    const selected = () => fixture.page.evaluate(() => {
+      const selection = document.getSelection()!;
+      return [selection.anchorNode?.textContent, selection.anchorOffset, selection.focusNode?.textContent,
+        selection.focusOffset, selection.toString()];
+    });
+    expect(await shiftClick()).toMatchObject({ status: 'ok' });
+    expect(await selected()).toEqual([' gate', 2, ' gate', 2, '']);
+    expect(await shiftClick()).toMatchObject({ status: 'ok' });
+    expect(await selected()).toEqual([' gate', 2, 'north', 2, 'rth g']);
+  }, 120_000);
+
+  it('ordinary: double-click selects the pointed word before dblclick and honors a canceled mousedown', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<p>Complete <mark id="word" tabindex="0">calibración</mark> today.</p><output></output>';
+      const word = document.querySelector('#word')!;
+      const log = document.querySelector('output')!;
+      word.addEventListener('dblclick', () => { log.value = window.getSelection()?.toString() ?? ''; });
+    });
+    const word = fixture.page.locator('#word');
+    const log = fixture.page.locator('output');
+    await word.dblclick();
+    const native = await log.textContent();
+    expect(native).toBe('calibración');
+    await fixture.page.evaluate(() => window.getSelection()?.removeAllRanges());
+    const page = String((await inspect({})).outputs!.page);
+    const click = () => send('click', { page, selector: '#word', click_count: 2 });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe(native);
+    await word.evaluate(element => {
+      window.getSelection()?.removeAllRanges();
+      element.addEventListener('selectstart', event => {
+        if (event.cancelable) element.setAttribute('data-vetoed', 'true');
+        event.preventDefault();
+      }, { once: true });
+    });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await word.getAttribute('data-vetoed')).toBe('true');
+    expect(await log.textContent()).toBe('');
+    await word.evaluate(element => {
+      window.getSelection()?.removeAllRanges();
+      element.addEventListener('mousedown', event => {
+        if (event instanceof MouseEvent && event.detail === 2) event.preventDefault();
+      });
+    });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe('');
+  }, 120_000);
+
+  it('ordinary: Shift+F10 fires the focused page context menu unless keydown is canceled', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="dock">Dock inspection</button><button id="menu">Queue audit</button><output></output>';
+      const dock = document.querySelector<HTMLButtonElement>('#dock')!;
+      const menu = document.querySelector<HTMLButtonElement>('#menu')!;
+      const log = document.querySelector('output')!;
+      dock.focus();
+      dock.addEventListener('keydown', event => event.preventDefault(), { once: true });
+      dock.addEventListener('contextmenu', event => {
+        log.value += `menu ${event.button} ${event.pointerType}\n`;
+        event.preventDefault();
+        menu.focus();
+      });
+      document.body.addEventListener('keyup', event => {
+        log.value += `up ${(event.target as Element).id}\n`;
+      });
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    for (let count = 0; count < 2; count++) {
+      expect(await send('press', { page, selector: ':focus', key: 'Shift+F10' })).toMatchObject({ status: 'ok' });
+    }
+    expect(await fixture.page.locator('output').textContent()).toBe('up dock\nmenu -1 mouse\nup menu\n');
+  }, 120_000);
+
+  it('ordinary: Home and End scroll the focused pane and expose it as a scroll area', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.style.minHeight = '200vh';
+      document.body.innerHTML = '<section id="berths" tabindex="0" aria-label="Berth log" style="height:120px;overflow:auto">'
+        + '<button id="berth">Current berth</button><div style="height:600px"></div></section>'
+        + '<section tabindex="0" aria-label="Summary" style="height:120px;overflow:auto">All berths</section>';
+      const log = document.querySelector('#berths div')!;
+      for (let index = 1; index <= 30; index++) {
+        const entry = document.createElement('p');
+        entry.textContent = 'The berth departure log for entry ' + index + ' shows no delay.';
+        log.append(entry);
+      }
+      document.querySelector('button')!.focus();
+    });
+    const read = await inspect({});
+    const html = htmlOf(read);
+    const outline = outlinePage(html).shown.join('\n');
+    expect(outline).toMatch(/\[vertical scroll area: Berth log\]\(e\d+\)/);
+    expect(outline.match(/vertical scroll area/g)).toEqual(['vertical scroll area']);
+    expect(outline).toMatch(/Current berth\]\(e\d+ #berth\) \[keyboard focus for press\]/);
+    const page = String(read.outputs!.page);
+    const ref = refFor(html, 'berth')!;
+    const pane = fixture.page.locator('#berths');
+    const bottom = await pane.evaluate(element => element.scrollHeight - element.clientHeight);
+    expect(bottom).toBeGreaterThan(0);
+    for (const [key, scrollTop] of [['End', bottom], ['Home', 0]] as const) {
+      expect(await send('press', { page, ref, key })).toMatchObject({ status: 'ok' });
+      expect(await pane.evaluate(element => [element.scrollTop, window.scrollY])).toEqual([scrollTop, 0]);
+    }
+  }, 120_000);
+
+  it('ordinary: native media seek keys preserve the surrounding scroll position', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const sampleRate = 8000;
+    const wave = Buffer.alloc(44 + 2 * sampleRate);
+    wave.write('RIFF', 0);
+    wave.writeUInt32LE(wave.length - 8, 4);
+    wave.write('WAVEfmt ', 8);
+    wave.writeUInt32LE(16, 16);
+    wave.writeUInt16LE(1, 20);
+    wave.writeUInt16LE(1, 22);
+    wave.writeUInt32LE(sampleRate, 24);
+    wave.writeUInt32LE(2 * sampleRate, 28);
+    wave.writeUInt16LE(2, 32);
+    wave.writeUInt16LE(16, 34);
+    wave.write('data', 36);
+    wave.writeUInt32LE(wave.length - 44, 40);
+    await fixture.page.evaluate(async src => {
+      document.body.innerHTML = '<section id="pane" style="width:420px;height:140px;overflow:auto">'
+        + '<div style="height:240px"></div><audio id="player" controls tabindex="0" aria-label="Briefing"></audio>'
+        + '<div style="height:240px"></div></section>';
+      const player = document.querySelector<HTMLAudioElement>('#player')!;
+      const ready = new Promise(resolve => player.addEventListener('loadedmetadata', resolve, { once: true }));
+      player.src = src;
+      await ready;
+      const pane = document.querySelector('#pane')!;
+      pane.scrollTop = 200;
+      player.focus({ preventScroll: true });
+    }, 'data:audio/wav;base64,' + wave.toString('base64'));
+    const page = String((await inspect({})).outputs!.page);
+    const player = fixture.page.locator('#player');
+    for (const [key, time] of [['End', 1], ['ArrowLeft', 0.99], ['Home', 0]] as const) {
+      expect(await send('press', { page, selector: '#player', key })).toMatchObject({ status: 'ok' });
+      expect(await player.evaluate((audio: HTMLAudioElement) =>
+        [audio.currentTime, audio.paused, audio.parentElement!.scrollTop])).toEqual([time, true, 200]);
+    }
+  }, 120_000);
+
+  it('ordinary: double-click selects the clicked word in a text field before the page handler', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="word-field" aria-label="Note" value="North cedar hold" spellcheck="false"'
+        + ' style="font:16px monospace;width:16ch;text-align:center"><output></output>';
+      const field = document.querySelector<HTMLInputElement>('#word-field')!;
+      const log = document.querySelector('output')!;
+      field.focus();
+      field.setSelectionRange(0, 0);
+      field.addEventListener('click', () => { log.value += field.selectionStart + ':' + field.selectionEnd + ' '; });
+      field.addEventListener('dblclick', () => {
+        log.value += field.value.slice(field.selectionStart!, field.selectionEnd!);
+      });
+    });
+    const field = fixture.page.locator('#word-field');
+    const log = fixture.page.locator('output');
+    await setup();
+    await field.dblclick();
+    const native = await log.textContent();
+    expect(native).toBe('8:8 6:11 cedar');
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    const click = () => send('click', { page, selector: '#word-field', click_count: 2 });
+    expect(await send('click', { page, selector: '#word-field' })).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe('8:8 ');
+    await field.evaluate((element: HTMLInputElement) => {
+      element.setSelectionRange(0, 0);
+      document.querySelector('output')!.value = '';
+    });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe(native);
+    expect(await field.inputValue()).toBe('North cedar hold');
+    await field.evaluate((element: HTMLInputElement) => {
+      element.setSelectionRange(0, 0);
+      document.querySelector('output')!.value = '';
+      element.addEventListener('mousedown', event => event.preventDefault(), { once: true });
+    });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe('0:0 0:0 ');
+  }, 120_000);
+
+  it.each([
+    ['closed dropdown', '', 'ArrowDown'],
+    ['vertical listbox', 'size="4" style="writing-mode:vertical-rl"', 'ArrowLeft'],
+  ])('ordinary: %s arrow skips disabled choices and commits during keydown', async (kind, attributes, key) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(attrs => {
+      document.body.innerHTML = '<select id="choice" aria-label="Route" ' + attrs
+        + '><option selected>North</option><option disabled>Archive</option><option hidden>Hidden</option>'
+        + '<optgroup label="Ready"><option>East</option><option>West</option></optgroup></select><output></output>';
+      const list = document.querySelector<HTMLSelectElement>('#choice')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['keydown', 'input', 'change', 'keyup']) {
+        list.addEventListener(type, () => { log.value += type + ':' + list.value + ' '; });
+      }
+      list.focus();
+    }, attributes);
+    const list = fixture.page.locator('#choice');
+    const log = fixture.page.locator('output');
+    await setup();
+    await fixture.page.keyboard.press(key);
+    const native = await log.textContent();
+    const next = kind === 'closed dropdown' && await list.evaluate(() => navigator.platform.startsWith('Mac')) ? 'North' : 'East';
+    expect(await list.inputValue()).toBe(next);
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    expect(await send('press', { page, selector: '#choice', key })).toMatchObject({ status: 'ok' });
+    expect(await list.inputValue()).toBe(next);
+    expect(await log.textContent()).toBe(native);
+  }, 120_000);
+
+  it('ordinary: a native listbox option ref supports a modified mouse toggle', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<select id="checklist" multiple size="5" aria-label="Checks">'
+        + '<option selected>Intake</option><option disabled>Archived</option><option id="review-row">Review</option>'
+        + '</select><output></output>';
+      const list = document.querySelector<HTMLSelectElement>('#checklist')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['pointerdown', 'pointerup', 'input', 'change', 'click']) {
+        list.addEventListener(type, () => {
+          log.value += type + ':' + [...list.selectedOptions].map(option => option.value).join(',') + ' ';
+        });
+      }
+    });
+    const option = fixture.page.locator('#review-row');
+    const log = fixture.page.locator('output');
+    const modifier = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta' : 'Control');
+    await setup();
+    await option.click({ modifiers: [modifier] });
+    const native = await log.textContent();
+    expect(native).toBe('pointerdown:Intake pointerup:Intake,Review input:Intake,Review change:Intake,Review click:Intake,Review ');
+    await setup();
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const choices = browserControlEvidence(htmlOf(read), { whole: true, truncated: false })?.items
+      .find(control => control.label === 'Checks')?.options;
+    const ref = choices?.find(choice => choice.label === 'Review')?.ref;
+    expect(typeof ref).toBe('string');
+    expect(choices?.find(choice => choice.label === 'Archived')?.ref).toBe(undefined);
+    const click = () => send('click', { page, ref, click_modifiers: [modifier] });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe(native);
+    await option.evaluate(element => {
+      document.querySelector('output')!.value = '';
+      element.addEventListener('mousedown', event => event.preventDefault(), { once: true });
+    });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe('pointerdown:Intake,Review pointerup:Intake,Review click:Intake,Review ');
+  }, 120_000);
+
+  it('ordinary: native listbox Shift-click keeps the anchor and skips disabled options', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<select multiple size="5" aria-label="Checks" id="checks">'
+        + '<option id="first" selected>Intake</option><option disabled>Archived</option>'
+        + '<option id="middle">Review</option><option id="last">Release</option></select><output></output>';
+      const list = document.querySelector<HTMLSelectElement>('#checks')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['input', 'change']) {
+        list.addEventListener(type, () => { log.value += type + ':' + [...list.selectedOptions].map(row => row.label).join(',') + ' '; });
+      }
+    });
+    const clicks = ['#first', '#last', '#middle'];
+    const log = fixture.page.locator('output');
+    await setup();
+    for (const [index, selector] of clicks.entries()) {
+      await fixture.page.locator(selector).click({ modifiers: index ? ['Shift'] : [] });
+    }
+    const native = await log.textContent();
+    expect(native).toBe('input:Intake,Review,Release change:Intake,Review,Release input:Intake,Review change:Intake,Review ');
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    for (const [index, selector] of clicks.entries()) {
+      expect(await send('click', { page, selector, ...(index ? { click_modifiers: ['Shift'] } : {}) }))
+        .toMatchObject({ status: 'ok' });
+    }
+    expect(await log.textContent()).toBe(native);
+  }, 120_000);
+
+  it('ordinary: native listbox paging counts disabled and group rows', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<label for="gates">Gate list</label><select id="gates" size="4">'
+        + '<option>A</option><option selected>B</option><optgroup label="Group"><option disabled>C</option>'
+        + '<option>D</option><option>E</option><option>F</option></optgroup><option>G</option></select>';
+      document.querySelector('select')!.focus();
+    });
+    await setup();
+    const control = fixture.page.locator('#gates');
+    const keys = ['PageDown', 'PageUp'] as const;
+    const expected = [];
+    for (const key of keys) {
+      await fixture.page.keyboard.press(key);
+      expected.push(await control.inputValue());
+    }
+    await setup();
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'gates')!;
+    for (const [index, key] of keys.entries()) {
+      expect(await send('press', { page, ref, key })).toMatchObject({ status: 'ok' });
+      expect(await control.inputValue()).toBe(expected[index]);
+    }
+  }, 120_000);
+
+  it('ordinary: time arrows commit a minute with the native event ordering', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="clock" type="time" value="08:59" step="60"><pre id="events"></pre>';
+      const input = document.querySelector('input')!;
+      const events = document.querySelector('pre')!;
+      input.focus();
+      for (const phase of ['keydown', 'input', 'change', 'keyup']) input.addEventListener(phase, () => {
+        events.textContent += phase + ' ' + input.value + '\n';
+      });
+    });
+    await setup();
+    const keys = ['ArrowRight', 'ArrowUp', 'ArrowDown'] as const;
+    const log = fixture.page.locator('#events');
+    for (const key of keys) await fixture.page.keyboard.press(key);
+    const expected = await log.textContent();
+    expect(expected).toContain('input 08:00\nchange 08:00');
+    await setup();
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'clock')!;
+    for (const key of keys) expect(await send('press', { page, ref, key })).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe(expected);
+  }, 120_000);
+
+  it('ordinary: Shift+PageUp and Shift+PageDown extend across the wrapped textarea viewport', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const text = 'North bay\nCheck cable\nRead manifest\nMark release\nMove cart\nClose door\nInspect seals\nOpen annex';
+    await fixture.page.evaluate(value => {
+      document.body.innerHTML = '<textarea id="log" style="width:94px;height:98px;box-sizing:content-box;padding:0;font:16px/20px monospace"></textarea>';
+      document.querySelector('textarea')!.value = value;
+    }, text);
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'log')!;
+    const field = fixture.page.locator('#log');
+    const place = (start: number, end: number, direction: 'backward' | 'forward') =>
+      field.evaluate((log: HTMLTextAreaElement, position) => {
+        log.focus();
+        log.setSelectionRange(position.start, position.end, position.direction);
+      }, { start, end, direction });
+    const snapshot = () => field.evaluate((log: HTMLTextAreaElement) => ({
+      start: log.selectionStart, end: log.selectionEnd, direction: log.selectionDirection, value: log.value,
+      focus: log.ownerDocument.activeElement === log,
+    }));
+    for (const [key, start, end, direction] of [
+      ['Shift+PageDown', 7, 24, 'backward'],
+      ['Shift+PageUp', 48, 48, 'forward'],
+    ] as const) {
+      await place(start, end, direction);
+      await fixture.page.keyboard.press(key);
+      const native = await snapshot();
+      await place(start, end, direction);
+      const result = await send('press', { page, ref, key });
+      expect(await snapshot()).toEqual(native);
+      expect(result).toMatchObject({ status: 'ok', outputs: { selected_text: text.slice(native.start, native.end) } });
+    }
+  }, 120_000);
+
+  it('ordinary: Select All stays in the focused editor and respects a canceled keydown', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const text = 'First line\n  Second line';
+    const key = await fixture.page.evaluate(value => {
+      document.body.innerHTML = '<p>Outside the editors</p><textarea id="note" readonly></textarea>'
+        + '<div id="rich-note" contenteditable="true">Rich draft</div><output id="edits"></output>';
+      const note = document.querySelector<HTMLTextAreaElement>('#note')!;
+      note.value = value;
+      note.addEventListener('input', () => document.querySelector('#edits')!.append('input'));
+      return navigator.platform.startsWith('Mac') ? 'Meta+a' : 'Control+a';
+    }, text);
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const html = htmlOf(read);
+    const note = fixture.page.locator('#note');
+    const press = { page, ref: refFor(html, 'note')!, key };
+    const place = () => note.evaluate((field: HTMLTextAreaElement) => { field.focus(); field.setSelectionRange(3, 3); });
+    const state = () => note.evaluate((field: HTMLTextAreaElement) =>
+      [field.value, field.selectionStart, field.selectionEnd, field === document.activeElement]);
+    await place();
+    expect(await send('press', press)).toMatchObject({ status: 'ok', outputs: { selected_text: text } });
+    expect(await state()).toEqual([text, 0, text.length, true]);
+    expect(await fixture.page.locator('#edits').textContent()).toBe('');
+    await place();
+    await note.evaluate(field => field.addEventListener('keydown', event => event.preventDefault(), { once: true }));
+    const canceled = await send('press', press);
+    expect(canceled).toMatchObject({ status: 'ok' });
+    expect(canceled.outputs).not.toHaveProperty('selected_text');
+    expect(await state()).toEqual([text, 3, 3, true]);
+    expect(await send('press', { page, ref: refFor(html, 'rich-note')!, key })).toMatchObject({ status: 'ok' });
+    expect(await fixture.page.evaluate(() => [document.activeElement?.id, document.getSelection()?.toString()]))
+      .toEqual(['rich-note', 'Rich draft']);
+  }, 120_000);
+
+  it('ordinary: document Select All honors CSS selection and a page selectstart veto', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const key = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<aside style="user-select:none">Outside the preview</aside>'
+        + '<section id="preview" tabindex="0"><p>First inspection note</p><p>Second inspection note</p></section>';
+      document.querySelector<HTMLElement>('#preview')!.focus();
+      return navigator.platform.startsWith('Mac') ? 'Meta+a' : 'Control+a';
+    });
+    const read = await inspect({});
+    const press = () => send('press', { page: read.outputs!.page, ref: refFor(htmlOf(read), 'preview')!, key });
+    const selection = () => fixture.page.evaluate(() => [document.getSelection()!.toString(), document.activeElement?.id]);
+    await fixture.page.evaluate(() => document.body.addEventListener('selectstart', event => event.preventDefault(), { once: true }));
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await selection()).toEqual(['', 'preview']);
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await selection()).toEqual(['First inspection note\n\nSecond inspection note', 'preview']);
+  }, 120_000);
+
+  it('ordinary: a shifted digit inserts its US glyph and honors a keypress veto', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="address" value="opsnorth.example"><output></output>';
+      const field = document.querySelector<HTMLInputElement>('#address')!;
+      const output = document.querySelector('output')!;
+      field.focus();
+      field.setSelectionRange(3, 3);
+      field.addEventListener('keydown', event => output.append(`${event.key}:${event.code}:${event.keyCode} `));
+      field.addEventListener('keypress', event => output.append(`${event.key}:${event.which} `));
+      field.addEventListener('input', event => output.append((event as InputEvent).data!));
+      field.addEventListener('keypress', event => event.preventDefault(), { once: true });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = () => send('press', { page, selector: '#address', key: 'Shift+2' });
+    const address = fixture.page.locator('#address');
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await address.inputValue()).toBe('opsnorth.example');
+    expect(await press()).toMatchObject({ status: 'ok', outputs: { pressed: 'Shift+2' } });
+    expect(await address.inputValue()).toBe('ops@north.example');
+    expect(await fixture.page.locator('output').textContent()).toBe('@:Digit2:50 @:64 @:Digit2:50 @:64 @');
+  }, 120_000);
+
+  it.each([
+    ['Copy', 'copy', 'c', true],
+    ['Cut', 'cut', 'x', false],
+    ['Shift+Delete', 'cut', 'delete', false],
+  ] as const)(
+    'ordinary: %s matches the native editing shortcut and honors cancellation',
+    async (_name, clipboardEvent, character, readOnly) => {
+      const { inspect, send, fixture } = await open('ordinary', '/keys');
+      const setup = () => fixture.page.evaluate(({ clipboardEvent, character, readOnly }) => {
+        document.body.innerHTML = '<textarea id="excerpt">Rail gate C12</textarea><output></output>';
+        const excerpt = document.querySelector<HTMLTextAreaElement>('#excerpt')!;
+        const log = document.querySelector('output')!;
+        excerpt.readOnly = readOnly;
+        excerpt.addEventListener('keydown', event => {
+          if (event.key.toLowerCase() !== character) return;
+          log.value += 'keydown ';
+          if (excerpt.dataset.cancel === 'true') event.preventDefault();
+        });
+        excerpt.addEventListener(clipboardEvent, event => {
+          event.preventDefault();
+          if (event instanceof ClipboardEvent && event.clipboardData?.types.length === 0
+            && excerpt.value.slice(excerpt.selectionStart, excerpt.selectionEnd) === 'gate C12') log.value += clipboardEvent + ' ';
+        });
+        for (const type of ['beforeinput', 'input']) {
+          excerpt.addEventListener(type, event => {
+            if ((event as InputEvent).inputType === 'deleteContentForward') log.value += type + ' ';
+          });
+        }
+        excerpt.addEventListener('keyup', event => {
+          if (event.key.toLowerCase() === character) log.value += 'keyup ';
+        });
+        excerpt.focus();
+        excerpt.setSelectionRange(5, 13);
+      }, { clipboardEvent, character, readOnly });
+      const mac = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac'));
+      const key = character === 'delete' ? 'Shift+Delete' : (mac ? 'Meta+' : 'Control+') + character;
+      const forwardDelete = mac && character === 'delete';
+      const log = fixture.page.locator('output');
+      await setup();
+      await fixture.page.keyboard.press(key);
+      const native = await log.textContent();
+      expect(native).toBe('keydown ' + (forwardDelete ? 'beforeinput input' : clipboardEvent) + ' keyup ');
+      await setup();
+      const page = String((await inspect({})).outputs!.page);
+      const shortcut = () => send('press', { page, selector: '#excerpt', key });
+      expect(await shortcut()).toMatchObject({ status: 'ok', outputs: { pressed: key } });
+      expect(await log.textContent()).toBe(native);
+      const excerpt = fixture.page.locator('#excerpt');
+      const selection = () => excerpt.evaluate((field: HTMLTextAreaElement) => [field.value, field.selectionStart, field.selectionEnd]);
+      const remaining = forwardDelete ? ['Rail ', 5, 5] : ['Rail gate C12', 5, 13];
+      expect(await selection()).toEqual(remaining);
+      await excerpt.evaluate(field => field.setAttribute('data-cancel', 'true'));
+      expect(await shortcut()).toMatchObject({ status: 'ok' });
+      expect(await log.textContent()).toBe(native + 'keydown keyup ');
+      expect(await selection()).toEqual(remaining);
+    }, 120_000);
+
+  it.each([['Backspace', 'Backward'], ['Delete', 'Forward']] as const)(
+    'ordinary: word %s matches native editing and respects canceled beforeinput', async (operation, direction) => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const text = 'Inspect bay A3\nKeep  lockout pending';
+    const note = fixture.page.locator('#notes');
+    const key = await note.evaluate((field: HTMLTextAreaElement, args) => {
+      field.value = args.text;
+      const log = document.createElement('output');
+      log.id = 'word-edit-events';
+      document.body.append(log);
+      for (const phase of ['keydown', 'beforeinput', 'input', 'keyup']) {
+        field.addEventListener(phase, event => {
+          if (event instanceof KeyboardEvent && event.key !== args.operation) return;
+          log.textContent += JSON.stringify([phase, (event as InputEvent).inputType ?? null,
+            field.value, field.selectionStart, field.selectionEnd]) + '\n';
+        });
+      }
+      return (navigator.platform.startsWith('Mac') ? 'Alt+' : 'Control+') + args.operation;
+    }, { text, operation });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'notes')!;
+    const events = () => fixture.page.locator('#word-edit-events').textContent();
+    const place = (start: number, end: number) => note.evaluate((field: HTMLTextAreaElement, args) => {
+      field.value = args.text;
+      field.focus();
+      field.setSelectionRange(args.start, args.end);
+      document.querySelector('#word-edit-events')!.textContent = '';
+    }, { start, end, text });
+    const caret = operation === 'Backspace' ? text.length : 'Inspect bay '.length;
+    for (const [start, end, editType] of [[caret, caret, 'deleteWord' + direction], [2, 7, 'deleteContent' + direction]] as const) {
+      await place(start, end);
+      await fixture.page.keyboard.press(key);
+      const native = await events();
+      expect(native).toContain(editType);
+      await place(start, end);
+      expect(await send('press', { page, ref, key })).toMatchObject({ status: 'ok' });
+      expect(await events()).toBe(native);
+    }
+    await place(caret, caret);
+    await note.evaluate(field => field.addEventListener('beforeinput', event => event.preventDefault(), { once: true }));
+    expect(await send('press', { page, ref, key })).toMatchObject({ status: 'ok' });
+    expect(await note.inputValue()).toBe(text);
+    expect((await events())?.trimEnd().split('\n').map(line => JSON.parse(line)[0])).toEqual(['keydown', 'beforeinput', 'keyup']);
+  }, 120_000);
+
+  it('ordinary: a slider track click follows the native direction, step, and press veto', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<input id="level" type="range" aria-label="Level" dir="rtl" min="10" max="90" step="5"'
+        + ' value="10" style="width:240px"><output></output>';
+      const level = document.querySelector<HTMLInputElement>('#level')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['pointerdown', 'input', 'pointerup', 'change', 'click']) {
+        level.addEventListener(type, () => { log.value += type + ':' + level.value + '|'; });
+      }
+    });
+    const point = { x: 60, y: 8 };
+    const level = fixture.page.locator('#level');
+    const log = fixture.page.locator('output');
+    await level.click({ position: point });
+    const native = await log.textContent();
+    expect(native).toBe('pointerdown:10|input:70|pointerup:70|change:70|click:70|');
+    const reset = () => level.evaluate((input: HTMLInputElement) => {
+      input.value = '10';
+      document.querySelector('output')!.value = '';
+    });
+    await reset();
+    const page = String((await inspect({})).outputs!.page);
+    const click = () => send('click', { page, selector: '#level', click_point: point });
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe(native);
+    await reset();
+    await level.evaluate(input => input.addEventListener('mousedown', event => event.preventDefault(), { once: true }));
+    expect(await click()).toMatchObject({ status: 'ok' });
+    expect(await log.textContent()).toBe('pointerdown:10|pointerup:10|click:10|');
+  }, 120_000);
+
+  it('ordinary: a word deletion shares browser history with Undo and Redo', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const mac = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<label>Draft <input id="draft" value="North gate"></label><output></output>';
+      const draft = document.querySelector<HTMLInputElement>('#draft')!;
+      const log = document.querySelector('output')!;
+      draft.focus();
+      draft.setSelectionRange(10, 10);
+      draft.addEventListener('input', event => {
+        log.value += (event as InputEvent).inputType + ':' + draft.value + ':' + draft.selectionStart + ':' + draft.selectionEnd + '|';
+      });
+      return navigator.platform.startsWith('Mac');
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = (key: string) => send('press', { page, selector: '#draft', key });
+    const modifier = mac ? 'Meta+' : 'Control+';
+    expect(await press(mac ? 'Alt+Backspace' : 'Control+Backspace')).toMatchObject({ status: 'ok' });
+    expect(await press(modifier + 'z')).toMatchObject({ status: 'ok' });
+    expect(await press(modifier + 'Shift+z')).toMatchObject({ status: 'ok' });
+    expect(await fixture.page.locator('output').textContent())
+      .toBe('deleteWordBackward:North :6:6|historyUndo:North gate:10:10|historyRedo:North :6:6|');
+  }, 120_000);
+
+  it('ordinary: default disclosure activation honors a page veto and releases temporary focus on Tab', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="start">Overview</button><details id="details"><p>Guide</p></details>'
+        + '<button id="next">Continue</button>';
+      document.querySelector('#details')!.addEventListener('click', event => event.preventDefault(), { once: true });
+      document.querySelector('#next')!.addEventListener('click', () => { document.body.dataset.continued = 'yes'; });
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = (selector: string, key: string) => send('press', { page, selector, key });
+    const focused = () => fixture.page.evaluate(() => document.activeElement?.id);
+    const details = fixture.page.locator('#details');
+    const expanded = () => details.evaluate((node: HTMLDetailsElement) => node.open);
+    expect(await press('#start', 'Tab')).toMatchObject({ status: 'ok' });
+    expect(await focused()).toBe('details');
+    expect(await press(':focus', 'Enter')).toMatchObject({ status: 'ok' });
+    expect(await expanded()).toBe(false);
+    expect(await press(':focus', 'Space')).toMatchObject({ status: 'ok' });
+    expect(await expanded()).toBe(true);
+    expect(await press(':focus', 'Tab')).toMatchObject({ status: 'ok' });
+    expect(await focused()).toBe('next');
+    expect(await details.getAttribute('tabindex')).toBe(null);
+    expect(await fixture.page.locator('body').getAttribute('data-continued')).toBe(null);
+    expect(await press(':focus', 'Shift+Tab')).toMatchObject({ status: 'ok' });
+    expect(await focused()).toBe('details');
+  }, 120_000);
+
+  it('ordinary: word deletions commit once when focus leaves the field', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = '<label>Draft <input id="draft" value="Aisle north gate"></label>'
+        + '<button id="next">Review</button><output></output>';
+      const draft = document.querySelector<HTMLInputElement>('#draft')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['input', 'change', 'blur']) {
+        draft.addEventListener(type, () => { log.value += type + ':' + draft.value + '|'; });
+      }
+      draft.focus();
+      draft.setSelectionRange(draft.value.length, draft.value.length);
+    });
+    const wordDelete = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Alt+Backspace' : 'Control+Backspace');
+    const log = fixture.page.locator('output');
+    for (const second of [wordDelete, 'x']) {
+      const keys = [wordDelete, second, 'Tab'];
+      await setup();
+      for (const key of keys) await fixture.page.keyboard.press(key);
+      const native = (await log.textContent())!;
+      expect(native.match(/change:/g)?.length).toBe(1);
+      expect(native.split('|').map(entry => entry.split(':')[0])).toEqual(['input', 'input', 'change', 'blur', '']);
+      await setup();
+      const page = String((await inspect({})).outputs!.page);
+      for (const key of keys) expect(await send('press', { page, selector: '#draft', key })).toMatchObject({ status: 'ok' });
+      expect(await log.textContent()).toBe(native);
+      expect(await fixture.page.evaluate(() => document.activeElement?.id)).toBe('next');
+    }
+  }, 120_000);
+
+  it('ordinary: Delete and Backspace give the focused text field a chance to cancel', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const field = fixture.page.locator('#q');
+    await field.evaluate(element => {
+      const log = document.createElement('output');
+      log.id = 'deletion-events';
+      document.body.append(log);
+      for (const type of ['keydown', 'beforeinput', 'input', 'keyup']) {
+        element.addEventListener(type, event => {
+          log.textContent += JSON.stringify([event.type, (event as InputEvent).inputType, event.cancelable]) + '\n';
+        });
+      }
+    });
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'q')!;
+    const value = 'Batch / HOLD-QZ';
+    const place = (caret: number, cancel: boolean) => field.evaluate((input: HTMLInputElement, args) => {
+      input.value = args.value;
+      input.focus();
+      input.setSelectionRange(args.caret, args.caret);
+      document.querySelector('#deletion-events')!.textContent = '';
+      if (args.cancel) input.addEventListener('beforeinput', event => event.preventDefault(), { once: true });
+    }, { value, caret, cancel });
+    const snapshot = () => field.evaluate((input: HTMLInputElement) => ({
+      value: input.value, start: input.selectionStart, end: input.selectionEnd,
+      events: document.querySelector('#deletion-events')!.textContent,
+    }));
+    for (const [key, inputType] of [['Delete', 'deleteContentForward'], ['Backspace', 'deleteContentBackward']] as const) {
+      for (const [caret, cancel] of [[8, true], [8, false], [key === 'Delete' ? value.length : 0, false]] as const) {
+        await place(caret, cancel);
+        await fixture.page.keyboard.press(key);
+        const native = await snapshot();
+        expect(native.events).toContain(`["beforeinput","${inputType}",true]`);
+        if (cancel) expect(native).toMatchObject({ value, start: caret, end: caret });
+        await place(caret, cancel);
+        expect(await send('press', { page, ref, key })).toMatchObject({ status: 'ok' });
+        expect(await snapshot()).toEqual(native);
+      }
+    }
   }, 120_000);
 
   it('ordinary: Tab and Shift+Tab respect positive tab order and preserve ties', async () => {
@@ -855,6 +2518,40 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
       expect(await send('press', { page, ref: refFor(html, from!)!, key })).toMatchObject({ status: 'ok', outputs: { pressed: key } });
       expect(await fixture.page.evaluate(() => document.activeElement?.id)).toBe(to);
     }
+  }, 120_000);
+
+  it('ordinary: Tab follows native focus into and out of a same-origin iframe in a modal', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(async () => {
+      document.body.innerHTML = '<input id="outside"><dialog><input id="before">'
+        + '<iframe title="Nested fields"></iframe><input id="after"></dialog>';
+      const frame = document.querySelector('iframe')!;
+      const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
+      frame.srcdoc = '<svg><slot></slot></svg><input id="frame-last" value="Keep this"><input id="frame-first" tabindex="1">';
+      await loaded;
+      document.querySelector('dialog')!.showModal();
+      document.querySelector<HTMLInputElement>('#before')!.focus();
+    });
+    const focused = () => fixture.page.evaluate(() => {
+      const control = document.activeElement;
+      return control instanceof HTMLIFrameElement ? control.contentDocument?.activeElement?.id : control?.id;
+    });
+    const path = [
+      ['before', 'Tab', 'frame-first'], ['frame-first', 'Tab', 'frame-last'], ['frame-last', 'Tab', 'after'],
+      ['after', 'Shift+Tab', 'frame-last'], ['frame-last', 'Shift+Tab', 'frame-first'], ['frame-first', 'Shift+Tab', 'before'],
+    ] as const;
+    for (const [, key, to] of path) {
+      await fixture.page.keyboard.press(key);
+      expect(await focused()).toBe(to);
+    }
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const html = htmlOf(read);
+    for (const [from, key, to] of path) {
+      expect(await send('press', { page, ref: refFor(html, from)!, key })).toMatchObject({ status: 'ok', outputs: { pressed: key } });
+      expect(await focused()).toBe(to);
+    }
+    expect(await fixture.page.frameLocator('iframe').locator('#frame-last').inputValue()).toBe('Keep this');
   }, 120_000);
 
   it('ordinary: Tab uses the checked radio in each form or tree and preserves the choice', async () => {
@@ -893,6 +2590,173 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     }
     const checked = await fixture.page.locator('input:checked').evaluateAll(inputs => inputs.map(input => input.id));
     expect(checked.sort()).toEqual(['archive-checked', 'closed-choice', 'outside-checked', 'walkup']);
+  }, 120_000);
+
+  it('ordinary: listbox typeahead skips disabled matches and honors a canceled keypress', async () => {
+    const { fixture, inspect, send } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<select id="routes" size="4"><option selected>Intake</option>'
+        + '<optgroup label="Archived" disabled><option>Priority archive</option></optgroup>'
+        + '<option value="packing">Packing bench</option><option>Priority yard</option></select>'
+        + '<output id="typeahead-events"></output>';
+      const routes = document.querySelector<HTMLSelectElement>('#routes')!;
+      routes.focus();
+      for (const phase of ['keydown', 'keypress', 'input', 'change', 'keyup']) {
+        routes.addEventListener(phase, () => document.querySelector('#typeahead-events')!
+          .append(phase + ':' + routes.selectedOptions[0]?.label + ' '));
+      }
+      routes.addEventListener('keypress', event => event.preventDefault(), { once: true });
+    });
+    const read = await inspect({});
+    const press = { page: String(read.outputs!.page), ref: refFor(htmlOf(read), 'routes')!, key: 'p', watch_ms: 0 };
+    const events = fixture.page.locator('#typeahead-events');
+    const routes = fixture.page.locator('#routes');
+    expect(await send('press', press)).toMatchObject({ status: 'ok' });
+    expect(await routes.inputValue()).toBe('Intake');
+    expect(await events.textContent()).toBe('keydown:Intake keypress:Intake keyup:Intake ');
+    await events.evaluate(node => { node.textContent = ''; });
+    expect(await send('press', press)).toMatchObject({ status: 'ok' });
+    expect(await routes.inputValue()).toBe('packing');
+    expect(await events.textContent()).toBe('keydown:Intake keypress:Intake change:Packing bench keyup:Packing bench ');
+    expect(await send('press', press)).toMatchObject({ status: 'ok' });
+    expect(await routes.inputValue()).toBe('Priority yard');
+    await routes.evaluate((list: HTMLSelectElement) => {
+      list.blur();
+      list.innerHTML = '<optgroup label="Dock"><option>Packing bench</option><option>Priority yard</option></optgroup>';
+      list.selectedIndex = -1;
+      list.focus();
+    });
+    const refreshed = await inspect({ page: press.page });
+    expect(await send('press', { ...press, ref: refFor(htmlOf(refreshed), 'routes')! })).toMatchObject({ status: 'ok' });
+    expect(await routes.inputValue()).toBe('Packing bench');
+  }, 120_000);
+
+  it('ordinary: listbox Select All skips unavailable rows and only emits changes for new selections', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = `<select id="routes" multiple size="6" aria-label="Routes">
+        <option>A</option><option selected>B</option><option disabled>C</option>
+        <optgroup label="Unavailable" disabled><option selected>D</option></optgroup>
+        <option hidden>E</option><option>F</option>
+      </select><output></output>`;
+      const list = document.querySelector<HTMLSelectElement>('#routes')!;
+      const log = document.querySelector('output')!;
+      for (const type of ['input', 'change']) {
+        list.addEventListener(type, () => { log.value += type + ' '; });
+      }
+      list.focus();
+    });
+    const state = () => fixture.page.evaluate(() => [
+      [...document.querySelector<HTMLSelectElement>('#routes')!.selectedOptions].map(option => option.value).join(''),
+      document.querySelector('output')!.value,
+    ]);
+    const key = await fixture.page.evaluate(() => navigator.platform.startsWith('Mac') ? 'Meta+a' : 'Control+a');
+    await setup();
+    const keys = [key, 'Shift+ArrowUp', key, key, 'Shift+ArrowUp'];
+    const native = [];
+    for (const key of keys) {
+      await fixture.page.keyboard.press(key);
+      native.push(await state());
+    }
+    expect(native).toEqual([
+      ['ABDF', 'input change '],
+      ['ABD', 'input change input change '],
+      ['ABDF', 'input change input change input change '],
+      ['ABDF', 'input change input change input change '],
+      ['ABDF', 'input change input change input change '],
+    ]);
+    await setup();
+    const page = String((await inspect({})).outputs!.page);
+    const selector = '#routes';
+    await fixture.page.locator(selector).evaluate(field => {
+      field.addEventListener('keydown', event => event.preventDefault(), { once: true });
+    });
+    expect(await send('press', { page, selector, key })).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(['BD', '']);
+    for (const [index, key] of keys.entries()) {
+      expect(await send('press', { page, selector, key })).toMatchObject({ status: 'ok' });
+      expect(await state()).toEqual(native[index]);
+    }
+  }, 120_000);
+
+  it('ordinary: listbox navigation preserves the native range anchor and skips unavailable options', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = `<label>Routes <select id="routes" multiple size="6">
+        <option>A</option><option selected>B</option>
+        <optgroup label="Unavailable" disabled><option>C</option></optgroup>
+        <option hidden>D</option><option>E</option><option>F</option>
+      </select></label>`;
+      const list = document.querySelector<HTMLSelectElement>('#routes')!;
+      document.body.dataset.events = '';
+      for (const type of ['input', 'change']) {
+        list.addEventListener(type, () => { document.body.dataset.events += type + ' '; });
+      }
+      list.addEventListener('keydown', event => {
+        if (document.body.hasAttribute('data-cancel-selection')) event.preventDefault();
+      });
+      list.focus();
+    });
+    const selection = () => fixture.page.locator('#routes').evaluate(
+      (list: HTMLSelectElement) => [...list.selectedOptions].map(option => option.value).join(''));
+    const keys = ['Shift+ArrowDown', 'Shift+ArrowDown', 'Shift+ArrowUp', 'Shift+ArrowUp', 'Shift+ArrowUp', 'Shift+ArrowUp',
+      'Home', 'Shift+End', 'End', 'Shift+Home', 'Shift+ArrowDown'];
+    await setup();
+    const native = [];
+    for (const key of keys) {
+      await fixture.page.keyboard.press(key);
+      native.push(await selection());
+    }
+    expect(native).toEqual(['BE', 'BEF', 'BE', 'B', 'AB', 'AB', 'A', 'ABEF', 'F', 'ABEF', 'BEF']);
+    const events = await fixture.page.getAttribute('body', 'data-events');
+    await setup();
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const ref = refFor(htmlOf(read), 'routes')!;
+    for (const [index, key] of keys.entries()) {
+      expect(await send('press', { page, ref, key })).toMatchObject({ status: 'ok', outputs: { pressed: key } });
+      expect(await selection()).toBe(native[index]);
+    }
+    expect(await fixture.page.getAttribute('body', 'data-events')).toBe(events);
+    await fixture.page.evaluate(() => document.body.setAttribute('data-cancel-selection', ''));
+    expect(await send('press', { page, ref, key: 'Home' })).toMatchObject({ status: 'ok' });
+    expect(await selection()).toBe(native.at(-1));
+    expect(await fixture.page.getAttribute('body', 'data-events')).toBe(events);
+  }, 120_000);
+
+  it('ordinary: Escape clears search before dismissing its auto popover and keeps the manual panel', async () => {
+    const { inspect, send, fixture } = await open('ordinary', '/keys');
+    const setup = () => fixture.page.evaluate(() => {
+      document.body.innerHTML = `<section id="panel" popover="manual">
+        <h2>Filters</h2><div id="preview" popover="auto">
+          <label>Help search <input id="help-search" type="search" value="waiting"></label>
+        </div>
+      </section>`;
+      document.querySelector<HTMLElement>('#panel')!.showPopover();
+      document.querySelector<HTMLElement>('#preview')!.showPopover();
+      document.querySelector<HTMLInputElement>('#help-search')!.focus();
+    });
+    const state = () => fixture.page.evaluate(() => ({
+      panel: document.querySelector('#panel')!.matches(':popover-open'),
+      preview: document.querySelector('#preview')!.matches(':popover-open'),
+      search: document.querySelector<HTMLInputElement>('#help-search')!.value,
+    }));
+    await setup();
+    await fixture.page.keyboard.press('Escape');
+    const cleared = await state();
+    expect(cleared).toEqual({ panel: true, preview: true, search: '' });
+    await fixture.page.keyboard.press('Escape');
+    const closed = await state();
+    expect(closed).toEqual({ panel: true, preview: false, search: '' });
+    await setup();
+    const read = await inspect({});
+    const page = String(read.outputs!.page);
+    const key = { page, selector: '#help-search', key: 'Escape' };
+    const first = await send('press', key);
+    expect(first, JSON.stringify(first)).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(cleared);
+    expect(await send('press', key)).toMatchObject({ status: 'ok' });
+    expect(await state()).toEqual(closed);
   }, 120_000);
 
   it('ordinary: Tab follows native focus across closed shadow roots, slots, and delegated focus', async () => {
@@ -1604,6 +3468,88 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(await send('inspect', { page: opened.outputs!.page, selector: 'main p' })).toMatchObject({ status: 'ok' });
   }, 60_000);
 
+  it('ordinary: Enter continues at the new focus after a page key handler moves it', async () => {
+    const { fixture, inspect, send } = await open('ordinary', '/keys');
+    await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<button id="review" type="button">Review</button><input id="code"><output></output>';
+      const review = document.querySelector<HTMLButtonElement>('#review')!;
+      const code = document.querySelector<HTMLInputElement>('#code')!;
+      const output = document.querySelector('output')!;
+      for (const type of ['keydown', 'keypress', 'keyup', 'click']) {
+        document.addEventListener(type, event => {
+          output.value += type + ':' + (event.target as Element).id + '|';
+        });
+      }
+      for (const type of ['keydown', 'keypress']) {
+        review.addEventListener(type, () => {
+          if (review.dataset.moveOn === type) code.focus();
+        });
+      }
+    });
+    const page = String((await inspect({})).outputs!.page);
+    for (const moveOn of ['keydown', 'keypress']) {
+      await fixture.page.locator('#review').evaluate((button, phase) => {
+        (button as HTMLButtonElement).dataset.moveOn = phase;
+        document.querySelector('output')!.value = '';
+      }, moveOn);
+      expect(await send('press', { page, selector: '#review', key: 'Enter' })).toMatchObject({ status: 'ok' });
+      expect(await fixture.page.locator('output').textContent())
+        .toBe('keydown:review|keypress:' + (moveOn === 'keydown' ? 'code' : 'review') + '|keyup:code|');
+      expect(await fixture.page.locator('#code').evaluate(field => document.activeElement === field)).toBe(true);
+    }
+  }, 120_000);
+
+  it('ordinary: modified Enter opens the focused link and honors vetoes and a changed destination', async () => {
+    const { fixture, inspect, send } = await open('ordinary', '/keys');
+    const modifier = await fixture.page.evaluate(() => {
+      document.body.innerHTML = '<a id="reference" href="/big">Dispatch reference</a><output></output>';
+      const link = document.querySelector<HTMLAnchorElement>('#reference')!;
+      const output = document.querySelector('output')!;
+      link.addEventListener('keydown', event => {
+        output.value = 'keydown';
+        if (link.dataset.mode === 'cancel-key') event.preventDefault();
+        if (link.dataset.mode === 'change-link') link.setAttribute('href', '/keys?changed');
+      });
+      link.addEventListener('click', event => {
+        output.value += '|' + JSON.stringify([event.detail, event.ctrlKey, event.metaKey]);
+        if (link.dataset.mode === 'cancel-click') event.preventDefault();
+      });
+      link.addEventListener('keyup', () => { output.value += '|keyup'; });
+      link.focus();
+      return navigator.platform.startsWith('Mac') ? 'Meta' : 'Control';
+    });
+    const page = String((await inspect({})).outputs!.page);
+    const press = () => send('press', { page, selector: '#reference', key: modifier + '+Enter' });
+    const trace = () => fixture.page.locator('output').textContent();
+    const withClick = 'keydown|' + JSON.stringify([0, modifier === 'Control', modifier === 'Meta']) + '|keyup';
+    const mode = (value: string) => fixture.page.locator('#reference').evaluate((node, value) => {
+      (node as HTMLAnchorElement).dataset.mode = value;
+      node.setAttribute('href', '/big');
+    }, value);
+    await mode('cancel-key');
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await trace()).toBe('keydown|keyup');
+    await mode('change-link');
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await trace()).toBe('keydown|keyup');
+    const tabs = fixture.browser.pages().length;
+    await mode('cancel-click');
+    expect(await press()).toMatchObject({ status: 'ok' });
+    expect(await trace()).toBe(withClick);
+    expect(fixture.browser.pages()).toHaveLength(tabs);
+
+    await mode('open');
+    const [opened, result] = await Promise.all([fixture.browser.waitForEvent('page', { timeout: 10_000 }), press()]);
+    try {
+      expect(result).toMatchObject({ status: 'ok' });
+      await opened.waitForURL(`${base}/big`);
+      expect(fixture.page.url()).toBe(`${base}/keys`);
+      expect(await trace()).toBe(withClick);
+    } finally {
+      await opened.close();
+    }
+  }, 120_000);
+
   it('ordinary: only an http or https address on the site opens; anything else opens nothing', async () => {
     const { send, fixture } = await open('ordinary');
     const before = (await fixture.documents()).length;
@@ -1651,7 +3597,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(html).not.toContain('Hidden sibling text');
     expect(html).not.toContain('Hidden wrapper words');
     expect(outlinePage(html, { url: `${base}/hidden-dialog` }).shown[0])
-      .toMatch(/^\(A dialog is open at line \d+: “Legal Terms and Privacy”\. Answer it or close it first/);
+      .toContain('“Legal Terms and Privacy”. [dialog, read(selector: "#terms")]');
     const agree = refFor(html, 'agree');
     const story = refFor(html, 'story')!;
     expect(agree).toBeDefined();
@@ -1694,8 +3640,9 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     const component = htmlOf(await (await open('ordinary', '/hidden-in-component')).inspect({}));
     expect(component).toContain('We use cookies');
     expect(refFor(component, 'accept')).toBeDefined();
+    expect(component).toMatch(/<div id="shadow-cookies"[^>]+ data-recued-id-unaddressable/);
     expect(outlinePage(component, { url: `${base}/hidden-in-component` }).shown[0])
-      .toMatch(/^\(A dialog is open at line \d+: “Cookies”/);
+      .toMatch(/^\(A dialog is open: “Cookies”\. \[dialog, read\(from: \d+\)\]/);
   }, 120_000);
 
   // 2026-11-22 (the owner: "build the 'show the blocker' version") — what covers a page that marks itself hidden is
@@ -1710,7 +3657,7 @@ describe('D-335 slice A — the Bridge reads a page for an AI, in real Chrome', 
     expect(first).not.toContain('Recipe text');
     expect(refFor(first, 'close')).toBeUndefined();
     expect(outlinePage(first, { url: `${base}/countdown-cover` }).shown[0])
-      .toBe(`(Something covers this page at line 2: “Advertisement”. ${PAGE_COVER_NOTE_TAIL})`);
+      .toBe(`${PAGE_COVER_NOTE_START}: “Advertisement”. [cover, read(selector: "#cover")] ${PAGE_COVER_NOTE_TAIL})`);
     // A wait sees what the read sees: its Close button, once the countdown ends.
     expect(await send('wait_for_element', { page, selector: '#close', timeout_ms: 5_000 },
       ['page', 'url', 'title', 'found', 'waited_ms', 'match_counts'])).toMatchObject({ status: 'ok', outputs: { found: true } });

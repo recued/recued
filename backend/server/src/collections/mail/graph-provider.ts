@@ -252,10 +252,9 @@ export const graphUploadAddress = (value: unknown): string | null => {
  *  property held its In-Reply-To. */
 export const GRAPH_IN_REPLY_TO_PROPERTY = 'String 0x1042';
 
-/** A Sent item as `lookupSentReplies` reads it: with Exchange's In-Reply-To. */
-type GraphSentReplyPayload = GraphMessagePayload & {
-  singleValueExtendedProperties?: Array<{ id?: string; value?: string }>;
-};
+const graphReplyParentExpand = `singleValueExtendedProperties($filter=id eq '${GRAPH_IN_REPLY_TO_PROPERTY}')`;
+const graphReplyParent = (message: GraphMessagePayload): string | undefined => message.singleValueExtendedProperties
+  ?.find(property => property.id?.toLowerCase() === GRAPH_IN_REPLY_TO_PROPERTY.toLowerCase())?.value;
 /** Graph returns internetMessageHeaders only when explicitly selected. Keep
  * every field consumed by canonicalizeGraph in this one projection so adding
  * the reconciliation header does not silently drop the legacy message body or
@@ -312,6 +311,7 @@ export interface GraphMessagePayload {
   /** RFC 5322 Message-ID. Included in the provider's explicit projection. */
   internetMessageId?: string;
   internetMessageHeaders?: Array<{ name?: string; value?: string }>;
+  singleValueExtendedProperties?: Array<{ id?: string; value?: string }>;
   from?: GraphEmailAddress;
   toRecipients?: GraphRecipient[];
   ccRecipients?: GraphRecipient[];
@@ -396,12 +396,14 @@ export const canonicalizeGraph = (
   const reconciliationId = reconciliationHeaders.length === 1
     ? reconciliationHeaders[0]?.value
     : undefined;
+  const replyParent = graphReplyParent(msg);
   return {
     source_id: msg.id,
     ...(deliveryReport ? { delivery_report: deliveryReport } : isDeliveryReportHeader((msg.internetMessageHeaders ?? []).flatMap(header =>
       typeof header.name === 'string' && typeof header.value === 'string' ? [[header.name, header.value] as const] : []))
       ? { delivery_report_unverified: true } : {}),
     rfc_message_id: msg.internetMessageId ?? undefined,
+    ...(replyParent !== undefined ? { in_reply_to: replyParent } : {}),
     ...(isMailReconciliationId(reconciliationId)
       ? { reconciliation_id: reconciliationId }
       : {}),
@@ -878,11 +880,12 @@ export const createGraphProvider = (
   /** D-315 §4.4 — one message read again, whole, its attachments listed.
    *  Graph gives a moved message a new id, so a 404 is `null`; any other
    *  failure throws. Its direction comes from its folder (above). */
-  const fetchMessage = async (id: string): Promise<CanonicalMessage | null> => {
+  const fetchMessage: NonNullable<MailProvider['fetchMessage']> = async (id, options) => {
     let failureStatus: number | undefined;
     const msg = await getWithRetry<GraphMessagePayload>(
       `${GRAPH_API_BASE}/me/messages/${encodeURIComponent(id)}`
-        + `?$select=${encodeURIComponent(GRAPH_MESSAGE_SELECT)}`,
+        + `?$select=${encodeURIComponent(GRAPH_MESSAGE_SELECT)}`
+        + (options?.includeReplyParent ? `&$expand=${encodeURIComponent(graphReplyParentExpand)}` : ''),
       { onFailureStatus: (status) => { failureStatus = status; } },
     );
     if (msg === null) {
@@ -1793,19 +1796,17 @@ export const createGraphProvider = (
       for (const [conversationId, arrived] of [...arrivals].slice(0, 2)) {
         const sentFilter = `sentDateTime ge ${new Date(arrived).toISOString()}`
           + ` and conversationId eq '${conversationId.replace(/'/g, "''")}'`;
-        const sent = await getReconciliationSource<GraphListResponse<GraphSentReplyPayload>>(
+        const sent = await getReconciliationSource<GraphListResponse<GraphMessagePayload>>(
           `${GRAPH_API_BASE}/me/mailFolders/sentitems/messages?$filter=${encodeURIComponent(sentFilter)}`
           + `&$orderby=${encodeURIComponent('sentDateTime asc')}`
           + `&$top=${MAIL_SENT_REPLIES_MAX_MATCHES}&$select=internetMessageHeaders,sentDateTime`
-          + `&$expand=${encodeURIComponent(`singleValueExtendedProperties($filter=id eq '${GRAPH_IN_REPLY_TO_PROPERTY}')`)}`,
+          + `&$expand=${encodeURIComponent(graphReplyParentExpand)}`,
         );
         for (const message of sent.value ?? []) {
           if (matches.length >= MAIL_SENT_REPLIES_MAX_MATCHES) break;
           const headerOf = (name: string): string | undefined => (message.internetMessageHeaders ?? [])
             .find((header) => header.name?.toLowerCase() === name)?.value;
-          const inReplyTo = (message.singleValueExtendedProperties ?? [])
-            .find((property) => property.id?.toLowerCase() === GRAPH_IN_REPLY_TO_PROPERTY.toLowerCase())?.value
-            ?? headerOf('in-reply-to');
+          const inReplyTo = graphReplyParent(message) ?? headerOf('in-reply-to');
           if (normalizeRfcMessageId(inReplyTo) !== query.rfc_message_id) continue;
           const sentAt = message.sentDateTime ? Date.parse(message.sentDateTime) : Number.NaN;
           matches.push({

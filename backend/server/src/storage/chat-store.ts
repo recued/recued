@@ -1,7 +1,7 @@
 /** D-137 P1 — AI Chat substrate storage scaffold.
  *
- *  The core chat tables (`chat_sessions`, `chat_messages`, `chat_plans`) are
- *  fully-shaped `CREATE TABLE IF NOT EXISTS` schemas — chat storage IS
+ *  The core chat tables are fully-shaped `CREATE TABLE IF NOT EXISTS`
+ *  schemas — chat storage IS
  *  the substrate that ships first (in contrast to D-149 P1's
  *  placeholder pattern; here the rpc handler slice can drop straight
  *  into a stable schema in the next session). Per § Must Hold
@@ -23,6 +23,7 @@
  *  Wired into `bin.ts` boot-time schema pass immediately after
  *  `ensureReceptionSchema`. Idempotent — safe to call on every boot. */
 
+import { randomUUID } from 'node:crypto';
 import { createFileAttachmentLifecycle } from './file-attachment-lifecycle.js';
 import type Database from 'better-sqlite3';
 import { REQUEST_EVIDENCE_LIMITS, type RequestEvidenceWindow } from '../chat-request-evidence.js';
@@ -32,7 +33,9 @@ import {
 } from './chat-tool-call-store.js';
 import {
   CHAT_MODEL_ROUTING_LAYER_SET,
+  CHAT_SESSION_TITLE_MAX_LENGTH,
   CHAT_TABLES,
+  RpcError,
   isChatDataDiagnosisIntent,
   isChatDataDiagnosisRelationship,
   isChatDataDiagnosisResolutionStatus,
@@ -50,6 +53,7 @@ import {
   type ChatPickerTarget,
   type ChatProvenanceRef,
   type ChatSession,
+  type ChatSessionBranchRequest,
   type ChatSessionContributor,
   type ChatSessionSummary,
   type ChatSessionListCursor,
@@ -69,7 +73,7 @@ import {
   executionSourceContractId,
 } from '@recued/contracts';
 import { chatFixesOf, chatSourceCitationsOf, type ChatFix, type ChatSourceCitation, installOffersOf, type InstallOffer } from '@recued/contracts';
-import { chatCalendarRefsOf, chatMailRefsOf, type ChatCalendarRef, type ChatMailRef } from '@recued/contracts';
+import { chatCalendarRefsOf, chatMailRefsOf, chatMailReplyDraftOf, type ChatCalendarRef, type ChatMailRef, type ChatMailReplyDraft } from '@recued/contracts';
 import type { ChatAnswerSource, ChatNotice } from '@recued/contracts';
 import type { LLMConfig } from '@recued/llm';
 import {
@@ -138,6 +142,14 @@ export const ensureChatSchema = (db: Database.Database): void => {
       ON chat_sessions (last_active_at DESC, session_id DESC);
     CREATE INDEX IF NOT EXISTS idx_chat_sessions_archived
       ON chat_sessions (archived, last_active_at DESC);
+    -- Keep the creation receipt when its branch is deleted. A delayed retry
+    -- must not create it again. The original chat has an independent lifetime.
+    CREATE TABLE IF NOT EXISTS chat_session_branches (
+      creation_id TEXT PRIMARY KEY,
+      session_id TEXT UNIQUE REFERENCES chat_sessions(session_id) ON DELETE SET NULL,
+      source_session_id TEXT NOT NULL,
+      source_message_id TEXT NOT NULL
+    );
   `);
 
   // Replace the old partial recency index, rather than maintaining a third
@@ -710,7 +722,7 @@ const aadForMessage = (session_id: string, message_id: string): Uint8Array =>
 
 /** The separately encrypted fields of a message row. D-338 adds `notice`; D-406 the picked emails (`mail_refs`) and
  *  calendar events (`calendar_refs`). */
-type ChatMessageField = 'candidates' | 'tool_calls' | 'reply_to' | 'source_citations' | 'notice' | 'mail_refs' | 'calendar_refs';
+type ChatMessageField = 'candidates' | 'tool_calls' | 'reply_to' | 'source_citations' | 'notice' | 'mail_refs' | 'calendar_refs' | 'mail_reply_draft';
 
 const aadForMessageField = (
   field: ChatMessageField,
@@ -860,6 +872,8 @@ interface SessionRow {
   model_routing_overridden: number;
   archived: number;
   content_revision: number;
+  branch_source_session_id?: string | null;
+  branch_source_message_id?: string | null;
 }
 
 interface MessageRow {
@@ -1027,6 +1041,9 @@ const sessionFromRow = (
     created_at: row.created_at,
     last_active_at: row.last_active_at,
     ...(row.title ? { title: row.title } : {}),
+    ...(row.branch_source_session_id && row.branch_source_message_id ? { branch_origin: {
+      session_id: row.branch_source_session_id, message_id: row.branch_source_message_id,
+    } } : {}),
     picker_state: { current: row.picker_state_target as ChatPickerTarget },
     model_routing: {
       current,
@@ -1327,6 +1344,15 @@ const messageFromRow = async (
       )));
     } catch (error) { if (error instanceof ChatVaultLockedError) throw error; }
   }
+  let mail_reply_draft: ChatMailReplyDraft | undefined;
+  const storedReplyDraft = parseMessageMetadataObject(row.metadata_blob).mail_reply_draft_encrypted;
+  if (role === 'assistant' && row.target_server === 'self' && typeof storedReplyDraft === 'string') {
+    try {
+      mail_reply_draft = chatMailReplyDraftOf(JSON.parse(await decodeChatMessageFieldFromStorage(
+        storedReplyDraft, 'mail_reply_draft', { session_id: row.session_id, message_id: row.message_id }, getKey,
+      )));
+    } catch (error) { if (error instanceof ChatVaultLockedError) throw error; }
+  }
   // D-406 (Q4) — and the calendar events, the same way.
   let calendar_refs: ChatCalendarRef[] = [];
   const storedCalendarRefs = parseMessageMetadataObject(row.metadata_blob).calendar_refs_encrypted;
@@ -1389,6 +1415,7 @@ const messageFromRow = async (
     ...(install_offers.length > 0 ? { install_offers } : {}),
     ...(fixes.length > 0 ? { fixes } : {}),
     ...(source_citations.length > 0 ? { source_citations } : {}),
+    ...(mail_reply_draft ? { mail_reply_draft } : {}),
     ...(notice ? { notice } : {}),
     ...(answered_without_model ? { answered_without_model } : {}),
     ...(reached_round_limit ? { reached_round_limit: true as const } : {}),
@@ -1459,6 +1486,8 @@ export interface AppendMessageInput {
   /** D-406 — the emails the owner picked for this message, with the sender, subject and date the server read.
    *  Encrypted as the message's text is: they name the owner's mail. */
   mail_refs?: readonly ChatMailRef[];
+  /** Verified original for a reply proposal. The body is the message content. */
+  mail_reply_draft?: ChatMailReplyDraft;
   /** D-406 (Q4) — the calendar events the owner picked, with the title and start the server read. Encrypted the
    *  same way: they name the owner's calendar. */
   calendar_refs?: readonly ChatCalendarRef[];
@@ -1679,6 +1708,8 @@ export interface ChatStore {
   failToolCallSources?(session_id: string, turn_id: string): void;
   createSession(input: CreateSessionInput): ChatSession;
   getSession(session_id: string): ChatSession | null;
+  canBranchFromSession?(session: ChatSession): boolean;
+  branchSession?(request: ChatSessionBranchRequest, now?: number): Promise<{ session_id: string; created: boolean }>;
   listSessions(): ChatSessionSummary[];
   /** Optional for older adapters. Counts only the batch and one lookahead row. */
   listSessionsPage?(input: {
@@ -1971,7 +2002,9 @@ export const createChatStore = (
     )
   `);
   const getSessionStmt = db.prepare<{ session_id: string }>(
-    `SELECT * FROM chat_sessions WHERE session_id = @session_id`,
+    `SELECT s.*, b.source_session_id AS branch_source_session_id, b.source_message_id AS branch_source_message_id
+       FROM chat_sessions s LEFT JOIN chat_session_branches b ON b.session_id = s.session_id
+      WHERE s.session_id = @session_id`,
   );
   const markSessionSeenStmt = db.prepare<{ session_id: string }>(`
     UPDATE chat_sessions
@@ -2778,6 +2811,132 @@ export const createChatStore = (
   const replyRowStmt = db.prepare<{ session_id: string; message_id: string }>(
     'SELECT * FROM chat_messages WHERE session_id = @session_id AND message_id = @message_id',
   );
+  const hasTable = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  const canBranchFromSession = (session: ChatSession): boolean => session.picker_state.current === 'self'
+    && !(hasTable('chat_messenger_bindings') && db.prepare('SELECT 1 FROM chat_messenger_bindings WHERE session_id=?').get(session.id));
+
+  type BranchRow = MessageRow & { recall_eligibility: string; recall_contract_id: string | null; pair_id: string | null };
+  const branchPrefixStmt = db.prepare(`SELECT * FROM chat_messages
+    WHERE session_id=? AND role IN ('user','assistant') AND (ts, message_id) <= (?, ?)
+    ORDER BY ts, message_id`);
+  const getBranchReceiptStmt = db.prepare('SELECT session_id,source_session_id,source_message_id FROM chat_session_branches WHERE creation_id=?');
+  const insertBranchReceiptStmt = db.prepare(`INSERT INTO chat_session_branches
+    (creation_id, session_id, source_session_id, source_message_id) VALUES (?,?,?,?)`);
+  const readBranchPrefix = (request: ChatSessionBranchRequest): { source: ChatSession; rows: BranchRow[] } => {
+    const source = getSession(request.session_id);
+    if (!source) throw new RpcError('not_found', 'The original chat is unavailable.', 404);
+    if (!canBranchFromSession(source)) throw new RpcError('bad_request', 'Choose an answer in a local chat.', 400);
+    const anchor = replyRowStmt.get({ session_id: request.session_id, message_id: request.message_id }) as MessageRow | undefined;
+    if (!anchor || anchor.role !== 'assistant' || anchor.target_server !== 'self') {
+      throw new RpcError('not_found', 'Choose a saved answer in this chat.', 404);
+    }
+    if (anchor.turn_id && hasTable('chat_turn_queue') && db.prepare(`SELECT 1 FROM chat_turn_queue
+      WHERE session_id=? AND turn_id=? AND status IN ('queued','running','cancelling')`).get(source.id, anchor.turn_id)) {
+      throw new RpcError('conflict', 'Wait for this answer to finish before branching.', 409);
+    }
+    const rows = branchPrefixStmt.all(source.id, anchor.ts, anchor.message_id) as BranchRow[];
+    if (rows.some(row => row.target_server !== 'self' || row.recall_contract_id !== null
+      || row.recall_eligibility === CHAT_MESSAGE_RECALL_ELIGIBILITY.UNAUTHENTICATED_MESSENGER)) {
+      throw new RpcError('bad_request', 'Choose an answer whose history is local to this server.', 400);
+    }
+    if (rows.some(row => row.source_lifecycle === 'pending')) {
+      throw new RpcError('conflict', 'Wait for the conversation to finish saving before branching.', 409);
+    }
+    return { source, rows };
+  };
+  const branchSession: NonNullable<ChatStore['branchSession']> = async (request, now = Date.now()) => {
+    const findReceipt = () => {
+      const receipt = getBranchReceiptStmt.get(request.creation_id) as {
+        session_id: string | null; source_session_id: string; source_message_id: string;
+      } | undefined;
+      if (!receipt) return undefined;
+      if (receipt.source_session_id !== request.session_id || receipt.source_message_id !== request.message_id) {
+        throw new RpcError('conflict', 'This branch request already belongs to a different answer.', 409);
+      }
+      if (!receipt.session_id) throw new RpcError('not_found', 'This branch was deleted.', 404);
+      return { session_id: receipt.session_id, created: false };
+    };
+    const prior = findReceipt();
+    if (prior) return prior;
+    const { rows } = db.transaction(() => readBranchPrefix(request)).deferred();
+    const session_id = randomUUID();
+    // Equal timestamps must keep the source's (ts, id) order in both paging
+    // and the prompt tail. Sort the newly minted IDs before assigning them.
+    const ids = rows.map(() => randomUUID()).sort();
+    const newId = new Map(rows.map((row, i) => [row.message_id, ids[i]!]));
+    const key = getKey ? Buffer.from(requireChatKey(getKey, 'branch a chat')) : undefined;
+    const branchKey: ChatKeyProvider | undefined = key ? () => key : undefined;
+    const copies: BranchRow[] = [];
+    for (const row of rows) {
+      const message_id = newId.get(row.message_id)!;
+      const from = { session_id: row.session_id, message_id: row.message_id };
+      const to = { session_id, message_id };
+      const content = await decodeChatContentFromStorage(row.content_encrypted, from, branchKey);
+      if (row.message_id === request.message_id && !decodeStoredPromptParts(content, 'assistant').primary.text.trim()) {
+        throw new RpcError('bad_request', 'Choose a saved answer with text.', 400);
+      }
+      const priorMetadata = parseMessageMetadataObject(row.metadata_blob);
+      const metadata: Record<string, unknown> = {};
+      for (const field of ['source_citations', 'mail_refs', 'calendar_refs'] as const) {
+        const saved = priorMetadata[`${field}_encrypted`];
+        if (typeof saved === 'string') {
+          metadata[`${field}_encrypted`] = await encodeChatMessageFieldForStorage(
+            await decodeChatMessageFieldFromStorage(saved, field, from, branchKey), field, to, branchKey,
+          );
+        }
+      }
+      // A copied answer stays the same reply proposal: it keeps its target, and saving it from the
+      // branch opens the draft the original answer saved (`proposal_id`, the first answer's id).
+      const rawDraft = priorMetadata.mail_reply_draft_encrypted;
+      const draft = typeof rawDraft === 'string' ? chatMailReplyDraftOf(JSON.parse(
+        await decodeChatMessageFieldFromStorage(rawDraft, 'mail_reply_draft', from, branchKey))) : undefined;
+      if (draft) {
+        metadata.mail_reply_draft_encrypted = await encodeChatMessageFieldForStorage(JSON.stringify({
+          ...draft, proposal_id: draft.proposal_id ?? row.message_id,
+        }), 'mail_reply_draft', to, branchKey);
+      }
+      const rawReply = priorMetadata.reply_to_encrypted;
+      if (typeof rawReply === 'string') {
+        const reply = parseReplyReference(JSON.parse(await decodeChatMessageFieldFromStorage(rawReply, 'reply_to', from, branchKey)));
+        const quoted = reply && 'message_id' in reply ? newId.get(reply.message_id) : undefined;
+        if (quoted) {
+          metadata.reply_to_encrypted = await encodeChatMessageFieldForStorage(JSON.stringify({ message_id: quoted }), 'reply_to', to, branchKey);
+        }
+      }
+      const fixedAnswer = answeredWithoutModelOf(priorMetadata.answered_without_model);
+      if (fixedAnswer) metadata.answered_without_model = fixedAnswer;
+      copies.push({
+        ...row, ...to, content_encrypted: await encodeChatContentForStorage(content, to, branchKey),
+        candidates_encrypted: row.candidates_encrypted ? await encodeChatMessageFieldForStorage(
+          await decodeChatMessageFieldFromStorage(row.candidates_encrypted, 'candidates', from, branchKey), 'candidates', to, branchKey,
+        ) : null,
+        metadata_blob: Object.keys(metadata).length ? JSON.stringify(metadata) : null,
+        tool_calls_blob: null, provenance_blob: null, turn_id: null, pair_id: null,
+      });
+    }
+    return db.transaction(() => {
+      const replay = findReceipt();
+      if (replay) return replay;
+      if (getKey && key && !key.equals(Buffer.from(requireChatKey(getKey, 'branch a chat')))) {
+        throw new ChatVaultLockedError('branch a chat after a key change');
+      }
+      const fresh = readBranchPrefix(request);
+      if (fresh.rows.length !== rows.length || rows.some((row, i) => JSON.stringify(row) !== JSON.stringify(fresh.rows[i]))) {
+        throw new RpcError('conflict', 'The saved history changed. Reopen this answer and try again.', 409);
+      }
+      const source = fresh.source;
+      const title = `Branch of ${source.title ?? 'Untitled chat'}`.slice(0, CHAT_SESSION_TITLE_MAX_LENGTH);
+      createSession({ id: session_id, title, now, ...(source.model_routing.overridden ? { model_routing: source.model_routing } : {}) });
+      for (const [i, copy] of copies.entries()) {
+        insertMessageStmt.run(copy);
+        attachmentLifecycle.copyMessageBindings(source.id, rows[i]!.message_id, session_id, copy.message_id);
+      }
+      bumpContentRevisionStmt.run({ session_id });
+      markSessionSeenStmt.run({ session_id });
+      insertBranchReceiptStmt.run(request.creation_id, session_id, request.session_id, request.message_id);
+      return { session_id, created: true };
+    }).immediate();
+  };
   /** One level only, with one decryption per distinct target. A quoted message
    * outside the history window does not pull its own reply chain into the read. */
   const withReplyPreviews = async (messages: ChatMessage[]): Promise<ChatMessage[]> => {
@@ -2958,6 +3117,11 @@ export const createChatStore = (
     const mail_refs_encrypted = mail_refs.length > 0 ? await encodeChatMessageFieldForStorage(
       JSON.stringify(mail_refs), 'mail_refs', identity, getKey,
     ) : undefined;
+    const mail_reply_draft = input.role === 'assistant' && input.target_server === 'self'
+      ? chatMailReplyDraftOf(input.mail_reply_draft) : undefined;
+    const mail_reply_draft_encrypted = mail_reply_draft ? await encodeChatMessageFieldForStorage(
+      JSON.stringify(mail_reply_draft), 'mail_reply_draft', identity, getKey,
+    ) : undefined;
     const calendar_refs = chatCalendarRefsOf(input.calendar_refs ?? []);
     const calendar_refs_encrypted = calendar_refs.length > 0 ? await encodeChatMessageFieldForStorage(
       JSON.stringify(calendar_refs), 'calendar_refs', identity, getKey,
@@ -3000,13 +3164,14 @@ export const createChatStore = (
         : null,
       metadata_blob: scheduledSource || input.data_diagnosis || input.tool_call || reply_to_encrypted || source_citations_encrypted || install_offers.length > 0
         || fixes.length > 0 || notice_encrypted || answered_without_model || reached_round_limit || mail_refs_encrypted
-        || calendar_refs_encrypted
+        || calendar_refs_encrypted || mail_reply_draft_encrypted
         ? JSON.stringify({
             ...(scheduledSource ? { execution_source: scheduledSource } : {}),
             ...(input.data_diagnosis ? { data_diagnosis: input.data_diagnosis } : {}),
             ...(input.tool_call ? { tool_call: input.tool_call } : {}),
             ...(reply_to_encrypted ? { reply_to_encrypted } : {}),
             ...(mail_refs_encrypted ? { mail_refs_encrypted } : {}),
+            ...(mail_reply_draft_encrypted ? { mail_reply_draft_encrypted } : {}),
             ...(calendar_refs_encrypted ? { calendar_refs_encrypted } : {}),
             ...(source_citations_encrypted ? { source_citations_encrypted } : {}),
             ...(install_offers.length > 0 ? { install_offers } : {}),
@@ -3080,6 +3245,7 @@ export const createChatStore = (
       ...(install_offers.length > 0 ? { install_offers } : {}),
       ...(fixes.length > 0 ? { fixes } : {}),
       ...(sources.length > 0 ? { source_citations: sources } : {}),
+      ...(mail_reply_draft ? { mail_reply_draft } : {}),
       ...(notice ? { notice } : {}),
       ...(answered_without_model ? { answered_without_model } : {}),
       ...(reached_round_limit ? { reached_round_limit: true as const } : {}),
@@ -3859,6 +4025,8 @@ export const createChatStore = (
       for (const row of pending) failMessageSource(session_id, row.message_id);
     },
     getSession,
+    canBranchFromSession,
+    branchSession,
     listSessions,
     listSessionsPage,
     setPicker,

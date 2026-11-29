@@ -154,15 +154,14 @@ export const CONNECTION_KIND_CHOICES = [
   },
 ];
 
-/** Subtype picker rows. `api` carries no subtypes — the dialog skips
- *  the second picker step when kind=api. */
+/** Subtypes offered when adding a connection. Saved connections use
+ *  resolveConnectionSchema when opened for editing. */
 export const CONNECTION_SUBTYPE_CHOICES: Record<
   'mcp' | 'notification',
   ReadonlyArray<{ subtype: string; label: string; description: string }>
 > = {
   mcp: [
     { subtype: 'sse', label: 'Server-Sent Events', description: mcpSchemas.sse.description },
-    { subtype: 'websocket', label: 'WebSocket', description: mcpSchemas.websocket.description },
     { subtype: 'stdio', label: 'stdio (subprocess)', description: mcpSchemas.stdio.description },
   ],
   // D-192 seam 10 — the chat-transport rows are DERIVED (label = the registry's

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installMailFollowUpFixture } from './helpers/mail-follow-up-fixture.js';
 
@@ -9,10 +10,10 @@ const trigger = (page: Page) => page.getByRole('article', { name: 'Email message
 const boot = async (page: Page) => {
   const f = await installMailFollowUpFixture(page);
   await page.goto(`${HARNESS_URL}?journey=verification&review_clock=browser#data/mail/record/work/sent-1`);
-  await page.waitForFunction(() => window.__app?.ready === true); await expect(trigger(page)).toBeVisible(); return f;
+  await page.waitForFunction(() => window.__app?.ready === true); await openMailActions(page); await expect(trigger(page)).toBeVisible(); return f;
 };
 const arm = async (page: Page) => {
-  await trigger(page).click(); await ui(page).getByRole('button', { name: 'In 1 hour', exact: true }).click();
+  await openMailActions(page); await trigger(page).click(); await ui(page).getByRole('button', { name: 'In 1 hour', exact: true }).click();
   await ui(page).getByRole('button', { name: 'Start reply watch', exact: true }).click();
   await expect(ui(page).getByRole('status')).toHaveText('Waiting for a reply');
 };
@@ -23,8 +24,8 @@ test('persists an exact sent-email watch and opens its due draft in the existing
     await arm(page);
     const watch = (await f.service.list()).watches[0]!;
     expect(watch.mail_ref).toEqual(f.reference()); expect(watch.check_at).toBe(f.now() + 3600_000);
-    await ui(page).getByRole('button', { name: 'Close', exact: true }).click(); await expect(trigger(page)).toBeFocused();
-    await page.reload(); await page.waitForFunction(() => window.__app?.ready === true); await trigger(page).click();
+    await ui(page).getByRole('button', { name: 'Close', exact: true }).click(); await openMailActions(page); await expect(trigger(page)).toBeFocused();
+    await page.reload(); await page.waitForFunction(() => window.__app?.ready === true); await openMailActions(page); await trigger(page).click();
     await expect(ui(page).getByRole('status')).toHaveText('Waiting for a reply');
     f.time(watch.check_at);
     await ui(page).getByRole('button', { name: 'Check now', exact: true }).click();
@@ -54,7 +55,7 @@ test('persists an exact sent-email watch and opens its due draft in the existing
     await editor.getByRole('button', { name: 'Close', exact: true }).click();
     await expect(ui(page)).toBeVisible();
     await ui(page).getByRole('link', { name: 'View watched email', exact: true }).click();
-    await expect(page).toHaveURL(/#data\/mail\/record\/work\/sent-1$/); await expect(trigger(page)).toBeVisible();
+    await expect(page).toHaveURL(/#data\/mail\/record\/work\/sent-1$/); await openMailActions(page); await expect(trigger(page)).toBeVisible();
     expect(f.calls.filter(row => row.method === 'execute')).toEqual([]);
   } finally { f.dispose(); }
 });
@@ -62,7 +63,7 @@ test('persists an exact sent-email watch and opens its due draft in the existing
 test('retries a lost creation once and resolves only the watched mailbox when a recipient replies', async ({ page }) => {
   const f = await boot(page);
   try {
-    await trigger(page).click(); await ui(page).getByRole('button', { name: 'In 1 hour', exact: true }).click();
+    await openMailActions(page); await trigger(page).click(); await ui(page).getByRole('button', { name: 'In 1 hour', exact: true }).click();
     f.loseStartReply(); await ui(page).getByRole('button', { name: 'Start reply watch', exact: true }).click();
     await expect(ui(page).getByRole('alert')).toContainText('response was lost');
     await expect(ui(page).getByLabel('Check date and time (America/Los_Angeles)', { exact: true })).toBeDisabled();
@@ -99,12 +100,12 @@ test('manages and cancels a watch from Mail after its source mailbox disappears'
 test('keeps asynchronous work with its dialog and releases navigation after the watch is saved', async ({ page }) => {
   const f = await boot(page);
   try {
-    await trigger(page).click(); await ui(page).getByRole('button', { name: 'In 1 hour', exact: true }).click(); f.hold('mail.follow_up.start');
+    await openMailActions(page); await trigger(page).click(); await ui(page).getByRole('button', { name: 'In 1 hour', exact: true }).click(); f.hold('mail.follow_up.start');
     await ui(page).getByRole('button', { name: 'Start reply watch', exact: true }).click();
     await expect.poll(f.isHeld).toBe(true); await expect(ui(page).getByRole('button', { name: 'Close', exact: true })).toBeDisabled();
     await ui(page).press('Escape'); await expect(ui(page)).toBeVisible();
     f.release(); await expect(ui(page).getByRole('status')).toHaveText('Waiting for a reply');
-    await ui(page).press('Escape'); await expect(ui(page)).toHaveCount(0); await expect(trigger(page)).toBeFocused();
+    await ui(page).press('Escape'); await expect(ui(page)).toHaveCount(0); await openMailActions(page); await expect(trigger(page)).toBeFocused();
     await page.evaluate(() => window.__app.setHash('#data/mail'));
     await page.getByRole('button', { name: 'Reply watches', exact: true }).click();
     await expect(ui(page)).toContainText('Renewal'); expect((await f.service.list()).watches).toHaveLength(1);

@@ -101,6 +101,8 @@ export interface ComposeMailStackBootDeps {
   isVaultUnlocked?: () => boolean;
   /** D-188 — the master pause: the poll loops are deferred while it holds, as while sealed. */
   isPaused?: () => boolean;
+  /** D-403 — the disk at its floor: the poll loops are deferred while it holds, as while paused. */
+  isStorageHeld?: () => boolean;
   /** D-318 P23 — the email-approval reply check, called on every upsert while
    *  the provider's own record of the message is in hand. The listeners bind
    *  it late (`createLateEmailAnswerHook`); absent ⇒ no mail answers an ask. */
@@ -175,6 +177,7 @@ export const composeMailBoot = (
     inboundAttachmentDeps,
     isVaultUnlocked,
     isPaused,
+    isStorageHeld,
     getCollectionRegistry,
   } = deps;
 
@@ -215,6 +218,9 @@ export const composeMailBoot = (
       // again bumped every participant's count, which moves its record hash
       // and derives its enrichments again.
       if (!ctx.first_seen) return;
+      // D-403 — fetched again after the owner moved the start date back: its people were counted
+      // when it first came, and the purge took nothing back.
+      if (ctx.relisted) return;
       // D-121 Phase 1 — derive contacts from From/To/CC.
       // Errors swallowed inside the collection's try/catch so
       // a bad row never rolls back ingest.
@@ -270,11 +276,10 @@ export const composeMailBoot = (
         if (gateRegistry) {
           const existing = gateRegistry.get(name);
           if (existing) return existing;
-          return gateRegistry.register(name, {
-            quota: 512 * 1024 * 1024,
-            reservePct: 10,
-            initialUsage: 0,
-          });
+          // D-403 — no quota of its own: a mailbox takes what the disk allows above the floor
+          // (the owner, 2026-11-27: "the mail quota should be lifted too"). Its 512 MB was never
+          // checked by a write; past 80% of it the pressure cascade deleted old mail on its own.
+          return gateRegistry.register(name, { limit: 'disk', initialUsage: 0 });
         }
         // Practically unreachable: bin.ts only constructs the stack
         // when `db` is present, and gateRegistry tracks `db`. Defensive
@@ -307,6 +312,7 @@ export const composeMailBoot = (
       oauthConfig: (provider, appId) => resolveOAuthConfig(provider, appId),
       ...(isVaultUnlocked ? { isVaultUnlocked } : {}),
       ...(isPaused ? { isPaused } : {}),
+      ...(isStorageHeld ? { isStorageHeld } : {}),
     },
     {
       log: (level, msg, data) => {

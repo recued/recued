@@ -208,6 +208,7 @@ export type PlanExecutionReceipt = ChatPlanExecutionReceipt;
 
 export interface ChatThreadState {
   quoted_replies_available?: boolean;
+  branching_available?: boolean;
   session: ChatSession | null;
   /** Authoritative message log — replaces on `chat.message_complete`,
    *  loaded initially via `chat.session.get` rpc. */
@@ -313,6 +314,7 @@ export const initialChatThreadState = (): ChatThreadState => ({
 export type ChatThreadSnapshot =
   ChatSession & {
     quoted_replies_available?: boolean;
+    branching_available?: true;
     messages: ChatMessage[];
     plans?: ReadonlyArray<ChatPlanRecord>;
     /** ⛔ ABSENT MEANS COMPLETE, NOT UNKNOWN — the opposite of
@@ -346,7 +348,9 @@ export const hydrateThreadFromSnapshot = (
   if (latestSnapshot !== undefined && latestSnapshot.has_more !== true) {
     return hydrateThreadFromSnapshot(state, latestSnapshot);
   }
-  const { messages: latestMessages, plans = [], quoted_replies_available, ...session } = latestSnapshot ?? snapshot;
+  const {
+    messages: latestMessages, plans = [], quoted_replies_available, branching_available, ...session
+  } = latestSnapshot ?? snapshot;
   const messages = latestSnapshot === undefined ? latestMessages : [
     ...new Map([...snapshot.messages, ...latestMessages].map(message => [message.id, message])).values(),
   ].sort((a, b) => compareHistoryCursors(messageCursor(a), messageCursor(b)));
@@ -381,6 +385,7 @@ export const hydrateThreadFromSnapshot = (
   return {
     session,
     quoted_replies_available: quoted_replies_available === true,
+    branching_available: branching_available === true,
     messages: messages.slice(),
     inflight: null,
     turn_failures: [],

@@ -161,7 +161,13 @@ export interface SituationItem {
   when_text?: string;
   when_day?: string;
   where: SituationDimension<SituationPlace>;
-  who: SituationDimension<string[]>;
+  who: SituationDimension<string[]> & {
+    /** The people `value` names who are the owner's contacts on file, up to 5: each by the id `contact.read` takes as
+     * its `target_id` and by its name as `value` gives it, so a model reads the right person by id rather than
+     * searching the name, which can find a namesake. Set only on the copy a model reads, from the chat's tool or its
+     * lookup (`situationItemForModel`). */
+    contacts?: Array<{ contact_id: string; name: string }>;
+  };
   reasons: SituationReason[];
   basis: SituationBasis;
   evidence: AssetEvidence[];

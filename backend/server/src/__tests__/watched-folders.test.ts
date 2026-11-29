@@ -334,10 +334,13 @@ describe('what a watched folder records, and when it stops', () => {
     writeFileSync(join(w.folder, 'note.md'), '# hi');
     writeFileSync(join(w.folder, 'config.json'), '{}');
     writeFileSync(join(w.folder, 'blob.unknown'), 'xxx');
+    writeFileSync(join(w.folder, 'Invite.ICS'), 'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n');
     await w.enroll();
     const records = byPath(w.collection());
     expect(records.get('note.md')!.hot_fields.mime_type).toBe('text/markdown');
     expect(records.get('config.json')!.hot_fields.mime_type).toBe('application/json');
+    // A calendar file, whatever the case of its extension.
+    expect(records.get('Invite.ICS')!.hot_fields.mime_type).toBe('text/calendar');
     expect(records.get('blob.unknown')!.hot_fields.mime_type).toBe('application/octet-stream');
     expect(records.get('note.md')!.hot_fields.mtime).toBeTypeOf('number');
   });

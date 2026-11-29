@@ -100,6 +100,7 @@ import {
 } from '../user-memory-store.js';
 import { createAnnotationStore, type AnnotationStore } from '../storage/annotation-store.js';
 import type { ChatOrchestrator, ExecuteChatAiCall } from '../chat-orchestrator.js';
+import type { MailboxIncarnation, ResolveLinkedMailThreads } from '../chat-linked-mail.js';
 import type { SessionForwardedSenderIndex } from '../chat-forwarded-sender-index.js';
 import type { ChatRpcDeps } from '../chat-handler.js';
 import type {
@@ -391,6 +392,11 @@ export interface AppContext extends LlmSubstrate {
   chatInboundTokenStoreRef: ChatInboundTokenStore | undefined;
   chatOrchestratorRef: ChatOrchestrator | undefined;
   chatDeps: ChatRpcDeps | undefined;
+  bindLinkedMailThreads?: (resolve: ResolveLinkedMailThreads) => void;
+  /** D-408 — a mailbox's current enrollment, for a reply draft proposed in any Chat. */
+  bindMailboxIncarnation?: (read: MailboxIncarnation) => void;
+  /** D-408 — whether a mailbox can take a copy of a draft, for the line under a reply draft on Telegram or Slack. */
+  bindMailboxTakesDrafts?: (read: (slug: string) => boolean) => void;
   /** D-315 §4.3 — one model call through the chat's privacy layer, for the
    *  mail facts' AI pass and Draft with AI. Undefined without the chat substrate. */
   privateAiCall: ExecuteChatAiCall | undefined;
@@ -928,9 +934,15 @@ export const composeAppContext = (
   }
 
   let chatBundle: ChatOrchestratorBundle | undefined;
+  let resolveLinkedMailThreads: ResolveLinkedMailThreads | undefined;
+  let mailboxIncarnation: MailboxIncarnation | undefined;
+  let mailboxTakesDrafts: ((slug: string) => boolean) | undefined;
   if (db) {
     chatBundle = composeChatOrchestrator({
       db,
+      resolveLinkedMailThreads: (sessionId, pickedMail) => resolveLinkedMailThreads?.(sessionId, pickedMail) ?? Promise.resolve(null),
+      mailboxIncarnation: slug => mailboxIncarnation?.(slug) ?? null,
+      mailboxTakesDrafts: slug => mailboxTakesDrafts?.(slug) === true,
       // D-188 — a plan cannot be approved while the server is paused.
       ...(serverState !== undefined ? { isServerPaused: () => serverState!.isPaused() } : {}),
       readMailBody: record => cacheBlobs ? materializeMailBody(record, cacheBlobs) : Promise.resolve(record.body_inline ?? null),
@@ -1862,6 +1874,9 @@ export const composeAppContext = (
     chatInboundTokenStoreRef: chatBundle?.inboundTokenStore,
     chatOrchestratorRef: chatBundle?.orchestrator,
     chatDeps: chatBundle?.chatDeps,
+    ...(chatBundle ? { bindLinkedMailThreads: (resolve: ResolveLinkedMailThreads) => { resolveLinkedMailThreads = resolve; } } : {}),
+    ...(chatBundle ? { bindMailboxIncarnation: (read: MailboxIncarnation) => { mailboxIncarnation = read; } } : {}),
+    ...(chatBundle ? { bindMailboxTakesDrafts: (read: (slug: string) => boolean) => { mailboxTakesDrafts = read; } } : {}),
     privateAiCall: chatBundle?.privateAiCall,
     executionCaseLifecycle: chatBundle?.executionCaseLifecycle,
     publishExecutionCaseOfferNotifier:

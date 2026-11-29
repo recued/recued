@@ -101,7 +101,10 @@ const call: Conn<ServerRpcRegistry> = async (method: keyof ServerRpcRegistry, ra
     const activated = { sequence: state.applied, at: Date.now(), configuration: clone(state.view.current), refresh_confirmed: true as const,
       ...(state.view.draft!.document.candidate.kind === 'timer' && state.view.draft!.document.candidate.reset_circuit ? { circuit_reset: true as const } : {}) }; state.view.history.push(activated);
     const result: RehearsalMutation = { ...clone(state.view), mutation_revision: state.view.revision, activated }; state.receipts[input.request_id] = result; persist();
-    if (scenario === 'lost-activation') throw new Error('Activation reply lost. Retry the recorded request.');
+    if (scenario === 'lost-activation') {
+      if (query.has('hold-activation')) await new Promise<void>(resolve => addEventListener('finish-rehearsal', () => resolve(), { once: true }));
+      throw new Error('Activation reply lost. Retry the recorded request.');
+    }
     return result as never;
   }
   if (method === 'automation.rehearsal.delete') {

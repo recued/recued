@@ -44,6 +44,7 @@ const answer = (request: DispatchRequest): Record<string, unknown> => {
     case 'scroll': return { ...base, scrolled: true, screen: 2, screens: 3 };
     case 'close_tab': return { closed: true };
     case 'hover': return { ...base, hovered: true };
+    case 'wheel': return { ...base, wheel_dispatched: true, wheel_prevented: false };
     case 'drag': return { ...base, dropped: true };
     case 'download_file': return { ...base, address: 'https://shop.example/f.pdf', filename: 'f.pdf', mime_type: 'application/pdf', size: 3, data: 'YWJj' };
     case 'upload_file': return { ...base, ...(request.args.delivery === 'drop' ? { dropped: 'f.pdf' } : { attached: true }) };
@@ -87,6 +88,8 @@ const leastBridge = (commands: readonly BrowserCommand[]): BridgeCapabilityProfi
     horizontal_scroll: commands.some(one => one.action === 'scroll' && isHorizontalScrollDirection(one.args.to)),
     generated_download_wait: commands.some(one => one.args.download_wait_ms !== undefined),
     double_click: commands.some(one => one.args.click_count === 2),
+    point_click: commands.some(one => one.args.click_point !== undefined),
+    modified_click: commands.some(one => one.args.click_modifiers !== undefined),
     file_drop: commands.some(one => one.args.delivery === 'drop'),
     text_paste: commands.some(one => one.args.delivery === 'paste'),
     guarded_links: false };
@@ -107,6 +110,8 @@ const ACT: Array<[string, unknown[]]> = [
   ['click and wait for a generated file', [{ do: 'click', ref: 'e1', download_wait: 3 }]],
   ['click', [{ do: 'click', ref: 'e1' }]],
   ['double-click', [{ do: 'click', ref: 'e1', count: 2 }]],
+  ['click at a point', [{ do: 'click', ref: 'e1', point: { x: 19, y: 27 } }]],
+  ['click with a modifier', [{ do: 'click', ref: 'e1', modifiers: ['Shift'] }]],
   ['click by text', [{ do: 'click', text: 'Send' }]],
   ['click in a row', [{ do: 'click', text: 'Open', within: { text: ['Bob'] } }]],
   ['click with success_when', [{ do: 'click', ref: 'e1', success_when: { shows: 'h1' } }]],
@@ -131,6 +136,7 @@ const ACT: Array<[string, unknown[]]> = [
   ['scroll', [{ do: 'scroll' }]],
   ['scroll an element', [{ do: 'scroll', ref: 'e4' }]],
   ['scroll a panel right', [{ do: 'scroll', ref: 'e4', to: 'right' }]],
+  ['wheel over a panel, then read', [{ do: 'wheel', ref: 'e4', direction: 'down', pixels: 240, then_read: 'h1' }]],
   ['go', [{ do: 'go', address: 'https://shop.example/next' }]],
   ['go, then read', [{ do: 'go', address: 'https://shop.example/next', then_read: 'main' }]],
   ['back', [{ do: 'back' }]],
@@ -187,7 +193,8 @@ describe('D-402 slice H3b — what a step sends, read before the run', () => {
     expect(browserStepCommands('core.dom.act', { steps: '{{config.steps}}' })).toBeUndefined();
     expect(browserStepCommands('core.dom.act', { steps: [{ do: 'teleport' }] })).toBeUndefined();
     const every: BridgeCapabilityProfile = { ...leastBridge([]), supported_actions: [...BRIDGE_ACTIONS], row_checks: true,
-      structural_reads: true, horizontal_scroll: true, generated_download_wait: true, double_click: true, file_drop: true, text_paste: true };
+      structural_reads: true, horizontal_scroll: true, generated_download_wait: true, double_click: true, point_click: true,
+      modified_click: true, file_drop: true, text_paste: true };
     for (const [, steps] of ACT) for (const one of browserStepCommands('core.dom.act', { steps })!) {
       expect(bridgeRunsCommand(every, one.action, one.args)).toBe(true);
     }
@@ -206,6 +213,23 @@ describe('D-402 slice H3b — what a step sends, read before the run', () => {
     const click = listed.find(one => one.action === 'click')!;
     expect(click.args.click_count).toBe(2);
     expect(bridgeRunsCommand({ ...leastBridge(listed), double_click: undefined }, click.action, click.args)).toBe(false);
+    expect(bridgeRunsCommand(leastBridge(listed), click.action, click.args)).toBe(true);
+  });
+
+  it('requires explicit click point support before offering the batch', () => {
+    const point = { x: 19, y: 27 };
+    const listed = browserStepCommands('core.dom.act', { steps: [{ do: 'click', ref: 'e1', point }] })!;
+    const click = listed.find(one => one.action === 'click')!;
+    expect(click.args.click_point).toEqual(point);
+    expect(bridgeRunsCommand({ ...leastBridge(listed), point_click: undefined }, click.action, click.args)).toBe(false);
+    expect(bridgeRunsCommand(leastBridge(listed), click.action, click.args)).toBe(true);
+  });
+
+  it('requires modifier support before offering a modified click', () => {
+    const listed = browserStepCommands('core.dom.act', { steps: [{ do: 'click', ref: 'e1', modifiers: ['Shift'] }] })!;
+    const click = listed.find(one => one.action === 'click')!;
+    expect(click.args.click_modifiers).toEqual(['Shift']);
+    expect(bridgeRunsCommand({ ...leastBridge(listed), modified_click: undefined }, click.action, click.args)).toBe(false);
     expect(bridgeRunsCommand(leastBridge(listed), click.action, click.args)).toBe(true);
   });
 

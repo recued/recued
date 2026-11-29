@@ -159,10 +159,12 @@ describe('composeBootstrapCascadeContext', () => {
         cacheBlobs: options.app.cacheBlobs,
         sharedBlobs: options.app.sharedBlobs,
         auditRetention: options.storage.auditRetention,
-        collectionRegistry: options.collection.collectionRegistry,
         db: options.storage.db,
       }),
     );
+    // D-403 (2026-11-27) — the cascade reclaims no collection, so it is no longer handed one: a
+    // mailbox's old mail is the owner's to delete, in Storage.
+    expect(bootstrapCascadeMocks.createEvictionCascade.mock.calls[0]![0]).not.toHaveProperty('collectionRegistry');
 
     const cascadeDeps = bootstrapCascadeMocks.createEvictionCascade.mock
       .calls[0]![0] as {
@@ -215,6 +217,18 @@ describe('composeBootstrapCascadeContext', () => {
         pressureState: options.storage.pressureState,
       }),
     );
+  });
+
+  // ⛔ Found by D-403's live drive (2026-11-27): the read-out was handed the gates once, at
+  // composition, before any mailbox, calendar or folder registered its own, so none ever showed.
+  it('reads the gates at each status: a collection\'s gate registered after composing shows', () => {
+    const live: Array<{ surface: string }> = [{ surface: 'cache' }];
+    const options = makeOptions({
+      storage: { ...makeOptions().storage, gateRegistry: { all: vi.fn(() => [...live]) } },
+    } as never);
+    const context = composeBootstrapCascadeContext(options);
+    live.push({ surface: 'collection:mail:work' });
+    expect(context.bootstrapDeps?.gates).toEqual([{ surface: 'cache' }, { surface: 'collection:mail:work' }]);
   });
 
   it('uses cascade config fallbacks while preserving the restart placeholder hook', () => {

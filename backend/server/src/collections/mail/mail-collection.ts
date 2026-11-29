@@ -68,7 +68,7 @@ import type { BlobStore } from '../../storage/blob-store.js';
 // D-207 slice 3d — the pre-dispatch claim: the general no-resend fence.
 import { createMailSendClaimStore } from '../../storage/mail-send-claim-store.js';
 import { mailSendClaimNeedsOwner } from '../../mail-send-outcome-ask.js';
-import type { CollectionInstanceStore } from '../instance-store.js';
+import { isCollectionRelist, type CollectionInstanceStore, type CollectionRelist } from '../instance-store.js';
 import type { CollectionRegistry } from '../registry.js';
 import {
   handleFileRead,
@@ -134,6 +134,7 @@ import {
   detectMailAttachmentMimeType,
   MAIL_SENT_RECONCILIATION_MAX_ATTACHMENT_BYTES,
   normalizeRfcMessageId,
+  mailReplyParentId,
   type MailProvider,
 } from './provider.js';
 import {
@@ -207,6 +208,10 @@ export interface MailUpsertContext {
   /** How long the mailbox keeps mail, in days: mail older than this was
    *  pruned, so a first sighting of it is mail found again, never news. */
   readonly retention_days?: number;
+  /** D-403 — fetched again after the owner moved the start date back: Recued held this message before,
+   *  and the owner's purge deleted its copy. Never news, and its people were counted when it first came
+   *  (`backfill_complete` is false for it). */
+  readonly relisted?: true;
   /** The attachments materialized for this message, in its order. One whose
    *  ingest failed is absent (the failure is a collection error already). */
   readonly attachments: readonly MailUpsertAttachment[];
@@ -224,6 +229,8 @@ export interface MailStoredContext {
   /** D-318 step 6 — the provider found it by a recovery scan (its change
    *  cursor had expired), not as it arrived (`ProviderSyncEvent.recovered`). */
   readonly recovered?: true;
+  /** D-403 — fetched again after the owner moved the start date back (`MailUpsertContext.relisted`). */
+  readonly relisted?: true;
   /** D-318 step 8 — the mailbox's provider: whose stamp is on top of what lands
    *  in it (`mail-chat-door/enrolment.ts`). */
   readonly provider_kind?: MailProviderKind;
@@ -341,6 +348,8 @@ export const MAIL_FIRST_SCAN_RETRY_MAX_MS = 3_600_000;
  *  at most once a minute. */
 export const MAIL_RESTART_SCAN_SLACK_DAYS = 1;
 const DAY_MS = 86_400_000;
+/** How long one read of a mailbox's sync start date answers for (D-403 slice 4). */
+const SYNC_FROM_TTL_MS = 5_000;
 
 export const pickPrimaryFolder = (folderOrLabel: string, labels: string[] = []): string => {
   // Gmail: the first label in a deterministic priority order so
@@ -513,6 +522,8 @@ export const buildRecord = (
   // by contact-backfill); only present when the provider exposed one.
   const rfcMessageId = normalizeRfcMessageId(msg.rfc_message_id);
   if (rfcMessageId !== undefined) hotFields.rfc_message_id = rfcMessageId;
+  const replyParentId = mailReplyParentId(msg.in_reply_to ?? msg.headers?.['in-reply-to']);
+  if (replyParentId !== undefined && replyParentId !== rfcMessageId) hotFields.in_reply_to = replyParentId;
   if (isMailReconciliationId(msg.reconciliation_id)) {
     hotFields.reconciliation_id = msg.reconciliation_id;
   }
@@ -668,6 +679,8 @@ type ResolvedAttachment = OutgoingAttachment & { blob_hash: string; run_scoped?:
  *  underlying provider's fields so the picker / sender-resolution
  *  paths can read them without reaching through the provider. */
 export interface MailCollection extends Collection {
+  /** D-403 slice 4 — the owner's purge of the copies from before `cutoff` (`Collection.pruneBefore`). */
+  pruneBefore(cutoff: number): Promise<CollectionPruneResult>;
   /** Latest successful inbound poll for this live collection, cleared on stop or failure. */
   readonly lastInboundSyncAt: number | null;
   /** A mailbox read succeeded in this live collection. Separate from the
@@ -696,6 +709,8 @@ export interface MailCollection extends Collection {
   /** D-406 — a message's place in its thread in this mailbox (`CollectionTable.threadPlace`), which every
    *  `mail.read` result carries. ⛔ Declared and forwarded here for the reason `neighbours` is. */
   threadPlace(record_id: string): { index: number; total: number } | null;
+  /** A unique retained message with this normalized RFC Message-ID in this mailbox. */
+  findReplyOriginal(messageId: string): CollectionRecord | null;
 
   readonly platform: 'mail';
   readonly sendCapable: boolean;
@@ -1047,6 +1062,8 @@ export const createMailCollection = (
     mailRecordId: string,
     existed: boolean,
     shouldContinue: () => boolean,
+    /** D-403 — its message was fetched again after the owner moved the start date back: its files start no trigger. */
+    relisted = false,
   ): Promise<MailUpsertAttachment[]> => {
     const materialized: MailUpsertAttachment[] = [];
     const attachments = msg.attachments ?? [];
@@ -1114,7 +1131,7 @@ export const createMailCollection = (
           // with its mailbox: a trigger saw that file, and would run twice.
           // ⚠ An attachment first stored late — its email landed, the fetch
           // failed — still tells the trigger: no trigger has seen it yet.
-          ...(!backfillComplete() || repeatedInvite || (existed && !keepLegacy && attachmentFileStored(deps, legacyFileId))
+          ...(!backfillComplete() || relisted || repeatedInvite || (existed && !keepLegacy && attachmentFileStored(deps, legacyFileId))
             ? { in_drain: true } : {}),
           now: nowOf(),
         });
@@ -1184,9 +1201,58 @@ export const createMailCollection = (
    *  ⚠ The full listing was also the only retry for an attachment whose fetch
    *  failed. A restart now fetches such an attachment again only when its email
    *  falls inside the days it lists. */
+  /** D-403 slice 4 — the sync start date an owner's purge set: no copy from before it is stored
+   *  again, whichever listing brings it. Read from the mailbox's row, so a purge takes effect on a
+   *  mailbox that is already syncing; held for a few seconds, as a scan asks once per message. */
+  let syncFromCache: { at: number; value: number | undefined } | undefined;
+  const syncFrom = (): number | undefined => {
+    const at = nowOf();
+    if (syncFromCache && at - syncFromCache.at < SYNC_FROM_TTL_MS) return syncFromCache.value;
+    let value: number | undefined;
+    try {
+      const raw = (opts.instances?.get('mail', slug)?.config as Record<string, unknown> | undefined)?.sync_from;
+      value = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined;
+    } catch (err) {
+      bumpError('mail sync start read failed', err);
+      value = syncFromCache?.value;
+    }
+    syncFromCache = { at, value };
+    return value;
+  };
+  /** D-403 — the owner moved the start date back (`config.relist`): until a start's listing finishes, it
+   *  lists the whole window again, and a copy from before `until` is one fetched again. Held as briefly as
+   *  the start date. */
+  let relistCache: { at: number; value: CollectionRelist | undefined } | undefined;
+  const relist = (): CollectionRelist | undefined => {
+    const at = nowOf();
+    if (relistCache && at - relistCache.at < SYNC_FROM_TTL_MS) return relistCache.value;
+    let value: CollectionRelist | undefined;
+    try {
+      const raw = (opts.instances?.get('mail', slug)?.config as Record<string, unknown> | undefined)?.relist;
+      value = isCollectionRelist(raw) ? raw : undefined;
+    } catch (err) {
+      bumpError('mail re-list read failed', err);
+      value = relistCache?.value;
+    }
+    relistCache = { at, value };
+    return value;
+  };
+  /** A copy fetched again after the start date moved back: Recued held it before the purge took it. */
+  const fetchedAgain = (receivedAt: number): boolean => {
+    const pending = relist();
+    return pending !== undefined && receivedAt < pending.until;
+  };
+  /** The mailbox's listing window in days: its backfill, never reaching back past its sync start date. */
+  const listingDays = (): number => {
+    const days = opts.config().backfill_days;
+    const from = syncFrom();
+    return from === undefined ? days : Math.max(1, Math.min(days, Math.ceil(Math.max(0, nowOf() - from) / DAY_MS)));
+  };
+
   const scanDays = (): number => {
-    const window = opts.config().backfill_days;
-    if (provider.resumesFromCursor !== true || !backfillComplete()) return window;
+    const window = listingDays();
+    // The start date moved back: the whole window, as the first scan listed it.
+    if (provider.resumesFromCursor !== true || !backfillComplete() || relist() !== undefined) return window;
     let lastSyncedAt: number | null | undefined;
     try { lastSyncedAt = opts.instances?.get('mail', slug)?.last_synced_at; }
     catch (err) {
@@ -1206,6 +1272,13 @@ export const createMailCollection = (
     recovered = false,
   ): Promise<void> => {
     const { record, bodyBytes } = buildRecord(msg, nowOf, provider.accountEmail);
+    // D-403 slice 4 — a copy from before the sync start date was the owner's to delete, and is not
+    // stored again by whatever listing brings it back (a re-list after a lapsed cursor, Outlook's
+    // full delta walk). One already here (moved, relabelled) still updates.
+    const from = provider.kind === 'smtp' ? undefined : syncFrom();
+    if (from !== undefined && record.received_at < from && table.get(record.record_id) === null) return;
+    // D-403 — one the owner's purge took, fetched again now the start date moved back: never news.
+    const relisted = provider.kind !== 'smtp' && fetchedAgain(record.received_at);
     if (provider.kind === 'smtp') {
       record.hot_fields.local_sent_copy = true;
       record.hot_fields.smtp_submission_status = 'accepted';
@@ -1244,7 +1317,7 @@ export const createMailCollection = (
           // every `updated` trigger and re-run the enrichment cascade.
           const changed = mailChangedFields(prev, record);
           if (changed.length > 0) emitter.updated(record.record_id, prev.hot_fields, changed);
-        } else emitter.created(record.record_id);
+        } else emitter.created(record.record_id, relisted ? { in_drain: true } : undefined);
         // D-315 — news is news from the moment the row lands: the upsert hook
         // runs after the attachments' awaits, and a stop in between would make a
         // replay see the row as old.
@@ -1253,7 +1326,8 @@ export const createMailCollection = (
             opts.onMessageStored(msg, {
               slug,
               record_id: record.record_id,
-              backfill_complete: backfillComplete(),
+              backfill_complete: backfillComplete() && !relisted,
+              ...(relisted ? { relisted: true as const } : {}),
               backfill_days: opts.config().backfill_days,
               retention_days: opts.config().retention_days,
               ...(recovered ? { recovered: true as const } : {}),
@@ -1271,7 +1345,7 @@ export const createMailCollection = (
         // old one. Throttled, because this runs once per ingested message and a
         // 30-day backfill is thousands of them.
         if (provider.kind !== 'smtp') touchSyncClock();
-        const attachments = await materializeInboundAttachments(msg, record.record_id, prev !== null, shouldContinue);
+        const attachments = await materializeInboundAttachments(msg, record.record_id, prev !== null, shouldContinue, relisted);
         // The row may already be durable here; rejecting still matters because a
         // provider that outlived stop must not persist a newer checkpoint. Replay
         // is idempotent and will converge attachments/hooks under the next owner.
@@ -1294,7 +1368,8 @@ export const createMailCollection = (
               provider_kind: opts.provider.kind,
               first_seen: firstSeen,
               // Only a first sighting asks: nothing reads it otherwise.
-              backfill_complete: firstSeen ? backfillComplete() : true,
+              backfill_complete: firstSeen ? backfillComplete() && !relisted : true,
+              ...(relisted && firstSeen ? { relisted: true as const } : {}),
               backfill_days: opts.config().backfill_days,
               retention_days: opts.config().retention_days,
               attachments,
@@ -1503,7 +1578,7 @@ export const createMailCollection = (
         .then(() => sync.start())
         .catch((err: unknown) => {
           bumpError('mail first backfill retry failed', err);
-          if (!closed && !backfillComplete() && !credentialRefused(err)) retryFirstScan(syncGeneration);
+          if (!closed && (!backfillComplete() || relist() !== undefined) && !credentialRefused(err)) retryFirstScan(syncGeneration);
         });
     }, delay);
     scanRetry.unref?.();
@@ -1564,6 +1639,10 @@ export const createMailCollection = (
       now: nowOf,
       log,
     });
+    // D-403 — the re-list this listing serves; cleared once it is done, and only that one. A start reads
+    // the start date and the re-list fresh: the owner may have moved the date back just before it.
+    syncFromCache = undefined; relistCache = undefined;
+    const relisting = relist();
     try {
       await provider.initialScan({
         backfill_days: scanDays(),
@@ -1590,6 +1669,14 @@ export const createMailCollection = (
       // The provider cursor is now stable; this write is idempotent on restart.
       try { opts.instances?.markBackfillComplete('mail', slug); }
       catch (err) { bumpError('mail markBackfillComplete failed', err); }
+      // The window was listed from the earlier start date: a later start lists only what it missed.
+      if (relisting !== undefined) {
+        try {
+          const current = relist();
+          if (current?.from === relisting.from && current.until === relisting.until) opts.instances?.updateRelist?.('mail', slug, null);
+          relistCache = undefined;
+        } catch (err) { bumpError('mail re-list clear failed', err); }
+      }
       scanRetryMs = opts.firstScanRetryMs ?? MAIL_FIRST_SCAN_RETRY_MS;
       await backfillRecorder.finish();
     } catch (err) {
@@ -1601,7 +1688,7 @@ export const createMailCollection = (
         state = 'error';
         return;
       }
-      if (!backfillComplete()) retryFirstScan(generation);
+      if (!backfillComplete() || relisting !== undefined) retryFirstScan(generation);
     }
     if (!shouldContinue()) return;
 
@@ -2528,6 +2615,10 @@ export const createMailCollection = (
       return removed;
     },
     get: (record_id) => table.get(record_id),
+    findReplyOriginal: messageId => {
+      const [first, duplicate] = table.findByHotFieldIn(MAIL_RFC_MESSAGE_ID_HOT_FIELD, [messageId]);
+      return duplicate ? null : first ?? null;
+    },
     list: (query: CollectionListQuery) => table.list(query),
     search: (query: CollectionSearchQuery): CollectionSearchMatch[] => table.search(query),
     checkSpelling: (query: string) => table.checkSpelling(query),
@@ -2542,6 +2633,13 @@ export const createMailCollection = (
     legacyAttachmentsAmbiguous,
     health,
     runRetention,
+    pruneBefore: (cutoff: number): Promise<CollectionPruneResult> => {
+      // The purge set the start date on the row first: read it fresh from here on, so nothing from
+      // before it lands in the few seconds a held read would still answer.
+      syncFromCache = undefined;
+      relistCache = undefined;
+      return retention.runBefore(cutoff);
+    },
     send(args) {
       if (provider.kind !== 'smtp') return send(args);
       if (closed) return Promise.reject(new IngredientError('MAIL_SEND_NETWORK_FAILED',

@@ -127,8 +127,10 @@ export const LIST_PREVIEW_FACTS_ATTR = 'data-recued-list-preview-facts';
 export const LIST_PREVIEW_OPEN_ATTR = 'data-recued-list-preview-open';
 
 export interface ListPreviewMount {
+  readonly element: HTMLElement;
   open(content: ListPreviewContent, opener?: HTMLElement | null): void;
-  close(): void;
+  /** Hide the preview and optionally hand focus and scroll back to its list. */
+  close(restore?: boolean): void;
   activeId(): string | null;
   dispose(): void;
 }
@@ -140,6 +142,8 @@ export const mountListPreview = (opts: {
   readonly document?: Document;
   readonly scrollRoot?: HTMLElement;
   readonly onOpen: (id: string) => void;
+  /** Called after hiding when the host owns a layout-dependent return position. */
+  readonly restoreOnClose?: () => void;
 }): ListPreviewMount => {
   const doc = opts.document ?? (globalThis as { document?: Document }).document;
   if (doc === undefined) {
@@ -208,14 +212,19 @@ export const mountListPreview = (opts: {
 
   const dismiss = (restore: boolean): void => {
     if (active === null) return;
+    const target = returnTarget;
+    const scroll = returnScroll;
     active = null;
+    returnTarget = null;
+    returnScroll = undefined;
     root.hidden = true;
     root.removeAttribute?.('data-id');
     if (!restore) return;
-    restoreListScroll(opts.scrollRoot ?? opts.host, returnScroll);
-    focusListTarget(returnTarget);
-    returnTarget = null;
-    returnScroll = undefined;
+    if (opts.restoreOnClose) opts.restoreOnClose();
+    else {
+      restoreListScroll(opts.scrollRoot ?? opts.host, scroll);
+      focusListTarget(target);
+    }
   };
 
   close.addEventListener('click', () => dismiss(true));
@@ -237,6 +246,7 @@ export const mountListPreview = (opts: {
   eventDocument.addEventListener?.('keydown', onKeyDown);
 
   return {
+    element: root,
     open: (content, opener = null) => {
       if (disposed) return;
       active = content;
@@ -264,7 +274,7 @@ export const mountListPreview = (opts: {
       root.hidden = false;
       focusListTarget(close);
     },
-    close: () => dismiss(true),
+    close: (restore = true) => dismiss(restore),
     activeId: () => active?.id ?? null,
     dispose: () => {
       if (disposed) return;

@@ -89,7 +89,17 @@ describe('deleting followed work', () => {
     expect(again.existing_work).toBeUndefined();
     expect(again.work).toMatchObject({ revision: 1, brief: null, owner_notes: '' });
     expect(again.work.id).not.toBe(created.work.id);
-    expect(again.chat_session_id).not.toBe(created.chat_session_id);
+    // The thread keeps its linked Chat: deleting the work leaves it ("The Chat stays; delete it in
+    // Chat if you want"), so the new work opens the same conversation.
+    expect(again.chat_session_id).toBe(created.chat_session_id);
+  });
+  it('says whether its Chat is the conversation\'s own, which following the email again continues', async () => {
+    const linked = await follow();
+    expect(linked.thread_chat).toBe(true);
+    expect((await service.get(linked.work.id)).thread_chat).toBe(true);
+    const separate = await follow('A separate look');
+    expect(separate.thread_chat).toBeUndefined();
+    expect(separate.chat_session_id).not.toBe(linked.chat_session_id);
   });
   it('does not let a review that finishes after deletion write the work back', async () => {
     const created = await follow();

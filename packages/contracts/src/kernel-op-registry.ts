@@ -234,6 +234,12 @@ export interface KernelOpEntry {
    *  the checklist protects. A token granted the tool NAME still passes exactly
    *  as before. */
   mcp_tool?: string;
+  /** D-409 — whom this op's effect reaches, for the writes an AI decides in a run the owner starts by
+   *  hand (`ai-decided-writes.ts`). `'owner'`: only the owner sees it (Recued's own records, the owner's own
+   *  mailbox), so an AI's words filling it stay free and only an AI picking WHICH record asks. Absent: it
+   *  reaches others (a send, a post, an outside system, a calendar invite), so any AI output reaching it asks.
+   *  ⛔ Absent is the fail-closed answer: an op added without deciding asks, never admits silently. */
+  reach?: 'owner';
 }
 
 /** §3 — ⛔ THERE IS DELIBERATELY NO KERNEL APPROVAL DERIVATION HERE.
@@ -275,14 +281,15 @@ export interface KernelOpEntry {
  *  the wrong one, not it. */
 
 /** Internal builder — the table below declares exactly
- *  `(op, domain, backing_slug, risk)`, which is the whole record. */
+ *  `(op, domain, backing_slug, risk, entity)` and, for an op only the owner sees, its `reach`. */
 const op = (
   opId: string,
   domain: string,
   backing_slug: string,
   risk: RiskTier,
   entity: OpEntity,
-): KernelOpEntry => ({ op: opId, domain, backing_slug, risk, entity });
+  reach?: 'owner',
+): KernelOpEntry => ({ op: opId, domain, backing_slug, risk, entity, ...(reach !== undefined ? { reach } : {}) });
 
 /** D-187 grant-foundation slice 3 — builder for a NATIVE verb-op
  *  ({@link KernelOpEntry.native}): a grant handle for an MCP-server-native
@@ -354,7 +361,7 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
    *  rather than a status the caller names. So there is no argument through which a
    *  forged `matched` could be smuggled — and a forged `matched` is the dangerous
    *  one, because it marks a document DELIVERED that was never sent. */
-  op('core.mail.sent.reconcile', 'mail', 'mail-sent-reconcile', 'write', 'mail'),
+  op('core.mail.sent.reconcile', 'mail', 'mail-sent-reconcile', 'write', 'mail', 'owner'),
   /** D-239 — the mail WRITE-BACK: mutating the state of a message that already
    *  exists, as distinct from `core.mail.send`, which creates a new one.
    *
@@ -371,9 +378,9 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
    *  door takes the LOW ceiling, where a `write` surfaces for approval. So the
    *  owner's own recipe files mail silently and an agent's request to do it asks —
    *  which is the split the tier exists to express. */
-  op('core.mail.mark', 'mail', 'mail-mark', 'write', 'mail'),
-  op('core.mail.flag', 'mail', 'mail-flag', 'write', 'mail'),
-  op('core.mail.move', 'mail', 'mail-move', 'write', 'mail'),
+  op('core.mail.mark', 'mail', 'mail-mark', 'write', 'mail', 'owner'),
+  op('core.mail.flag', 'mail', 'mail-flag', 'write', 'mail', 'owner'),
+  op('core.mail.move', 'mail', 'mail-move', 'write', 'mail', 'owner'),
   /** `destructive` — the always-class. No trust ceiling can relax it (the FLOOR
    *  can't cross an always), so deleting mail asks EVERY time, for every actor,
    *  including the owner's own unattended automation. Same tier as
@@ -387,7 +394,7 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   // ── contact — the personal contact graph.
   op('core.contact.resolve', 'contact', 'contact-resolve', 'read', 'contact'),
   op('core.contact.business-context', 'contact', 'contact-business-context', 'read', 'contact'),
-  op('core.contact.upsert', 'contact', 'contact-upsert', 'write', 'contact'),
+  op('core.contact.upsert', 'contact', 'contact-upsert', 'write', 'contact', 'owner'),
   // D-187 slice 3b — NATIVE verb-op for the `recued_contactEngagementsList` MCP tool
   // (contact-rooted engagement evidence; D-139). No backing ingredient. OWNER-default-only
   // (sensitive — exposes a contact's engagement history): see OWNER_DEFAULT_ONLY_GRANT_ENTRIES.
@@ -469,11 +476,11 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
    *  Reminders and ask for no notification permission. */
   op('core.reminder.create', 'reminder', 'reminder-create', 'read', 'notification'),
   op('core.reminder.list', 'reminder', 'reminder-list', 'read', 'reminder'),
-  op('core.reminder.update', 'reminder', 'reminder-update', 'write', 'reminder'),
-  op('core.reminder.cancel', 'reminder', 'reminder-cancel', 'write', 'reminder'),
-  op('core.mail.draft.create', 'mail', 'mail-draft-create', 'write', 'mail'),
+  op('core.reminder.update', 'reminder', 'reminder-update', 'write', 'reminder'),  // D-324: moving or withdrawing a reminder changes what the owner asked for
+  op('core.reminder.cancel', 'reminder', 'reminder-cancel', 'write', 'reminder'),  // D-324: moving or withdrawing a reminder changes what the owner asked for
+  op('core.mail.draft.create', 'mail', 'mail-draft-create', 'write', 'mail', 'owner'),
   op('core.mail.draft.read', 'mail', 'mail-draft-read', 'read', 'mail'),
-  op('core.mail.draft.update', 'mail', 'mail-draft-update', 'write', 'mail'),
+  op('core.mail.draft.update', 'mail', 'mail-draft-update', 'write', 'mail', 'owner'),
   op('core.mail.draft.delete', 'mail', 'mail-draft-delete', 'destructive', 'mail'),
   // D-264 — save a draft into the mail account's own Drafts folder, so the
   // owner can pick it up in their phone or desktop mail client and finish it
@@ -501,7 +508,7 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   // ⚠ It IS reversible in the only sense that matters here — the owner deletes
   // the draft — but it is NOT invisible: the copy syncs to their devices. Hence
   // `write` rather than `read`.
-  op('core.mail.draft.save-to-mailbox', 'mail', 'mail-draft-save-to-mailbox', 'write', 'mail'),
+  op('core.mail.draft.save-to-mailbox', 'mail', 'mail-draft-save-to-mailbox', 'write', 'mail', 'owner'),
   // A bounded, coalescing hint with a flat pointer/settings envelope to a
   // contract-bound MCP client. The transport adds no query result; the client
   // must call `query_tool` through the ordinary live token/contract gates, and
@@ -614,12 +621,12 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
 
   // ── memory — the provenance / audit / annotation + links graph + timeline
   //    (CLAUDE.md: data.memory = audit/memory + provenance links + annotations).
-  op('core.memory.annotation.create', 'memory', 'annotation-create', 'write', 'memory'),
-  op('core.memory.annotation.delete', 'memory', 'annotation-delete', 'write', 'memory'),
+  op('core.memory.annotation.create', 'memory', 'annotation-create', 'write', 'memory', 'owner'),
+  op('core.memory.annotation.delete', 'memory', 'annotation-delete', 'write', 'memory', 'owner'),
   op('core.memory.annotation.list', 'memory', 'annotation-list', 'read', 'memory'),
   op('core.memory.annotation.search', 'memory', 'annotation-search', 'read', 'memory'),
-  op('core.memory.link.create', 'memory', 'link-create', 'write', 'memory'),
-  op('core.memory.link.delete', 'memory', 'link-delete', 'write', 'memory'),
+  op('core.memory.link.create', 'memory', 'link-create', 'write', 'memory', 'owner'),
+  op('core.memory.link.delete', 'memory', 'link-delete', 'write', 'memory', 'owner'),
   op('core.memory.link.list', 'memory', 'link-list', 'read', 'memory'),
   op('core.memory.timeline.read', 'memory', 'timeline-read', 'read', 'memory'),
   // ⛔ `core.memory.annotate` (`data-annotate`) and `core.memory.link` (`data-link`)
@@ -663,7 +670,7 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   nativeOp('core.recall.search', 'recall', 'read', 'recall'),
 
   // ── data — typed warehouse collections plus accepted free-form responses.
-  op('core.data.enrichment.upsert', 'data', 'enrichment-upsert', 'write', 'enrichment'),
+  op('core.data.enrichment.upsert', 'data', 'enrichment-upsert', 'write', 'enrichment', 'owner'),
   op('core.data.enrichment.list', 'data', 'enrichment-list', 'read', 'enrichment'),
   // D-187 grant-foundation slice 3 — NATIVE verb-ops (no backing ingredient, not
   // recipe-runnable): grant handles for the three MCP-server-native enrichment
@@ -772,12 +779,12 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   // Do not re-add a per-peer flag store: the contract IS the flag store.
 
   // ── storage — the generic KV / blob surface (data.shared + data.file).
-  op('core.storage.shared.write', 'storage', 'shared-write', 'write', 'shared'),
-  op('core.storage.shared.compare-and-set', 'storage', 'shared-compare-and-set', 'write', 'shared'),
+  op('core.storage.shared.write', 'storage', 'shared-write', 'write', 'shared', 'owner'),
+  op('core.storage.shared.compare-and-set', 'storage', 'shared-compare-and-set', 'write', 'shared', 'owner'),
   // Field-level update: change some fields of one existing record, atomically,
   // leaving the rest — what a read-then-`write` of the whole record was doing,
   // minus the window in which a second writer's change is overwritten.
-  op('core.storage.shared.patch', 'storage', 'shared-patch', 'write', 'shared'),
+  op('core.storage.shared.patch', 'storage', 'shared-patch', 'write', 'shared', 'owner'),
   op('core.storage.shared.read', 'storage', 'shared-read', 'read', 'shared'),
   // D-232 § 23 — the asker's own question. `output.exchange` returns a ref, and
   // until this op the ref addressed nothing a RECIPE could query: the audit
@@ -791,12 +798,12 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   // `kind` is `storage` and the answer is an audit read, so `storage` is the
   // honest home rather than a domain invented for one op.
   op('core.storage.exchange.status', 'storage', 'exchange-status', 'read', 'peer'),
-  op('core.storage.shared.delete', 'storage', 'shared-delete', 'write', 'shared'),
+  op('core.storage.shared.delete', 'storage', 'shared-delete', 'write', 'shared', 'owner'),
   op('core.storage.shared.delete-prefix', 'storage', 'shared-delete-prefix', 'destructive', 'shared'),
   op('core.storage.shared.list', 'storage', 'shared-list', 'read', 'shared'),
   op('core.storage.shared.search', 'storage', 'shared-search', 'read', 'shared'),
   op('core.storage.file.read', 'storage', 'file-read', 'read', 'file'),
-  op('core.storage.file.write', 'storage', 'file-write', 'write', 'file'),
+  op('core.storage.file.write', 'storage', 'file-write', 'write', 'file', 'owner'),
   op('core.storage.file.delete', 'storage', 'file-delete', 'destructive', 'file'),
   op('core.storage.file.get', 'storage', 'file-get', 'read', 'file'),
   op('core.storage.file.list', 'storage', 'file-list', 'read', 'file'),
@@ -804,7 +811,7 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   op('core.storage.file.stat', 'storage', 'file-stat', 'read', 'file'),
   // D-185 Slice 4 — the explicit temp→cas keep step: ingest a run-scoped temp
   // file_ref's bytes into data.file.received, returning a durable cas_ref.
-  op('core.storage.file.persist', 'storage', 'file-persist', 'write', 'file'),
+  op('core.storage.file.persist', 'storage', 'file-persist', 'write', 'file', 'owner'),
   /** D-274 — hand a run-scoped temp ref's BYTES back to the recipe that made
    *  them, so a view can draw a file the owner keeps on disk WITHOUT copying it.
    *  `persist` is the copying sibling; a copy of a file the owner still edits is
@@ -816,7 +823,7 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
    *  while the only writer for a named `{slug, path}` record is value-shaped
    *  (`file-write { body_b64 }`, so a large file round-trips through step state).
    *  A stable NAME or memory-safe BYTES — this is what makes it both. */
-  op('core.storage.file.put-ref', 'storage', 'file-put-ref', 'write', 'file'),
+  op('core.storage.file.put-ref', 'storage', 'file-put-ref', 'write', 'file', 'owner'),
   /** D-318 follow-up 11 — the owner's connected folders, as chat reads them to
    *  find "my Receipts folder": each one, whether a file can be saved into it
    *  now, and the folders inside it that hold files. */
@@ -841,7 +848,7 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   // data.file.received record's scan_status hot field to a local scanner's
   // verdict. MCP-reserved (the backing kernel ingredient is not in
   // `MCP_EXPOSED_KERNEL_INGREDIENTS`) — only the reactive scan recipe writes it.
-  op('core.storage.file.set-scan-status', 'storage', 'file-set-scan-status', 'write', 'file'),
+  op('core.storage.file.set-scan-status', 'storage', 'file-set-scan-status', 'write', 'file', 'owner'),
   /** ⛔⛔ THE ONE GRANT THAT SAYS "MAY BYTES LEAVE THIS MACHINE'S STORAGE AND BE
    *  FETCHED FROM A CONNECTED VENDOR". It gates `resolveRemoteFileBytes` — the single
    *  function BOTH remote-reach routes funnel through: `handleFileRead` for a
@@ -893,12 +900,12 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
    *  bodies reach it through the `csv-filter` slug and granted contracts name
    *  this id, so re-binding either would strand them. The READING twin is
    *  `csv.rows`, which returns the matches as a bounded value and saves nothing. */
-  op('core.storage.csv.filter', 'storage', 'csv-filter', 'write', 'file'),
+  op('core.storage.csv.filter', 'storage', 'csv-filter', 'write', 'file', 'owner'),
   op('core.storage.csv.rows', 'storage', 'csv-rows', 'read', 'file'),
   op('core.storage.csv.stats', 'storage', 'csv-stats', 'read', 'file'),
   op('core.storage.csv.columns', 'storage', 'csv-columns', 'read', 'file'),
   op('core.storage.csv.inspect', 'storage', 'csv-inspect', 'read', 'file'),
-  op('core.storage.csv.transform', 'storage', 'csv-transform', 'write', 'file'),
+  op('core.storage.csv.transform', 'storage', 'csv-transform', 'write', 'file', 'owner'),
   /** D-315 slice 7 (ruling 34) — read a stored iCalendar file (an invite, a
    *  guest's answer, a cancellation) into its method and events, the owner
    *  placed in each. Reads file content, so it is fenced as `data.file` with
@@ -921,12 +928,12 @@ export const KERNEL_OP_REGISTRY: readonly KernelOpEntry[] = [
   nativeOp('core.schedule.recipe', 'schedule', 'write', 'schedule'),
   nativeOp('core.schedule.prompt', 'schedule', 'write', 'schedule'),
   // ── Kitchen — ordinary kernel authoring operation; creates review drafts.
-  op('core.kitchen.draft.import', 'kitchen', 'kitchen-draft-import', 'write', 'recipe'),
+  op('core.kitchen.draft.import', 'kitchen', 'kitchen-draft-import', 'write', 'recipe', 'owner'),
   op('core.kitchen.draft.list', 'kitchen', 'kitchen-draft-list', 'read', 'recipe'),
   op('core.kitchen.draft.get', 'kitchen', 'kitchen-draft-get', 'read', 'recipe'),
-  op('core.kitchen.draft.update', 'kitchen', 'kitchen-draft-update', 'write', 'recipe'),
+  op('core.kitchen.draft.update', 'kitchen', 'kitchen-draft-update', 'write', 'recipe', 'owner'),
   // D-402 slice A5 — an AI app's job, kept for its draft, compiled into a draft that is Recued's.
-  op('core.kitchen.draft.from_job', 'kitchen', 'kitchen-draft-from-job', 'write', 'recipe'),
+  op('core.kitchen.draft.from_job', 'kitchen', 'kitchen-draft-from-job', 'write', 'recipe', 'owner'),
 
   // ── seller — core-owned commerce registry. Recipes can establish and read
   //    fixed-shape offers, but only Seller owns the DB/schema/menu/UI and the
@@ -1450,6 +1457,11 @@ export const kernelOpForBackingSlug = (slug: string): string | undefined =>
  *  is still a read, and it fails closed at dispatch on its own. Being lenient
  *  about the alias can only render an error; being lenient about the verb would
  *  let a write auto-run. */
+/** D-409 — whom a kernel op's effect reaches (`KernelOpEntry.reach`): `'owner'` only where the registry declares
+ *  it; an op it does not declare, an unregistered id, or a non-kernel op reaches others (fail closed). */
+export const kernelOpReach = (opId: string): 'owner' | 'others' =>
+  KERNEL_OP_BY_ID.get(opId)?.reach ?? 'others';
+
 export const kernelOpRiskTier = (opId: string): RiskTier | null => {
   const registered = KERNEL_OP_BY_ID.get(opId);
   if (registered !== undefined) return registered.risk;

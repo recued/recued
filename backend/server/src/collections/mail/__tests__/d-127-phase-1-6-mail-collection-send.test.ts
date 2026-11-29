@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { IngredientError } from '@recued/ingredients';
-import { RpcError } from '@recued/contracts';
+import { RpcError, type CollectionRecord } from '@recued/contracts';
 import { createStorageGate, type StorageGate } from '@recued/storage-gate';
 import { createWarehouseEventBus, type WarehouseEventBus } from '@recued/warehouse-events';
 
@@ -40,6 +40,7 @@ import type {
 import { handleCollectionMailSend, handleOwnerNotificationMailSend } from '../../collection-handler.js';
 import type { CollectionRegistry } from '../../registry.js';
 import { createMailSendClaimStore } from '../../../storage/mail-send-claim-store.js';
+import { getMailMessage } from '../message-read.js';
 
 // ────────────────────────────────────────────────────────────────
 // Stub provider — controllable sendCapable + accountEmail + send
@@ -153,6 +154,31 @@ const baseInput = {
   subject: 'hello',
   body_text: 'world',
 };
+
+it('reads a saved reply’s exact original in its own mailbox and refuses a duplicate Message-ID', async () => {
+  const { collection } = withHarness();
+  const other = withHarness().collection;
+  const record: CollectionRecord = {
+    record_id: 'original', source_id: 'origin-provider-id', received_at: 1, modified_at: 1,
+    body_inline: 'The original request.', size_bytes: 21,
+    hot_fields: { rfc_message_id: 'Request@example.test', direction: 'inbound' },
+  };
+  collection.upsert(record);
+  other.upsert({ ...record, body_inline: 'The other mailbox copy.' });
+  collection.upsert({ ...record, record_id: 'different-case', source_id: 'different-case', body_inline: 'A different request.',
+    hot_fields: { ...record.hot_fields, rfc_message_id: 'request@example.test' } });
+  const deps = {
+    getCollection: (slug: string) => slug === 'work' ? collection : slug === 'other' ? other : undefined,
+    listMailInstances: async () => ({ instances: [] }),
+    isPaused: () => true,
+  };
+  const request = { slug: 'work', rfc_message_id: '<Request@example.test>' };
+  await expect(getMailMessage(deps, request)).resolves.toMatchObject({
+    slug: 'work', record_id: record.record_id, body: 'The original request.', read: 'stored', reply: null,
+  });
+  collection.upsert({ ...record, record_id: 'duplicate', source_id: 'duplicate' });
+  await expect(getMailMessage(deps, request)).rejects.toMatchObject({ code: 'not_found' });
+});
 
 // ────────────────────────────────────────────────────────────────
 // 1. Capability gate

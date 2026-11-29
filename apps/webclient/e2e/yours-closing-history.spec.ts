@@ -34,7 +34,9 @@ test.describe('Episodes on wide touch', () => {
 test.describe('Desktop Episodes', () => {
   test.use({ viewport: { width: 1280, height: 650 }, locale: 'en-US', timezoneId: 'America/Los_Angeles' });
 
-  test('Back restores the episode timeline and follows a correction onto another page', async ({ page }) => {
+  test('An episode correction keeps its draft through resize and Back follows it onto another page', async ({ page }) => {
+    const desktop = { width: 1280, height: 620 };
+    await page.setViewportSize(desktop);
     await page.clock.setFixedTime(new Date('2026-11-24T18:00:00Z'));
     const address = `${HARNESS_URL}?yours=demo&yours_episode_workspace#yours/episodes`;
     await page.goto(address);
@@ -70,12 +72,41 @@ test.describe('Desktop Episodes', () => {
     await expect.poll(() => timeline.evaluate(node => node.scrollTop)).toBe(scroll);
 
     await open.press('Enter');
-    await correct.click();
+    await correct.press('Enter');
     const form = route.locator('[data-yours-editor]');
-    await form.getByLabel('From', { exact: true }).fill('2026-09-24T09:30');
-    await form.getByLabel('To', { exact: true }).fill('2026-09-24T10:00');
-    await form.getByRole('button', { name: 'Save', exact: true }).click();
+    const from = form.getByLabel('From', { exact: true });
+    const to = form.getByLabel('To', { exact: true });
+    const place = form.getByLabel('Place', { exact: true });
+    const notes = form.getByLabel('Notes', { exact: true });
+    const correctedNotes = 'Confirm the September prototype photos.';
+    const writes = () => page.evaluate(() => window.__app.rpcCallCount('yours.change'));
+    const before = await writes();
+    await from.fill('2026-09-24T09:30');
+    await to.fill('2026-09-24T10:00');
+    await place.fill('Project studio');
+    await notes.fill(correctedNotes);
+    await notes.focus();
+    await notes.evaluate(input => (input as HTMLInputElement).setSelectionRange(12, 21));
+
+    for (const viewport of [{ width: 390, height: 844 }, desktop]) {
+      await page.setViewportSize(viewport);
+      await expect(notes).toBeFocused();
+      await expect(notes).toHaveValue(correctedNotes);
+      expect(await notes.evaluate(input => {
+        const { selectionStart, selectionEnd } = input as HTMLInputElement;
+        return [selectionStart, selectionEnd];
+      })).toEqual([12, 21]);
+      await expect(from).toHaveValue('2026-09-24T09:30');
+      await expect(to).toHaveValue('2026-09-24T10:00');
+      await expect(place).toHaveValue('Project studio');
+      await expect(form.getByLabel('With', { exact: true })).toHaveValue('ana');
+      await expect(form.getByLabel('Sphere', { exact: true })).toHaveValue('professional');
+    }
+    expect(await writes()).toBe(before);
+    await form.getByRole('button', { name: 'Save', exact: true }).press('Enter');
     await expect(detail.getByText(/Sep 24, 2026/u)).toBeVisible();
+    await expect(detail.getByText(correctedNotes, { exact: true })).toBeVisible();
+    expect(await writes()).toBe(before + 1);
     await page.goBack();
     await expect(page).toHaveURL(/#yours\/episodes\/page\/2$/u);
     await expect(scope).toHaveValue('professional');
@@ -84,7 +115,8 @@ test.describe('Desktop Episodes', () => {
     await expect(review).toHaveAttribute('aria-current', 'true');
     await expect(review).toBeFocused();
     await expect(review).toBeInViewport();
-    await expect(preview.getByText('Confirm the prototype photos before sharing.', { exact: true })).toBeVisible();
+    await expect(preview.getByText(correctedNotes, { exact: true })).toBeVisible();
+    await expect(preview.getByRole('link', { name: 'Open source record', exact: true })).toHaveAttribute('href', /personal.*flowers/u);
   });
 });
 
@@ -196,30 +228,170 @@ test('Desktop Pursuits follows the selected goal into Ended and back to active',
   await expect(preview.getByRole('button', { name: 'Edit Learn guitar', exact: true })).toBeVisible();
 });
 
-test('a pursuit’s page lists its history, latest first, with when it was last worked on, and Hide takes one away', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1#yours/asset/read-books`);
+test('Editing a pursuit keeps the draft across resizing and a failed save, and returns focus on exit', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  const now = new Date('2026-11-24T18:00:00Z');
+  await page.clock.setFixedTime(now);
+  await page.setViewportSize(desktop);
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&yours_fail_once=1#yours/asset/read-books`);
   const route = page.locator('[data-recued-yours]');
-  const history = route.locator('[data-yours-pursuit-history]');
+  const edit = route.getByRole('button', { name: 'Edit pursuit', exact: true });
+  const form = route.locator('[data-yours-editor]');
+  const name = form.getByLabel('What you are working toward', { exact: true });
+  const where = form.getByLabel('Where I am (optional)', { exact: true });
+  const progress = form.getByLabel('Progress (optional)', { exact: true });
+  const unit = form.getByLabel('Counted in', { exact: true });
+  const target = form.getByLabel('Target date (optional)', { exact: true });
+  const evening = form.getByRole('checkbox', { name: 'Ask me in the evening', exact: true });
+  const save = form.getByRole('button', { name: 'Save', exact: true });
+  const writes = () => page.evaluate(() => window.__assetFactWrites);
+
+  await edit.press('Enter');
+  await expect(name).toBeFocused();
+  await where.fill('A note to discard');
+  page.once('dialog', dialog => dialog.accept());
+  await form.getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+  await expect(edit).toBeFocused();
+  expect(await writes()).toEqual([]);
+
+  await edit.press('Enter');
+  await expect(where).toHaveValue('Halfway through the second book');
+  const draft = 'Finished the third book.';
+  await where.fill(draft);
+  await progress.fill('3');
+  await target.fill('2027-01-15');
+  await evening.check();
+  await where.focus();
+  await where.evaluate(node => (node as HTMLTextAreaElement).setSelectionRange(9, 18));
+  for (const viewport of [{ width: 390, height: 844 }, desktop]) {
+    await page.setViewportSize(viewport);
+    await expect(where).toBeFocused();
+    await expect(where).toHaveValue(draft);
+    expect(await where.evaluate(node => {
+      const input = node as HTMLTextAreaElement;
+      return [input.selectionStart, input.selectionEnd];
+    })).toEqual([9, 18]);
+  }
+
+  await page.setViewportSize({ width: 1280, height: 560 });
+  await page.keyboard.press('Tab');
+  await expect(progress).toBeFocused();
+  await expect.poll(() => progress.evaluate(node => {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return node.ownerDocument.elementFromPoint(x + width / 2, y + height / 2) === node;
+  })).toBe(true);
+
+  await save.press('Enter');
+  await expect(unit).toBeFocused();
+  await expect(unit).toHaveAttribute('aria-invalid', 'true');
+  expect(await writes()).toEqual([]);
+  await unit.fill('books');
+  await save.press('Enter');
+  await expect(route.getByRole('alert')).toContainText('fixture write is unavailable');
+  await expect(save).toBeFocused();
+  await expect(where).toHaveValue(draft);
+  await expect(target).toHaveValue('2027-01-15');
+  await expect(evening).toBeChecked();
+
+  await save.press('Enter');
+  await expect(edit).toBeFocused();
+  await expect(route.locator('[data-yours-pursuit-facts]')).toContainText(draft);
+  const write = { action: 'asset.update', id: 'read-books', patch: {
+    attributes: { where_i_am: draft }, readings: { progress: { value: 3, unit: 'books', as_of: now.getTime(), evidence: [] } },
+    dates: { target_on: '2027-01-15' }, settings: { evening: true },
+  } };
+  expect(await writes()).toEqual([write, write]);
+});
+
+test('Desktop pursuit history preserves the selected episode through correction and Hide, then returns to its outline row', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&yours_pursuit_workspace=1#yours/pursuits`);
+  const route = page.locator('[data-recued-yours]');
+  const sphere = route.getByRole('combobox', { name: 'Sphere on this page' });
+  const books = route.getByRole('group', { name: 'Pursuit outline' }).getByRole('button', { name: 'Read more books', exact: true });
+  const preview = route.getByRole('region', { name: 'Pursuit preview' });
+  await sphere.selectOption('unsorted');
+  await books.press('Enter');
+  await preview.getByRole('link', { name: 'Open pursuit', exact: true }).press('Enter');
+  const history = route.getByRole('region', { name: 'History', exact: true });
+  const summary = route.locator('[data-yours-pursuit-facts]');
   await expect(history).toBeVisible();
+  await expect(summary).toContainText('2 books');
   await expect(history.locator('p.yours-muted').first()).toHaveText(`Last worked on ${new Date(2026, 9, 16, 12).toLocaleDateString(undefined,
     { month: 'short', day: 'numeric', year: 'numeric' })} · 2 days in the last 30`);
   const records = history.locator('[data-yours-cited-episode]');
-  expect(await records.evaluateAll(nodes => nodes.map(node => node.querySelector('h3')?.textContent)))
-    .toEqual(['Read 40 pages', 'No reading', 'Read 30 pages', 'Read a chapter']);
+  const titles = records.getByRole('heading', { level: 3 });
+  await expect(titles).toHaveText(['Read 40 pages', 'No reading', 'Read 30 pages', 'Read a chapter']);
   await expect(history.locator('[data-yours-cited-episode="books-15"]')).toContainText('Skipped · your record');
   // Its evidence is this pursuit, so its card links nowhere: it is already here.
   await expect(history.locator('[data-yours-evidence]')).toHaveCount(0);
-  await history.locator('[data-yours-cited-episode="books-16"]').getByRole('button', { name: 'Hide', exact: true }).click();
-  await expect(records).toHaveCount(3);
+  const newest = history.locator('[data-yours-cited-episode="books-16"]');
+  const correct = newest.getByRole('button', { name: 'Correct', exact: true });
+  await correct.press('Enter');
+  const form = route.locator('[data-yours-editor]');
+  const title = form.getByLabel('What happened', { exact: true });
+  await expect(title).toHaveValue('Read 40 pages');
+  await title.fill('Read 42 pages');
+  await form.getByRole('button', { name: 'Save', exact: true }).press('Enter');
+  await expect(correct).toBeFocused();
+  await expect(newest.getByRole('heading', { name: 'Read 42 pages', exact: true })).toBeVisible();
+  await expect(titles).toHaveText(['Read 42 pages', 'No reading', 'Read 30 pages', 'Read a chapter']);
+  await newest.getByRole('button', { name: 'Hide', exact: true }).press('Enter');
+  await expect(newest).toHaveCount(0);
+  await expect(titles).toHaveText(['No reading', 'Read 30 pages', 'Read a chapter']);
   await expect(history.locator('p.yours-muted').first()).toHaveText(`Last worked on ${new Date(2026, 9, 10, 12).toLocaleDateString(undefined,
     { month: 'short', day: 'numeric', year: 'numeric' })} · 1 day in the last 30`);
+  await expect(summary).toContainText('2 books');
+  await route.getByRole('link', { name: 'Back to pursuits', exact: true }).press('Enter');
+  await expect(sphere).toHaveValue('unsorted');
+  await expect(books).toBeFocused();
+  await expect(books).toHaveAttribute('aria-current', 'true');
+  await expect(preview.getByRole('heading', { name: 'Read more books', exact: true })).toBeVisible();
+});
+
+test('Pursuit progress keeps its open menu and active action across resizing and saves to the same reading', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  await page.clock.setFixedTime(new Date('2026-11-27T09:00:00Z'));
+  await page.setViewportSize(desktop);
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&yours_pursuit_workspace=1#yours/asset/read-books`);
+  const route = page.locator('[data-recued-yours]');
+  const summary = route.locator('[data-yours-pursuit-facts]');
+  const progress = route.locator('[data-yours-reading="progress"]');
+  const more = progress.getByLabel('More actions for Progress reading', { exact: true });
+  const addEvidence = progress.getByRole('button', { name: 'Add evidence', exact: true });
+  const update = progress.getByRole('button', { name: 'Update reading', exact: true });
+  await expect(summary).toContainText('2 books');
+  await more.press('Enter');
+  for (const viewport of [{ width: 390, height: 844 }, { width: 280, height: 844 }, desktop]) {
+    await page.setViewportSize(viewport);
+    await expect(more).toBeFocused();
+    await expect(addEvidence).toBeVisible();
+    await expect.poll(() => route.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  }
+  await more.press('Escape');
+  await update.press('Enter');
+  const form = route.locator('[data-yours-editor]');
+  await form.getByLabel('Value', { exact: true }).fill('3');
+  await form.getByLabel('Observed at', { exact: true }).fill('2026-11-25T17:05');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(form.getByLabel('Value', { exact: true })).toHaveValue('3');
+  await form.getByRole('button', { name: 'Save reading', exact: true }).press('Enter');
+  await expect(update).toBeFocused();
+  await page.setViewportSize(desktop);
+  await expect(update).toBeFocused();
+  await expect(summary).toContainText('3 books');
+  const observed = await page.evaluate(() => new Date(2026, 10, 25, 17, 5).getTime());
+  expect(await page.evaluate(() => window.__assetFactWrites)).toEqual([{
+    action: 'asset.update', id: 'read-books', patch: { readings: { progress: { value: 3, unit: 'books', as_of: observed, evidence: [] } } },
+  }]);
 });
 
 test('a pursuit never recorded says so, and a server older than the slice shows no history at all', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1#yours/asset/guitar`);
   const route = page.locator('[data-recued-yours]');
   await expect(route.locator('[data-yours-pursuit-history]')).toContainText('Nothing recorded yet. What you tell Close the day about it is kept here.');
-  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&yours_without_pursuit_activity=1#yours/asset/read-books`);
-  await expect(route.locator('[data-yours-pursuit-facts]')).toBeVisible();
+  await page.goto(`${HARNESS_URL}?yours=demo&closing_days=1&yours_pursuit_workspace=1&yours_without_pursuit_activity=1#yours/asset/read-books`);
+  await expect(route.locator('[data-yours-pursuit-facts]')).toContainText('2 books');
   await expect(route.locator('[data-yours-pursuit-history]')).toHaveCount(0);
 });

@@ -16,11 +16,18 @@
  *  - **Rules.** The live ones: the words, each call, the uses left and until when. **End rule** asks
  *    once more, then ends it; the request is never suggested again.
  *
+ *  D-409 slice 3 — a recipe's runs learn too (one the owner runs by hand, or one that runs by itself): shown under
+ *  their own headings, by the recipe and how it is started, counted in runs, each send by the person it reaches.
+ *  Every suggestion's accept, a chat's too, reads **Always allow (30 days / 100 uses)**, the bounds named on the button
+ *  (D-409 rulings 12, 17).
+ *
  *  The rpc family is `collection.contract.*`, which MCP never reaches: an AI never sees its own
- *  suggestion. Spec: D-348 §7. */
+ *  suggestion. Spec: D-348 §7, D-409 §15. */
 
 import {
-  askDetailLabel,
+  approvalFieldLabel,
+  CHAIN_RULE_ACCEPT_LABEL,
+  chainRecipeRunsLabel,
   chainTier1CallArgs,
   CHAIN_RULE_MAX_USES,
   CHAIN_RULE_TTL_MS,
@@ -76,6 +83,8 @@ export const CHAIN_ERROR_ATTR = 'data-recued-chain-error';
 
 const DAY_MS = 86_400_000;
 const TTL_CEILING_DAYS = Math.floor(CHAIN_RULE_TTL_MS / DAY_MS);
+/** D-409 rulings 12, 17 — every suggestion's accept, a recipe's and a chat's: its bounds on the button. */
+export const CHAIN_ACCEPT_LABEL = CHAIN_RULE_ACCEPT_LABEL;
 
 type Mode =
   | { readonly kind: 'idle' }
@@ -96,6 +105,11 @@ const parseBound = (raw: string, ceiling: number): number | null => {
 /** The request, in the owner's words. */
 const requestHeading = (words: string | undefined): string =>
   (words !== undefined && words.trim() !== '' ? `When you ask “${words.trim()}”` : 'A request you repeat');
+
+/** A suggestion's or a rule's heading: a chat's request in the owner's words, a recipe's runs by the recipe and how
+ *  it is started (D-409 slice 3). */
+const rowHeading = (row: Pick<ChainSuggestionRow, 'words' | 'recipe'>): string =>
+  (row.recipe !== undefined ? chainRecipeRunsLabel(row.recipe, row.words) : requestHeading(row.words));
 
 /** A call's operation, for one the server has no name for: a pack action's (`deal.update`), a
  *  recipe step's operation or its ingredient (`mail-send`), a chat write's kind. */
@@ -124,7 +138,7 @@ const pinParts = (view: ChainCallView, pins: Readonly<Record<string, readonly st
   const valueText = (value: string, labels: Readonly<Record<string, string>> | undefined): string =>
     labels !== undefined && Object.hasOwn(labels, value) ? labels[value]! : opaqueId(value) ? 'one Recued cannot show now' : value;
   const said = (field: string, values: readonly string[], labels: Readonly<Record<string, string>> | undefined): string =>
-    `${askDetailLabel(field)}: ${values.map((value) => valueText(value, labels)).join(', ')}`;
+    `${approvalFieldLabel(field)}: ${values.map((value) => valueText(value, labels)).join(', ')}`;
   const call = view.signature === undefined ? undefined : chainTier1CallArgs(view.signature);
   if (call === undefined) return Object.entries(pins).map(([field, values]) => said(field, values, known[field]));
   const shown = tier1CallDetails(call.tool, call.args, known);
@@ -138,13 +152,15 @@ const pinParts = (view: ChainCallView, pins: Readonly<Record<string, readonly st
 };
 
 /** One call, as the owner reads it: its name (or, without one, its operation), then whom it
- *  reaches and what it changes ("Send mail · To: ann@example.com"). */
-export const chainCallLine = (view: ChainCallView): string => {
+ *  reaches and what it changes ("Send mail · To: ann@example.com"). A recipe's delete is only of what the same run
+ *  found (`recipe`). */
+export const chainCallLine = (view: ChainCallView, opts: { readonly recipe?: boolean } = {}): string => {
   const signature = view.signature;
   if (signature === undefined) return 'A call Recued cannot show now';
   const name = view.title ?? operationOf(signature.op);
   const line = [name, ...pinParts(view, signature.pins)].join(' · ');
-  return signature.delete === true ? `${line} (only what this request found itself)` : line;
+  if (signature.delete !== true) return line;
+  return `${line} (${opts.recipe === true ? 'only what the same run found itself' : 'only what this request found itself'})`;
 };
 
 export const mountChainRulesPanel = (opts: MountChainRulesPanelOptions): ChainRulesPanelMount => {
@@ -207,10 +223,10 @@ export const mountChainRulesPanel = (opts: MountChainRulesPanelOptions): ChainRu
     if (!disposed) await refresh();
   };
 
-  const callList = (views: readonly ChainCallView[]): HTMLElement => {
+  const callList = (views: readonly ChainCallView[], recipe = false): HTMLElement => {
     const list = el('ul', 'cr-calls');
     for (const view of views) {
-      const item = el('li', 'cr-call', chainCallLine(view));
+      const item = el('li', 'cr-call', chainCallLine(view, { recipe }));
       item.setAttribute(CHAIN_CALL_ATTR, view.signature_hash);
       list.appendChild(item);
     }
@@ -231,15 +247,19 @@ export const mountChainRulesPanel = (opts: MountChainRulesPanelOptions): ChainRu
     const card = el('div', 'wr-card');
     card.setAttribute(CHAIN_SUGGESTION_ATTR, row.key_hash);
     const info = el('div', 'wr-card-info');
-    info.appendChild(el('div', 'wr-card-heading', requestHeading(row.words)));
+    info.appendChild(el('div', 'wr-card-heading', rowHeading(row)));
+    // D-409 slice 3 — a recipe's runs: counted in runs, not days.
+    const recipe = row.recipe !== undefined;
+    const these = recipe ? 'these runs' : 'this request';
     const onlyDelete = deleteOnly(row);
-    if (!onlyDelete) info.appendChild(callList(row.members));
+    if (!onlyDelete) info.appendChild(callList(row.members, recipe));
     const ev = row.evidence;
     info.appendChild(el('div', 'wr-evidence',
-      `You said yes to it on ${ev.occasions} different day${ev.occasions === 1 ? '' : 's'}`
+      (recipe ? `You said yes to it in ${ev.occasions} run${ev.occasions === 1 ? '' : 's'}`
+        : `You said yes to it on ${ev.occasions} different day${ev.occasions === 1 ? '' : 's'}`)
       + (ev.first_at !== undefined && ev.last_at !== undefined ? `, ${formatDate(ev.first_at)} – ${formatDate(ev.last_at)}` : '')));
     if (row.rule_id !== undefined && !onlyDelete) {
-      info.appendChild(el('div', 'wr-evidence', 'It adds to the rule you have for this request, and keeps its days and uses left.'));
+      info.appendChild(el('div', 'wr-evidence', `It adds to the rule you have for ${these}, and keeps its days and uses left.`));
     }
     card.appendChild(info);
 
@@ -247,7 +267,7 @@ export const mountChainRulesPanel = (opts: MountChainRulesPanelOptions): ChainRu
       const actions = el('div', 'wr-actions');
       if (mode.kind === 'accepting' && mode.key_hash === row.key_hash) {
         if (row.rule_id !== undefined) {
-          actions.appendChild(el('span', 'wr-confirm-prompt', 'It replaces the rule you have for this request.'));
+          actions.appendChild(el('span', 'wr-confirm-prompt', `It replaces the rule you have for ${these}.`));
           actions.appendChild(button(CHAIN_MINT_ATTR, 'wr-primary', 'Make the rule', () => {
             void act(row.key_hash, () => opts.accept({ key_hash: row.key_hash }));
           }));
@@ -285,13 +305,14 @@ export const mountChainRulesPanel = (opts: MountChainRulesPanelOptions): ChainRu
         }
         actions.appendChild(cancel());
       } else if (mode.kind === 'dismissing' && mode.key_hash === row.key_hash) {
-        actions.appendChild(el('span', 'wr-confirm-prompt', 'Recued will not suggest this request again.'));
+        actions.appendChild(el('span', 'wr-confirm-prompt', recipe ? 'Recued will not suggest this again.'
+          : 'Recued will not suggest this request again.'));
         actions.appendChild(button(CHAIN_CONFIRM_ATTR, 'wr-danger', 'Dismiss for good', () => {
           void act(row.key_hash, () => opts.dismiss({ key_hash: row.key_hash, part: 'all' }));
         }));
         actions.appendChild(cancel());
       } else {
-        actions.appendChild(button(CHAIN_ACCEPT_ATTR, 'wr-primary', busy === row.key_hash ? 'Working…' : 'Accept',
+        actions.appendChild(button(CHAIN_ACCEPT_ATTR, 'wr-primary', busy === row.key_hash ? 'Working…' : CHAIN_ACCEPT_LABEL,
           () => enter({ kind: 'accepting', key_hash: row.key_hash })));
         actions.appendChild(button(CHAIN_DISMISS_ATTR, 'wr-secondary', 'Dismiss',
           () => enter({ kind: 'dismissing', key_hash: row.key_hash })));
@@ -302,11 +323,12 @@ export const mountChainRulesPanel = (opts: MountChainRulesPanelOptions): ChainRu
     if (row.deletes.length > 0) {
       const block = el('div', 'cr-delete');
       block.appendChild(el('div', 'wr-evidence', 'Also, on its own, if you want it to run without asking too:'));
-      block.appendChild(callList(row.deletes));
+      block.appendChild(callList(row.deletes, recipe));
       const answers = el('div', 'wr-actions');
       if (mode.kind === 'delete-accepting' && mode.key_hash === row.key_hash) {
-        answers.appendChild(el('span', 'wr-confirm-prompt',
-          'It runs without asking when you ask this, only on what the request found itself.'));
+        answers.appendChild(el('span', 'wr-confirm-prompt', recipe
+          ? 'It runs without asking in these runs, only on what the same run found itself.'
+          : 'It runs without asking when you ask this, only on what the request found itself.'));
         answers.appendChild(button(CHAIN_CONFIRM_ATTR, 'wr-danger', 'Let it run', () => {
           void act(row.key_hash, () => opts.accept({ key_hash: row.key_hash, deletes: true }));
         }));
@@ -335,8 +357,8 @@ export const mountChainRulesPanel = (opts: MountChainRulesPanelOptions): ChainRu
     const card = el('div', 'wr-card');
     card.setAttribute(CHAIN_RULE_ATTR, rule.rule_id);
     const info = el('div', 'wr-card-info');
-    info.appendChild(el('div', 'wr-card-heading', requestHeading(rule.words)));
-    info.appendChild(callList([...rule.members, ...rule.deletes]));
+    info.appendChild(el('div', 'wr-card-heading', rowHeading(rule)));
+    info.appendChild(callList([...rule.members, ...rule.deletes], rule.recipe !== undefined));
     info.appendChild(el('div', 'wr-evidence',
       `${rule.uses_remaining} of ${rule.max_uses} left, until ${formatDate(rule.expires_at)}`));
     card.appendChild(info);
@@ -365,18 +387,35 @@ export const mountChainRulesPanel = (opts: MountChainRulesPanelOptions): ChainRu
       line.setAttribute(CHAIN_ERROR_ATTR, '');
       root.appendChild(line);
     }
-    if (suggestions.length > 0) {
+    const chatSuggestions = suggestions.filter((row) => row.recipe === undefined);
+    const recipeSuggestions = suggestions.filter((row) => row.recipe !== undefined);
+    if (chatSuggestions.length > 0) {
       root.appendChild(el('h2', 'wr-heading', 'Let these requests run without asking?'));
       root.appendChild(el('p', 'wr-copy',
-        'You ask these in your chats again and again, and say yes to what they do each time. Accept one and '
+        'You ask these in your chats again and again, and say yes to what they do each time. Choose Always allow and '
         + 'Recued makes a rule: the next time you ask it, those things run without asking, for up to '
         + `${TTL_CEILING_DAYS} days and ${CHAIN_RULE_MAX_USES} times. Anything else it leads to still asks. `
         + 'Dismiss one and Recued will not suggest it again.'));
-      for (const row of suggestions) root.appendChild(renderSuggestion(row));
+      for (const row of chatSuggestions) root.appendChild(renderSuggestion(row));
     }
-    if (rules.length > 0) {
+    if (recipeSuggestions.length > 0) {
+      root.appendChild(el('h2', 'wr-heading', 'Let these recipes make these changes without asking?'));
+      root.appendChild(el('p', 'wr-copy',
+        'A recipe you run, or one that runs by itself, asked you about these changes again and again, and you said '
+        + 'yes each time. Choose Always allow and Recued makes a rule: those changes go without asking, for up to '
+        + `${TTL_CEILING_DAYS} days and ${CHAIN_RULE_MAX_USES} times. A send goes without asking only to the people `
+        + 'listed; anyone else still asks. Dismiss one and Recued will not suggest it again.'));
+      for (const row of recipeSuggestions) root.appendChild(renderSuggestion(row));
+    }
+    const chatRules = rules.filter((rule) => rule.recipe === undefined);
+    const recipeRules = rules.filter((rule) => rule.recipe !== undefined);
+    if (chatRules.length > 0) {
       root.appendChild(el('h2', 'wr-heading', 'Requests that run without asking'));
-      for (const rule of rules) root.appendChild(renderRule(rule));
+      for (const rule of chatRules) root.appendChild(renderRule(rule));
+    }
+    if (recipeRules.length > 0) {
+      root.appendChild(el('h2', 'wr-heading', 'Recipes\' changes that go without asking'));
+      for (const rule of recipeRules) root.appendChild(renderRule(rule));
     }
   }
 

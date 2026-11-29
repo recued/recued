@@ -39,6 +39,21 @@ export interface ComposerAttachmentsDeps {
   onChange: () => void;
 }
 
+/** Why an upload failed, in the owner's words. The upload engine hands over the server's refusal
+ *  code; anything not named here is shown as it came. */
+export const uploadFailureWords = (error: string): string => {
+  switch (error) {
+    // D-403 — received files take what the disk allows: the disk has no room for this file above
+    // the free space Recued keeps, or is already down to it.
+    case 'insufficient_disk': return "Not enough room on your server's disk";
+    case 'size_cap_exceeded': return 'Too large to upload';
+    case 'too_many_sessions':
+    case 'pending_bytes_exceeded': return 'Your server is busy. Try again in a moment.';
+    case 'connection_lost': return 'Connection lost';
+    default: return error;
+  }
+};
+
 /** One file the composer is showing: either climbing, failed, or attached. */
 export interface ComposerAttachmentRow {
   /** ⛔ STABLE, NOT POSITIONAL. Each row's progress listener has to find its
@@ -152,7 +167,7 @@ export const createComposerAttachments = (
       row.progress = p.total > 0 ? p.sent / p.total : 0;
       if (p.error !== undefined) {
         row.phase = 'failed';
-        row.error = p.error;
+        row.error = uploadFailureWords(p.error);
         destroyEngine(id);
       } else if (p.recordId !== undefined && p.recordId.length > 0) {
         // ⛔ ATTACHED ONLY ON A RECORD ID. `phase: 'done'` without one would

@@ -18,7 +18,7 @@ const transport: WebclientWsTransport = {
   onState(listener) { states.add(listener); return () => states.delete(listener); },
   async send(payload) {
     const rpc = payload as { type: string; request_id: string; method: string; args?: unknown };
-    if (rpc.type !== 'rpc' || !/^(mail\.|mail_fact\.|chat\.|collection\.|data.timeline$|recipe.list$|server.getLLMConfig$|prefs.get$)/u.test(rpc.method)) return;
+    if (rpc.type !== 'rpc' || !/^(mail\.|mail_fact\.|chat\.|collection\.|data.timeline$|recipe.list$|server.getLLMConfig$|prefs.get$|execute$)/u.test(rpc.method)) return;
     const response = await fetch('/mail-work-rpc', { method: 'POST', body: JSON.stringify({ method: rpc.method, args: rpc.args ?? {} }) });
     const envelope = await response.json() as { result?: unknown; error?: string };
     for (const listener of messages) listener({ type: 'rpc_result', request_id: rpc.request_id,

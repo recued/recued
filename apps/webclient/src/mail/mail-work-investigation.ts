@@ -1,6 +1,7 @@
 import type { MailWorkDetail, MailWorkReadRequest } from '@recued/contracts';
 import { mailWorkOwnerNotesRecordedAtIso } from '@recued/contracts';
 import { serializeShellRoute } from '../shell/route.js';
+import type { PreparedRecordLink } from '../data/record-link-insert.js';
 
 export const MAIL_WORK_INTENTS = {
   orient: 'Work out what would help',
@@ -11,7 +12,15 @@ export const MAIL_WORK_INTENTS = {
 } as const;
 export type MailWorkIntent = keyof typeof MAIL_WORK_INTENTS;
 /** `replace` opens Chat in place of the current history entry. */
-export interface MailWorkChatHandoff { sessionId: string; prompt?: string; repeat?: boolean; replace?: boolean; mailWork?: MailWorkReadRequest }
+export interface MailWorkChatHandoff {
+  sessionId: string | null;
+  prompt?: string;
+  repeat?: boolean;
+  replace?: boolean;
+  mailWork?: MailWorkReadRequest;
+  record?: PreparedRecordLink;
+  question?: string;
+}
 
 /** Task and output instructions live in the server system prompt. Keeping them
  * out of the owner message prevents later investigation/refinement from treating

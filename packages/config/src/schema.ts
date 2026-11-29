@@ -18,6 +18,19 @@ export const RUNTIME_SCHEMA = [
     description:
       'On by default. Recued rewrites recipes at dispatch so personal data — names, emails, phone numbers — is replaced with aliases before any model sees it, then restored in the result. Turn this off only to compare model behaviour with and without aliasing: while it is off, recipes send personal data to models UNALIASED, and recipe disclosures stop claiming auto-protection. The server prints a warning on every boot while it is off.',
   },
+  {
+    // D-173 D10, built 2026-11-28 (the owner: "Build all four, with cleanup off by default"). A turned-away
+    // request can be evidence (a company may have to show it received and handled one), so nothing is
+    // cleared until the owner chooses a number of days. 0 is OFF, as `preflight.stale_after_days` uses it.
+    key: 'reception.inbox.auto_cleanup_days',
+    section: 'Privacy',
+    label: 'Clear turned-away Reception requests after (days)',
+    type: 'number',
+    default: 0,
+    min: 0,
+    max: 3650,
+    description: 'Off (0) by default: Recued keeps every request you turned away in the Reception inbox, with what the visitor sent, because a request can be evidence. Set a number of days to clear each turned-away request that much later, together with what the visitor sent when nothing else uses it. A request you keep (Keep this request) is never cleared. Export them first if you need a copy.',
+  },
   // ─── LLM ─────────────────────────────────────────────────────
   {
     key: 'llm.allow_upgrade_default',
@@ -106,6 +119,22 @@ export const RUNTIME_SCHEMA = [
     max: 100,
     description:
       'Reserve percentage held back from each gated surface. A 10 MB absolute floor applies on top. Reserve is never counted as available for user content.',
+  },
+  {
+    // D-403 — the owner's mail and calendar copies have no quota of their own: they take what
+    // the disk allows above this floor. Read on every disk check, so a change applies within a
+    // minute, without a restart.
+    key: 'storage.disk_floor_bytes',
+    section: 'Storage',
+    label: 'Free disk space to keep (bytes)',
+    type: 'number',
+    default: 2 * 1024 * 1024 * 1024, // 2 GB
+    min: 0,
+    description:
+      'Recued stops storing new mail and calendar copies when the disk\'s free space falls to this, '
+      + 'refuses an upload that would take it below, and tells you which kind of data grew most. '
+      + 'Nothing is deleted. The floor is never less than '
+      + 'the database\'s own size plus 512 MB, so an update and a compaction always have room.',
   },
 
   // ─── Phase B — audit retention ────────────────────────────────
@@ -523,6 +552,9 @@ const EACH_OWN = (owner: string, field: string, unset: string): string =>
 const LOG_UNTUNED = "nothing read it; no setting sizes, rotates or coalesces the server's log";
 const WEBHOOK_GONE = 'nothing read it; the webhook collection it configured was removed';
 const SERVICE_GONE = 'the service installer it configured was retired';
+/** D-403 — the owner's copies have no quota of their own (2026-11-27). */
+const DISK_ALLOWS = (copies: string): string =>
+  `nothing read it; ${copies} take what the disk allows, down to "storage.disk_floor_bytes"`;
 
 /** Runtime settings that were removed, each with the clause the boot warning
  *  gives: what decides the value now, or that nothing does.
@@ -549,15 +581,15 @@ export const RETIRED_RUNTIME_SETTINGS: ReadonlyMap<string, string> = new Map([
   ['log.max_fingerprints', LOG_UNTUNED],
   ['recipe.default_timeout_seconds', "nothing read it; a recipe's own metadata.budget_ms is the only run budget"],
   ['tier.grace_period_hours', 'nothing read it; there is no entitlement grace period'],
-  ['collection.mail.default.quota_bytes', EACH_OWN('mail account', 'quota_bytes', '512 MiB')],
+  ['collection.mail.default.quota_bytes', DISK_ALLOWS('mail copies')],
   ['collection.mail.default.retention_days', EACH_OWN('mail account', 'retention_days', '365')],
   ['collection.mail.gmail.poll_seconds', EACH_OWN('Gmail account', 'poll_seconds', '30')],
   ['collection.mail.graph.poll_seconds', EACH_OWN('Microsoft mail account', 'poll_seconds', '30')],
-  ['collection.file.default.quota_bytes', 'nothing read it; received files have a fixed 512 MiB quota'],
+  ['collection.file.default.quota_bytes', DISK_ALLOWS('received files')],
   ['collection.file.default.retention_days', 'nothing read it; received files are never pruned by age'],
   ['collection.sync.max_inflight_per_adapter', 'nothing read it; no per-adapter sync cap exists'],
   ['collection.retention_prune_interval_s', 'nothing read it; no timer runs collection retention at this interval'],
-  ['collection.calendar.default.quota_bytes', EACH_OWN('calendar', 'quota_bytes', '512 MiB')],
+  ['collection.calendar.default.quota_bytes', DISK_ALLOWS('calendar copies')],
   ['collection.calendar.default.retention_days', EACH_OWN('calendar', 'retention_days', '365')],
   ['collection.calendar.default.expansion_future_days', EACH_OWN('calendar', 'expansion_future_days', '90')],
   ['collection.calendar.default.expansion_past_days', EACH_OWN('calendar', 'expansion_past_days', '30')],

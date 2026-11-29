@@ -466,7 +466,15 @@ test.describe('reminder date filters in universal search', () => {
       const seventh = f.seed({ text: 'dateclinic seventh', at: Date.parse('2026-11-08T04:59:59.999Z') });
       const outside = f.seed({ text: 'dateclinic outside', at: Date.parse('2026-11-08T05:00Z') });
       f.seed({ text: 'dateclinic previous', at: Date.parse('2026-11-01T03:59:59.999Z') });
-      await find(page, 'dateclinic');await range(page).selectOption('today');await apply(page).click();await expect(hits(page)).toHaveCount(2);await expect(hit(page, first)).toBeVisible();await expect(hit(page, last)).toBeVisible();await expect(hit(page, tomorrow)).toHaveCount(0);await expect(dates(page)).toContainText('America/New_York');
+      await find(page, 'dateclinic');
+      await expect(hits(page)).toHaveCount(6);
+      await range(page).selectOption('today');
+      await apply(page).click();
+      await expect(hits(page)).toHaveCount(2);
+      await expect(hit(page, first)).toBeVisible();
+      await expect(hit(page, last)).toBeVisible();
+      await expect(hit(page, tomorrow)).toHaveCount(0);
+      await expect(dates(page)).toContainText('America/New_York');
       expect(f.reads.at(-1)!.page).toMatchObject({ from: Date.parse('2026-11-01T04:00Z'), before: Date.parse('2026-11-02T05:00Z') });
       await range(page).selectOption('week');await apply(page).click();await expect(hits(page)).toHaveCount(4);await expect(hit(page, seventh)).toBeVisible();await expect(hit(page, outside)).toHaveCount(0);await expect(dates(page)).toContainText('2026-11-01 through 2026-11-07');expect(f.creates).toEqual([]);expect(f.triageWrites).toEqual([]);
     } finally { f.dispose(); }

@@ -46,6 +46,8 @@ import {
   type WebhookDeliveryListRequest,
   type WebhookDeliveryListResponse,
   type WebhookDeliveryRetentionPruneRequest,
+  type WebhookDeliveryKeepRequest,
+  type WebhookDeliveryKeepResponse,
   type WebhookDeliveryRetentionPruneResponse,
   type WebhookDeliverySummaryView,
   type WebhookRejectedDeliveryListCursor,
@@ -209,6 +211,7 @@ type WebhookIngressMethods =
   | 'webhook.delivery.event.get'
   | 'webhook.delivery.rejected.list'
   | 'webhook.delivery.retention.prune'
+  | 'webhook.delivery.keep'
   | 'webhook.delivery.dead_letter.list'
   | 'webhook.delivery.dead_letter.requeue'
   | 'webhook.delivery.dead_letter.resolve';
@@ -236,6 +239,7 @@ const DELIVERY_EVENT_GET_KEYS = new Set(['ingress_id', 'delivery_id', 'event_id'
 const REJECTED_DELIVERY_LIST_KEYS = new Set(['ingress_id', 'limit', 'cursor']);
 const REJECTED_DELIVERY_CURSOR_KEYS = new Set(['bucket_started_at', 'rejection_id']);
 const RETENTION_PRUNE_KEYS = new Set(['ingress_id']);
+const DELIVERY_KEEP_KEYS = new Set(['ingress_id', 'delivery_id', 'keep']);
 const DEAD_LETTER_LIST_KEYS = new Set(['ingress_id', 'limit', 'cursor', 'closed']);
 const DEAD_LETTER_CURSOR_KEYS = new Set(['dead_lettered_at', 'kind', 'dead_letter_id']);
 const DEAD_LETTER_ACTION_KEYS = new Set(['ingress_id', 'dead_letter', 'dead_lettered_at', 'reason']);
@@ -2086,8 +2090,11 @@ export const handleWebhookDeliveryList = async (
     ...(cursor !== undefined ? { cursor } : {}),
   }));
   const last = page.deliveries.at(-1);
+  // D-201 (2026-11-28) — which of them the owner keeps past retention.
+  const holds = withDeliveryStoreErrors(method, () =>
+    store.deliveryHolds(page.deliveries.map((delivery) => delivery.delivery_id)));
   return {
-    deliveries: page.deliveries.map(deliverySummaryView),
+    deliveries: page.deliveries.map((delivery) => withKeptAt(deliverySummaryView(delivery), holds)),
     next_cursor: page.has_more && last
       ? { received_at: last.received_at, delivery_id: last.delivery_id }
       : null,
@@ -2182,10 +2189,47 @@ const requireDeliveryDetail = (
       500,
     );
   }
+  const holds = withDeliveryStoreErrors(method, () => store.deliveryHolds([deliveryId]));
   return {
-    delivery: deliverySummaryView(delivery),
+    delivery: withKeptAt(deliverySummaryView(delivery), holds),
     events: events.map(deliveryEventSummaryView),
   };
+};
+
+/** D-201 (2026-11-28) — a delivery's view says when the owner kept it, only when they did. */
+const withKeptAt = (
+  view: WebhookDeliverySummaryView,
+  holds: ReadonlyMap<string, number>,
+): WebhookDeliverySummaryView => {
+  const keptAt = holds.get(view.delivery_id);
+  return keptAt === undefined ? view : { ...view, kept_at: keptAt };
+};
+
+/** D-201 (2026-11-28) — "Keep this message": the owner keeps one delivery, its events and what was sent
+ *  past retention, or stops keeping it. Owner only; a delivery of another webhook is not found. */
+export const handleWebhookDeliveryKeep = async (
+  deps: WebhookIngressRpcDeps,
+  args: WebhookDeliveryKeepRequest,
+  caller: { instance_id: string | null | undefined } | undefined,
+): Promise<WebhookDeliveryKeepResponse> => {
+  const method = 'webhook.delivery.keep';
+  requireOwnerClient(method, caller);
+  const input = ensureRecord(method, args);
+  ensureOnlyKeys(method, input, DELIVERY_KEEP_KEYS);
+  const ingressId = ensureIngressId(method, ownValue(input, 'ingress_id'));
+  const deliveryId = ensureDeliveryId(method, ownValue(input, 'delivery_id'));
+  const keep = ownValue(input, 'keep');
+  if (typeof keep !== 'boolean') {
+    throw new RpcError('bad_request', `${method}: keep must be true or false`, 400);
+  }
+  requireOwnerIngress(deps, method, ingressId);
+  const store = requireDeliveryStore(deps, method);
+  return withDeliveryStoreErrors(method, () => store.keepDelivery({
+    ingress_id: ingressId,
+    delivery_id: deliveryId,
+    keep,
+    by: caller!.instance_id!,
+  }));
 };
 
 export const handleWebhookDeliveryGet = async (
@@ -2526,6 +2570,7 @@ export const makeWebhookIngressHandlers = (
       'webhook.delivery.event.get',
       'webhook.delivery.rejected.list',
       'webhook.delivery.retention.prune',
+      'webhook.delivery.keep',
       'webhook.delivery.dead_letter.list',
       'webhook.delivery.dead_letter.requeue',
       'webhook.delivery.dead_letter.resolve',
@@ -2569,6 +2614,8 @@ export const makeWebhookIngressHandlers = (
         handleWebhookRejectedDeliveryList(deps, args, caller(client)),
       'webhook.delivery.retention.prune': (args, client) =>
         handleWebhookDeliveryRetentionPrune(deps, args, caller(client)),
+      'webhook.delivery.keep': (args, client) =>
+        handleWebhookDeliveryKeep(deps, args, caller(client)),
       'webhook.delivery.dead_letter.list': (args, client) =>
         handleWebhookDeadLetterList(deps, args, caller(client)),
       'webhook.delivery.dead_letter.requeue': (args, client) =>

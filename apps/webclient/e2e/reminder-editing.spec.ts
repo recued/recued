@@ -132,7 +132,8 @@ test('rescheduling out of a filtered page refills its loaded prefix and focuses 
 });
 
 test('the desktop reminder pane keeps the latest row and returns focus when rescheduling it out of the filter', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 768 });
+  const desktop = { width: 1280, height: 620 };
+  await page.setViewportSize(desktop);
   await page.clock.setFixedTime(new Date(REMINDER_WORKSPACE_NOW));
   const f = await installReminderWorkspaceFixture(page, true);
   const ids = Array.from({ length: 105 }, (_, index) => f.seed({
@@ -166,11 +167,41 @@ test('the desktop reminder pane keeps the latest row and returns focus when resc
     await expect(previous).not.toHaveAttribute('aria-current');
 
     await pane.getByRole('button', { name: 'Edit reminder', exact: true }).click();
-    await pane.getByRole('button', { name: 'Tomorrow at 9am', exact: true }).click();
+    const save = pane.getByRole('button', { name: 'Save', exact: true });
+    const discard = pane.getByRole('button', { name: 'Discard changes', exact: true });
+    await expect(save).toBeInViewport({ ratio: 1 });
+    await expect(discard).toBeInViewport({ ratio: 1 });
+
+    const preset = pane.getByRole('button', { name: 'Tomorrow at 9am', exact: true });
+    await preset.press('Enter');
+    await expect(preset).toHaveAttribute('aria-pressed', 'true');
+    await expect(save).toBeInViewport({ ratio: 1 });
+    await expect(discard).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => window.__app.rpcCallCount('reminder.update'))).toBe(0);
+
+    const message = host.locator('[data-recued-reminders-field="text"]');
+    const time = host.locator('[data-recued-reminders-field="at"]');
+    const wording = 'Follow up 99 when the office opens';
+    await message.fill(wording);
+    await message.evaluate(node => (node as HTMLTextAreaElement).setSelectionRange(4, 12));
+    for (const viewport of [{ width: 390, height: 844 }, desktop]) {
+      await page.setViewportSize(viewport);
+      await expect(message).toBeFocused();
+      await expect(message).toHaveValue(wording);
+      await expect(time).toHaveValue('2026-11-02T09:00');
+      expect(await message.evaluate(node => {
+        const { selectionStart, selectionEnd } = node as HTMLTextAreaElement;
+        return [selectionStart, selectionEnd];
+      })).toEqual([4, 12]);
+    }
+    await expect(preset).toHaveAttribute('aria-pressed', 'true');
+    await expect(save).toBeInViewport({ ratio: 1 });
+    await expect(discard).toBeInViewport({ ratio: 1 });
     await previous.click();
     await expect(pane.getByRole('status').filter({ hasText: 'Save or discard' })).toBeVisible();
-    await expect(pane.locator('[data-recued-reminders-field="text"]')).toBeFocused();
-    await pane.getByRole('button', { name: 'Save', exact: true }).press('Enter');
+    await expect(message).toBeFocused();
+    expect(await page.evaluate(() => window.__app.rpcCallCount('reminder.update'))).toBe(0);
+    await save.press('Enter');
     await expect(pane).toHaveCount(0);
     await expect(selected).toHaveCount(0);
     await expect(items).toHaveCount(100);
@@ -180,7 +211,8 @@ test('the desktop reminder pane keeps the latest row and returns focus when resc
     await expect(nearby).toBeInViewport();
     await expect(query).toHaveValue('Follow up');
     await expect(dates).toHaveValue('today');
-    expect(f.get(ids[99]!)?.at).toBe(Date.parse('2026-11-02T14:00:00Z'));
+    expect(f.get(ids[99]!)).toMatchObject({ at: Date.parse('2026-11-02T14:00:00Z'), text: wording });
+    expect(await page.evaluate(() => window.__app.rpcCallCount('reminder.update'))).toBe(1);
   } finally { f.dispose(); }
 });
 
@@ -313,7 +345,9 @@ test('browses reminders past 200 and searches the complete waiting list with dat
 });
 
 test('creates a reminder in Data, reconciles a lost reply and retains the result through a failed refresh', async ({ page }, testInfo) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+  const desktop = { width: 1280, height: 620 };
+  const phone = { width: 390, height: 844 };
+  await page.setViewportSize(desktop);
   await page.clock.setFixedTime(new Date(REMINDER_WORKSPACE_NOW));
   const fixture = await installReminderWorkspaceFixture(page, true);
   try {
@@ -322,17 +356,54 @@ test('creates a reminder in Data, reconciles a lost reply and retains the result
     const host = page.locator('[data-recued-reminders]');
     await host.getByRole('button', { name: 'New reminder', exact: true }).click();
     const form = host.locator('[data-reminder-create-form]');
-    await expect(form.getByRole('textbox', { name: 'Reminder', exact: true })).toBeFocused();
-    await form.getByRole('textbox', { name: 'Reminder', exact: true }).fill('Collect the pharmacy order');
-    await form.getByLabel('Date and time (America/New_York)', { exact: true }).fill('2026-11-01T23:00');
-    await page.screenshot({ path: testInfo.outputPath('reminder-create-mobile.png') });
+    const message = form.getByRole('textbox', { name: 'Reminder', exact: true });
+    const time = form.getByLabel('Date and time (America/New_York)', { exact: true });
+    const setReminder = form.getByRole('button', { name: 'Set reminder', exact: true });
+    const text = 'Collect the pharmacy order';
+    const scheduled = '2026-11-01T23:00';
+    await expect(message).toBeFocused();
+    for (const control of [
+      time,
+      setReminder,
+      form.getByRole('button', { name: 'Keep draft for later', exact: true }),
+      form.getByRole('button', { name: 'Cancel', exact: true }),
+    ]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+    await message.fill(text);
+    await time.fill('2026-10-31T12:00');
+    await setReminder.click();
+    await expect(form.getByRole('alert')).toHaveText('Choose a valid future date and time.');
+    await expect(form.getByRole('alert')).toBeInViewport({ ratio: 1 });
+    await expect(time).toBeFocused();
+    expect(fixture.creates).toHaveLength(0);
+
+    await time.fill(scheduled);
+    await message.focus();
+    await message.evaluate(node => (node as HTMLTextAreaElement).setSelectionRange(4, 12));
+    for (const viewport of [phone, desktop]) {
+      await page.setViewportSize(viewport);
+      await expect(message).toBeFocused();
+      await expect(message).toHaveValue(text);
+      await expect(time).toHaveValue(scheduled);
+      expect(await message.evaluate(node => {
+        const { selectionStart, selectionEnd } = node as HTMLTextAreaElement;
+        return [selectionStart, selectionEnd];
+      })).toEqual([4, 12]);
+      if (viewport === phone) {
+        await page.screenshot({ path: testInfo.outputPath('reminder-create-mobile.png') });
+      }
+    }
     page.once('dialog', dialog => { void dialog.dismiss(); });
     await page.evaluate(() => window.__app.setHash('#chat'));
     await expect(form.getByRole('textbox', { name: 'Reminder', exact: true })).toHaveValue('Collect the pharmacy order');
     fixture.loseNextCreate();
     await form.getByRole('button', { name: 'Set reminder', exact: true }).press('Enter');
     await expect(form.getByRole('alert')).toBeVisible();
-    await expect(form.getByRole('button', { name: 'Check save', exact: true })).toBeFocused();
+    const checkSave = form.getByRole('button', { name: 'Check save', exact: true });
+    await expect(checkSave).toBeFocused();
+    await expect(checkSave).toBeInViewport({ ratio: 1 });
+    await expect(form.getByRole('alert')).toBeInViewport({ ratio: 1 });
     expect(fixture.pendingCount()).toBe(1);
     fixture.failNextRead();
     fixture.holdNextCreate();
@@ -352,6 +423,7 @@ test('creates a reminder in Data, reconciles a lost reply and retains the result
     expect(fixture.creates).toHaveLength(2);
     expect(fixture.creates[1]).toEqual(fixture.creates[0]);
     expect(fixture.creates[0]?.at).toBe(Date.parse('2026-11-02T04:00:00Z'));
+    await page.setViewportSize(phone);
     await host.getByRole('button', { name: 'Refresh', exact: true }).click();
     await expect(host.getByRole('alert')).toHaveCount(0);
     await expect(items).toHaveCount(1);

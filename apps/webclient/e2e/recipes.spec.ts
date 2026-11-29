@@ -821,6 +821,115 @@ test('Recipes owns result search and paging through every repaint', async ({ pag
   await expect(html).toHaveAttribute('data-audit-confirm-count', '2');
 });
 
+test('Recipes keeps setup navigation, a table draft, and paging focused as a wide result reflows', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => {
+    const fields = [
+      ['id', 'Work order'], ['customer', 'Customer'], ['assignee', 'Assigned to'],
+      ['completed', 'Completed on'], ['invoice', 'Invoice reference'], ['notes', 'Notes'],
+    ];
+    window.__connectionsFixture = async (method, args) => {
+      if (method !== 'execute') return undefined;
+      const { recipe_id, config } = args as {
+        recipe_id: string;
+        config?: { cursor?: string; jobs?: Array<{ notes?: string }> };
+      };
+      const recipe_hash = `hash-${recipe_id}`;
+      const secondPage = config?.cursor === 'next-token';
+      return { result: {
+        recipe_id, recipe_hash, success: true, errors: [], steps: [], duration_ms: 10,
+        output: { sidebar: [], render: [{
+          type: 'table',
+          label: 'Completed work orders',
+          data: {
+            columns: fields.map(([field, label]) => ({ field, label })),
+            rows: [{
+              id: secondPage ? 'WO-2041' : 'WO-2040', customer: 'Hillside Property Services',
+              assignee: 'Alex Chen', completed: '26 Nov 2026', invoice: 'INVOICE-20261126-0021',
+              notes: config?.jobs?.[0]?.notes ?? 'Ready for review',
+            }],
+          },
+          table_edit: {
+            section_index: 0, recipe_hash, into: 'jobs', submit: 'Save work order',
+            rows: 'fixed', editable: ['notes'], carry: fields.slice(0, -1).map(([field]) => field), hidden: {},
+          },
+        }, {
+          type: 'filter',
+          data: {},
+          filter: {
+            section_index: 1, recipe_hash, submit: 'Search work orders',
+            fields: ['status'], hidden: ['cursor'],
+            definitions: { status: { type: 'text', label: 'Status', default: 'open' }, cursor: '' },
+            values: { status: 'open', cursor: config?.cursor ?? '' },
+            paging: secondPage ? { prev_cursor: 'previous-token' } : { next_cursor: 'next-token' },
+          },
+        }] },
+      }};
+    };
+  });
+  await page.goto(`${HARNESS_URL}?recipes=installed&recipe_default_run=1#recipes/autorun-live-1`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const detail = page.locator('[data-recued-recipes-detail="autorun-live-1"]');
+  const setup = detail.getByRole('complementary', { name: 'Recipe setup and information' });
+  const shortcut = detail.getByRole('button', { name: 'Recipe setup', exact: true });
+  const repaint = (cursor: number) => page.evaluate((nextCursor) => window.__app.fireMessage({
+    type: 'server_event',
+    event: {
+      kind: 'recipe_runnability_changed', cursor: nextCursor,
+      recipes: [{ recipe_id: 'autorun-live-1', status: 'runnable', dependencies: [] }],
+    },
+  }), cursor);
+
+  await expect(shortcut).toHaveCount(0);
+  await detail.getByRole('button', { name: 'Run', exact: true }).press('Enter');
+  await expect(detail.getByRole('cell', { name: 'WO-2040', exact: true })).toBeVisible();
+  await shortcut.press('Enter');
+  await expect(setup).toBeFocused();
+  await expect(setup).toBeInViewport();
+  await expect(page).toHaveURL(/#recipes\/autorun-live-1$/);
+  await repaint(71);
+  await expect(setup).toBeFocused();
+  await expect(setup).toBeInViewport();
+
+  await shortcut.focus();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(shortcut).toBeFocused();
+  await repaint(72);
+  await expect(detail.getByRole('heading', { level: 1 })).toBeFocused();
+  await expect(shortcut).toHaveCount(0);
+
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const notes = detail.getByRole('textbox', { name: 'Notes', exact: true });
+  await notes.fill('Keep this draft');
+  await notes.evaluate((field) => (field as HTMLInputElement).setSelectionRange(0, 4));
+  await repaint(73);
+  await expect(notes).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(notes).toBeFocused();
+  await expect(notes).toHaveValue('Keep this draft');
+  expect(await notes.evaluate((field) => (field as HTMLInputElement).selectionEnd)).toBe(4);
+
+  const next = detail.getByRole('button', { name: 'Next', exact: true });
+  await expect(next).toBeDisabled();
+  const save = detail.getByRole('button', { name: 'Save work order', exact: true });
+  await save.press('Enter');
+  await expect(save).toBeDisabled();
+  await expect(notes).toHaveValue('Keep this draft');
+  await expect(next).toBeEnabled();
+  await page.evaluate(() => window.__app.holdRpcResponses?.('execute'));
+  await next.press('Enter');
+  const loadingNext = detail.getByRole('button', { name: 'Loading next page…' });
+  await expect(loadingNext).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(loadingNext).toBeFocused();
+  await expect.poll(
+    () => page.evaluate(() => window.__app.releaseRpcResponses?.('execute')),
+  ).toBe(1);
+  await expect(detail.getByRole('cell', { name: 'WO-2041', exact: true })).toBeVisible();
+  await expect(detail.getByRole('button', { name: 'Previous', exact: true })).toBeFocused();
+  await expect(shortcut).toBeVisible();
+});
+
 test('Recipes restores the replaced detail Run opener after execution', async ({ page }) => {
   await page.goto(`${HARNESS_URL}?recipes=installed`);
   await page.waitForFunction(() => window.__app?.ready === true);
@@ -1582,6 +1691,170 @@ test('Recipes Discover keeps dependency install ownership through a slow failure
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await expect(action).toBeFocused();
+});
+
+test('Desktop Recipes keeps install actions in reach while reviewing and retrying Pack grants', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const packRows = [
+    { slug: 'calendar-availability', name: 'Calendar availability', installed: true },
+    { slug: 'customer-contacts', name: 'Customer contacts', installed: true },
+    { slug: 'mail-templates', name: 'Mail templates', installed: true },
+    { slug: 'project-files', name: 'Project files', installed: false },
+    { slug: 'service-webhooks', name: 'Service webhooks', installed: false },
+  ];
+  const recipe = {
+    recipe_id: 'project-handoff-check', publisher_id: 'recued-core', name: 'Project handoff check',
+    description: 'Review the people, mail, and files used in each project handoff.', version: 1,
+    platforms: ['mail'], tags: ['workflow'], depends_on: packRows.map(pack => `recued-core.${pack.slug}`),
+  };
+  await page.route('https://recued.com/catalog/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/catalog/versions')) {
+      await route.fulfill({ json: { versions: {} } });
+      return;
+    }
+    if (url.pathname.endsWith('/catalog/search')) {
+      const currentPage = Number(url.searchParams.get('page')) || 1;
+      const filtered = url.searchParams.get('q') === 'handoff';
+      const alternatives = Array.from({ length: 15 }, (_, index) => ({
+        ...recipe, recipe_id: `${filtered ? 'filtered' : 'all'}-${currentPage}-${index}`,
+        name: `Handoff checklist ${index + 1}`, depends_on: [],
+      }));
+      const rows = filtered && currentPage === 2 ? [...alternatives, recipe] : alternatives;
+      await route.fulfill({ json: { rows, total: 31, totalPages: 2, page: currentPage, facets: {} } });
+      return;
+    }
+    await route.abort();
+  });
+  await page.addInitScript((packs) => {
+    const grantable = {
+      manifest_version: 2, slug: 'project-files', publisher: 'recued-core', name: 'Project files',
+      description: 'Manage project files.', version: 1, recipes: [], requires: ['install_bulk_pack'],
+      tags: [], service_kind: 'entity_platform',
+      contents: [{
+        type: 'composition',
+        composition: {
+          schema_version: 1, slug: 'project-file-operations',
+          ingredients: [{ slug: 'vendor', kind: 'connection' }],
+          operations: [{
+            op: 'project-files.update', ingredient: 'vendor', risk: 'write', approval: 'ask', bind: {},
+          }],
+        },
+      }],
+    };
+    const requests: unknown[] = [];
+    window.__connectionsFixture = async (method, args) => {
+      if (method === 'packs.list') return { result: {
+        packs: packs.map(pack => ({
+          ...pack, publisher: 'recued-core', version: 1, description: pack.name,
+          pre_install: false, installed_any_version: pack.installed, requires: ['install_bulk_pack'],
+          recipe_count: 0, recipe_refs: [], body_visibility_grant_keys: [], body_visibility_grant_count: 0,
+          ...(pack.slug === 'project-files' ? { manifest: grantable } : {}),
+        })),
+        installed_versions: packs.filter(pack => pack.installed).map(({ slug }) => ({ slug, version: 1 })),
+      } };
+      if (method === 'packs.installBySlug') {
+        requests.push(args);
+        sessionStorage.setItem('recipe-desktop-review-installs', JSON.stringify(requests));
+        return { result: { result: { ok: false, failure: {
+          code: 'unexpected', message: `Project files is unavailable on attempt ${requests.length}.`,
+        } } } };
+      }
+    };
+  }, packRows);
+  await page.goto(`${HARNESS_URL}?recipes=installed&settle_reads=1&hold_rpc=packs.installBySlug#recipes`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.locator('[data-recued-discovery-tab="discover"]').click();
+  const search = page.locator('[data-recued-discover-search]');
+  const pager = page.locator('[data-recued-discover-pager]');
+  await search.fill('handoff');
+  await expect(page.locator('[data-recued-discover-card][data-id="filtered-1-0"]')).toBeVisible();
+  await pager.getByRole('button', { name: 'Next ›' }).click();
+  await expect(pager).toContainText('Page 2 of 2');
+  const action = page.locator('[data-recued-discover-action][data-id="project-handoff-check"]');
+  const content = page.locator(`[${SHELL_CONTENT}]`);
+  const catalogueScroll = () => content.evaluate(el => el.scrollTop);
+  await action.focus();
+  expect(await catalogueScroll()).toBeGreaterThan(0);
+  await page.keyboard.press('Enter');
+
+  const dialog = page.getByRole('dialog', { name: 'Install Project handoff check' });
+  const install = dialog.locator('[data-recued-recipe-dialog-install]');
+  const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+  await expect(dialog).toBeFocused();
+  await expect(cancel).toBeInViewport({ ratio: 0.99 });
+  await expect(install).toBeInViewport({ ratio: 0.99 });
+  const review = dialog.getByRole('region', { name: 'Recipe installation review' });
+  await page.keyboard.press('Tab');
+  await expect(review).toBeFocused();
+  await expect(dialog.getByText('2 Packs selected', { exact: true })).toBeVisible();
+  const reviewScroll = () => review.evaluate(el => el.scrollTop);
+  const skip = dialog.getByRole('checkbox', { name: 'Install Service webhooks' });
+  await skip.scrollIntoViewIfNeeded();
+  expect(await reviewScroll()).toBeGreaterThan(0);
+  await skip.press('Space');
+  await expect(skip).not.toBeChecked();
+  await expect(skip).toBeFocused();
+  await expect(dialog.getByText('1 Pack selected', { exact: true })).toBeVisible();
+  await expect(install).toHaveText('Install recipe + 1 pack');
+  await expect(cancel).toBeInViewport({ ratio: 0.99 });
+
+  const grant = dialog.locator('[data-recued-recipe-dialog-dep="project-files"]');
+  const customers = grant.locator('[data-recued-install-grant-scope-option][data-scope="all_customers"]');
+  const write = grant.locator('[data-recued-install-grant-access][data-access="write"]');
+  await customers.press('Space');
+  await expect(customers).toBeChecked();
+  await expect(customers).toBeFocused();
+  await write.evaluate(radio => radio.closest('label')?.scrollIntoView({ block: 'center' }));
+  await write.focus();
+  const grantTop = await reviewScroll();
+  expect(grantTop).toBeGreaterThan(0);
+  await page.keyboard.press('Space');
+  await expect(write).toBeChecked();
+  await expect(write).toBeFocused();
+  await expect.poll(reviewScroll).toBe(grantTop);
+  await expect(write).toBeInViewport({ ratio: 0.99 });
+  await expect(install).toBeInViewport({ ratio: 0.99 });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(write).toBeFocused();
+  await expect(write).toBeInViewport({ ratio: 0.99 });
+  await expect(write).toBeChecked();
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(write).toBeFocused();
+  await expect(write).toBeInViewport({ ratio: 0.99 });
+  await expect(customers).toBeChecked();
+  const retryTop = await reviewScroll();
+  const method = 'packs.installBySlug';
+  for (const attempt of [1, 2]) {
+    await install.press('Enter');
+    await expect(install).toBeFocused();
+    await expect(install).toHaveAttribute('aria-busy', 'true');
+    await expect(cancel).toBeDisabled();
+    await expect.poll(() => page.evaluate(rpc => window.__app.releaseRpcResponses?.(rpc), method)).toBe(1);
+    const feedback = dialog.getByRole('alert');
+    await expect(feedback).toHaveText(`Project files is unavailable on attempt ${attempt}.`);
+    await expect(feedback).toBeInViewport({ ratio: 0.99 });
+    await expect(install).toBeFocused();
+    await expect(skip).not.toBeChecked();
+    await expect(customers).toBeChecked();
+    await expect(write).toBeChecked();
+    await expect.poll(reviewScroll).toBe(retryTop);
+  }
+  const intent = {
+    slug: 'project-files', granted_permissions: ['install_bulk_pack'],
+    install_scope: { access: 'write', audience: { owner: true, all_customers: true, all_other_contracts: false } },
+  };
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('recipe-desktop-review-installs') ?? '[]')))
+    .toEqual([intent, intent]);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('recipe.installBySlug'))).toBe(0);
+  await cancel.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(action).toBeFocused();
+  await expect(action).toBeInViewport({ ratio: 0.99 });
+  await expect(search).toHaveValue('handoff');
+  await expect(pager).toContainText('Page 2 of 2');
+  await expect.poll(catalogueScroll).toBeGreaterThan(0);
 });
 
 test('Recipes gives a missing dependency a named mobile install target', async ({ page }) => {

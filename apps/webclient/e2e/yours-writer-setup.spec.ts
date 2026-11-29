@@ -1,28 +1,59 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const open = async (page: Page, scenario = '', refreshDraft = false) => {
+const chooseSource = async (page: Page, scenario = '') => {
   await page.goto(`/yours-writer-setup-harness.html${scenario ? `?scenario=${scenario}` : ''}`);
   await page.getByRole('button', { name: 'Automatic updates', exact: true }).click();
   await page.getByLabel('Home Assistant connection', { exact: true }).selectOption('house');
   await page.getByLabel('Device or sensor', { exact: true }).selectOption('sensor.hall_alarm_battery');
   await page.getByLabel('Unavailable', { exact: true }).uncheck();
-  if (refreshDraft) {
-    await page.getByRole('button', { name: 'Refresh status', exact: true }).click();
-    await expect(page.getByLabel('Device or sensor', { exact: true })).toHaveValue('sensor.hall_alarm_battery', { timeout: 5000 });
-    await expect(page.getByLabel('Battery', { exact: true })).toBeChecked();
-    await expect(page.getByLabel('Unavailable', { exact: true })).not.toBeChecked();
-  }
+};
+const open = async (page: Page, scenario = '') => {
+  await chooseSource(page, scenario);
   await page.getByRole('button', { name: 'Review setup', exact: true }).click();
 };
 const changes = (page: Page) => page.evaluate(() => window.__writerSetup.state.changes);
 
-test('Yours reviews the source and field scope before creating updates, then controls the same automation', async ({ page }) => {
-  await open(page, '', true);
+test('Yours keeps the automatic source and approval scope through resize, then controls the same automation', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  const viewports = [{ width: 390, height: 844 }, desktop];
+  await page.setViewportSize(desktop);
+  await chooseSource(page);
+  const setup = page.locator('[data-yours-writer-setup]');
+  const connection = setup.getByLabel('Home Assistant connection', { exact: true });
+  const device = setup.getByLabel('Device or sensor', { exact: true });
+  const frequency = setup.getByLabel('Check frequency', { exact: true });
+  await frequency.selectOption('30');
+  await setup.getByRole('button', { name: 'Refresh status', exact: true }).click();
+  await expect(frequency).toBeEnabled();
+  await frequency.focus();
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    await expect(frequency).toBeFocused();
+    await expect(frequency).toHaveValue('30');
+    await expect(connection).toHaveValue('house');
+    await expect(device).toHaveValue('sensor.hall_alarm_battery');
+    await expect(setup.getByLabel('Battery', { exact: true })).toBeChecked();
+    await expect(setup.getByLabel('Unavailable', { exact: true })).not.toBeChecked();
+  }
+
+  expect(await changes(page)).toEqual([]);
+  await setup.getByRole('button', { name: 'Review setup', exact: true }).press('Enter');
   await expect(page.getByRole('heading', { name: 'Review automatic updates', exact: true })).toBeVisible();
   await expect(page.getByLabel('Source type', { exact: true })).toHaveCount(0);
-  await expect(page.locator('[data-writer-review]')).toContainText('84%');
+  const review = setup.locator('[data-writer-review]');
+  const approve = review.getByRole('button', { name: 'Approve and start updates', exact: true });
+  await expect(review).toBeFocused();
+  await approve.focus();
+  for (const viewport of viewports) {
+    await page.setViewportSize(viewport);
+    await expect(approve).toBeFocused();
+    await expect(review).toContainText('Hall alarm battery');
+    await expect(review).toContainText('84%');
+    await expect(review.getByText('Battery', { exact: true })).toBeVisible();
+    await expect(review.getByText('Every 30 minutes', { exact: true })).toBeVisible();
+  }
   expect(await changes(page)).toEqual([]);
-  await page.getByRole('button', { name: 'Approve and start updates', exact: true }).click();
+  await approve.press('Enter');
   const status = page.locator('[data-writer-setup]');
   await expect(page.getByRole('heading', { name: 'Automatic updates', exact: true })).toBeVisible();
   await expect(status).toContainText('Scheduled');
@@ -34,7 +65,10 @@ test('Yours reviews the source and field scope before creating updates, then con
   const submitted = (await changes(page))[0]!;
   expect(submitted.action).toBe('configure');
   if (submitted.action !== 'configure') throw new Error('Expected explicit configuration approval');
-  expect(submitted.review.selection.fields).toEqual(['readings.battery']);
+  expect(submitted.review.selection).toMatchObject({
+    asset_id: 'hall-alarm', connection: { name: 'house' }, source_id: 'sensor.hall_alarm_battery',
+    fields: ['readings.battery'], interval_minutes: 30,
+  });
   await page.getByRole('button', { name: 'Run now', exact: true }).click();
   await page.getByRole('button', { name: 'Pause', exact: true }).click();
   await expect(status).toContainText('Paused');

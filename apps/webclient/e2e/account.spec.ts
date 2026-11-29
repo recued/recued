@@ -1659,7 +1659,11 @@ test('Account server profiles own connection status, recovery, and the return on
   ).toBeFocused();
   await expect(
     recovery.locator(`[${ACCOUNT_MENU_RECOVERY_STEPS}] li`),
-  ).toHaveCount(2);
+  ).toHaveCount(3);
+  // Temporary: a Mac server a restart stopped (before 26.11.22), and the way back.
+  await expect(
+    recovery.locator(`[${ACCOUNT_MENU_RECOVERY_STEPS}] li`).nth(2),
+  ).toContainText('On that Mac, run recued update apply, then recued start.');
   await expect(recovery).toContainText('pick another saved server');
   await expect(currentProfile).toHaveAttribute('data-unreachable', 'true');
   await expect(currentProfile).toContainText('Not reachable — ');

@@ -104,7 +104,8 @@ export {
   vendorEntitiesFromComposition,
 } from './connection-agnostic.js';
 export { parseMailDraftId, parseMailDraftContent, mailDraftRecipeConfig, readStoredMailDraftContent, parseMailDraftCreate, parseMailDraftGet, parseMailDraftUpdate, parseMailDraftDelete, parseMailDraftList,
-  type MailDraft, type MailDraftContent, type MailDraftSummary, type MailDraftCreateRequest, type MailDraftUpdateRequest, type MailDraftDeleteRequest } from './mail-drafts.js';
+  type MailDraft, type MailDraftContent, type MailDraftSummary, type MailDraftCreateRequest, type MailDraftUpdateRequest, type MailDraftDeleteRequest, type MailDraftListRequest } from './mail-drafts.js';
+export { normalizeMailReplyMessageId } from './mail-compose/message.js';
 
 export type {
   PackResolutionContext,
@@ -458,6 +459,8 @@ export type {
   WebhookDeliveryRetentionPruneRequest,
   WebhookDeliveryRetentionPruneResult,
   WebhookDeliveryRetentionPruneResponse,
+  WebhookDeliveryKeepRequest,
+  WebhookDeliveryKeepResponse,
   WebhookEventTypeGrammar,
   WebhookDeadLetterKind,
   WebhookDeadLetterRef,
@@ -948,6 +951,8 @@ export * from './kernel-ops.js';
 // ingredient files. Composes with `kernel-ops.ts` (every op's domain must be a
 // registered closed-kind domain).
 export * from './kernel-op-registry.js';
+// D-409 — the writes an AI decides, in a run the owner starts by hand.
+export * from './ai-decided-writes.js';
 // D-327 — an agreement's grants, read as its key's tool list.
 export {
   BROWSER_JOB_TOOLS, BROWSER_TOOLKIT_RECIPE_SLUGS, isBrowserKeyTool,
@@ -3499,6 +3504,8 @@ export {
 } from './owner-storage.js';
 export type {
   StorageDatabaseInfo,
+  StorageDiskInfo,
+  StorageGrowingKind,
   StorageKindGroup,
   StorageKindHold,
   StorageKindRow,
@@ -3507,6 +3514,8 @@ export type {
   StoragePurgePreviewRequest,
   StoragePurgeRunRequest,
   StoragePurgeRunResult,
+  StorageKeepFromRequest,
+  StorageKeepFromResult,
 } from './owner-storage.js';
 
 // Phase B — pressure details (heartbeat + server.getStatus shared shape).
@@ -4986,6 +4995,9 @@ export type {
   ChatPickerTarget,
   RecuedServerSignature,
   ChatSession,
+  ChatBranchOrigin,
+  ChatSessionBranchRequest,
+  ChatSessionBranchResult,
   ChatMessageRole,
   // D-177 N.11 rule 5 (5.f) — contributor stamp on chat session items
   ChatSessionContributor,
@@ -5165,6 +5177,12 @@ export {
   BRIDGE_NAVIGATE_OUTPUT_KEYS,
   BRIDGE_CLOSE_OUTPUT_KEYS,
   BRIDGE_HOVER_OUTPUT_KEYS,
+  BRIDGE_WHEEL_OUTPUT_KEYS,
+  BRIDGE_WHEEL_DIRECTIONS,
+  BRIDGE_WHEEL_DEFAULT_PIXELS,
+  BRIDGE_WHEEL_MAX_PIXELS,
+  readBrowserWheelGesture,
+  type BrowserWheelGesture,
   BRIDGE_DRAG_OUTPUT_KEYS,
   BRIDGE_SEEK_OUTPUT_KEYS,
   // D-335 slice W — the element acted on, found again another day.
@@ -5202,6 +5220,9 @@ export {
   BRIDGE_SCREENSHOT_OUTPUT_KEYS,
   BROWSER_IMAGE_TTL_MS,
   isBrowserImageRef,
+  readBrowserClickPoint,
+  BROWSER_CLICK_MODIFIERS,
+  readBrowserClickModifiers,
 } from './bridge.js';
 export type {
   BridgeAction,
@@ -5221,6 +5242,8 @@ export type {
   BridgeQueueState,
   ServerToBridgeNotification,
   BridgeClickAction,
+  BrowserClickPoint,
+  BrowserClickModifier,
   BridgeCapacityGap,
   AggregateCapacityGap,
   BridgeCapacityRemediationAction,
@@ -5765,6 +5788,13 @@ export type {
   RefundCreditsRead, RefundCreditsView, RefundStatementCredit,
 } from './refund-credits.js';
 export { WORK_ENTITY_SEARCH_KINDS } from './work-entity-rpc.js';
+export { projectCopyTaskDue, type ProjectCopySourceRequest, type ProjectCopySourcePage,
+  type ProjectCopyRequest, type ProjectCopyResult } from './project-copy.js';
+export {
+  readTaskRepeatOptions, SCHEDULE_REPEAT_CHOICES,
+  type TaskRepeatChangeRequest, type TaskRepeatFrequency, type TaskRepeatMode,
+  type TaskRepeatOccurrence, type TaskRepeatOptions, type TaskRepeatSnapshot,
+} from './task-repeat.js';
 export type {
   WorkEntitySearchKind,
   WorkEntitySearchMatch,
@@ -6235,6 +6265,7 @@ export type {
   ComposeDispatchHooks,
   ComposeRewriteRecipeInput,
   MailMessageRef,
+  MailReplyOriginalRequest,
   MailMessageSnapshot,
   MailMessageAttachment,
   MailMessageAttachmentsRequest,
@@ -7357,6 +7388,7 @@ export {
   type MailSentReplyMatch,
 } from './mail-chat-door.js';
 export * from './mail-work.js';
+export * from './record-chat.js';
 // D-322 — owner-selected managed OAuth brokers.
 export * from './managed-oauth.js';
 export * from './file-source-authentication.js';
@@ -7373,6 +7405,10 @@ export type { ProgramSwitchDetail, RunBrowserNeed, RunConnectionNeed, RunNeed, R
 export { RUN_PROGRAM_NEED_PROBLEMS, isProgramSwitchDetail } from './run-needs.js';
 export { CHAT_FIX_LIMIT, CHAT_SETUP_FEATURES, chatFixesOf, chatSetupFeaturesOf, featureStepWords, isChatSetupFeature, sourceStepWords, THING_PAGE_SETUPS, thingPageSetupOf, thingStepWords, type ChatFix, type ChatSetupFeature, type ChatSetupFeatureState } from './chat-fixes.js';
 export { CHAT_MAIL_REFS_MAX, chatMailRefInputsOf, chatMailRefsOf, type ChatMailRef, type ChatMailRefInput } from './chat-mail-refs.js';
+export {
+  chatMailReplyDraftContent, chatMailReplyDraftKey, chatMailReplyDraftOf, verifyChatMailReplyTarget,
+  type ChatMailReplyAnswer, type ChatMailReplyCallers, type ChatMailReplyDraft, type VerifiedChatMailReply,
+} from './chat-mail-reply.js';
 export { CHAT_CALENDAR_REFS_MAX, chatCalendarRefInputsOf, chatCalendarRefsOf, type ChatCalendarRef, type ChatCalendarRefInput } from './chat-calendar-refs.js';
 export { CHAT_HINT_LABEL_MAX, CHAT_HINT_NOT_NOW_DAYS, CHAT_HINT_NOT_NOW_MS, CHAT_HINTS_NOT_NOW_LIMIT, chatHintKeyOfFix, chatHintKeyOfOffer, chatHintsNotNowOf, isChatHintKey, type ChatHintNotNow } from './chat-hints.js';
 export { CHAT_NEXT_STEPS_LIMIT, chatNextStepKey, chatNextStepRefsOf, chatNextStepsOfMessage, type ChatNextStepRef } from './chat-next-steps.js';

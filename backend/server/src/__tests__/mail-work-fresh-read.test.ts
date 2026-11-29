@@ -23,7 +23,7 @@ import { CANONICAL_PII_CATALOG_MANIFESTS, CANONICAL_PII_ENTITY_PRIVACY_TAGS, CAN
 import { parseMailWorkReadRequest } from '../mail-work-fresh-read.js';
 import { MAIL_WORK_PLAN_INVESTIGATION as MAIL_WORK_INVESTIGATION_GUIDANCE, MAIL_WORK_PLAN_OUTPUT_SHAPE as MAIL_WORK_OUTPUT_SHAPE,
   MAIL_WORK_PLAN_REFINEMENT as MAIL_WORK_REFINEMENT_GUIDANCE } from '../mail-work-chat-plan-guidance.js';
-import { mailWorkOwnerRequest } from '../mail-work-evidence.js';
+import { MAIL_WORK_EARLIER_WORK_GUIDANCE, MAIL_WORK_EARLIER_WORK_LABEL, mailWorkOwnerRequest } from '../mail-work-evidence.js';
 import { mailReceivedAtIso } from '../mail-evidence.js';
 import { mailWorkChatPrompt } from '../../../../apps/webclient/src/mail/mail-work-investigation.js';
 import { MAIL_WORK_PLANNING_CHOICE } from '../mail-work-turn-contract.js';
@@ -892,5 +892,77 @@ it('can read and quote the attachment in a prepared Chat through ordinary docume
     expect(answer.content).toContain('Draft the glossary privately.');
     expect(await f.store.readMailWorkEvidence!('s')).not.toContain('glossary');
     expect(f.briefCalls()).toBeGreaterThan(0);
+  } finally { f.close(); }
+});
+
+// D-408 follow-up — deleting followed work keeps its Chat, and following the email again hands the new work to it.
+const followed = (id: string, owner_notes: string, goal = 'Plan the next step.') => mailWorkChatPrompt({ work: { id, revision: 1,
+  title: 'Cobalt request', goal, owner_notes, status: 'active', resolution_note: '', brief: null, reviewed_fingerprint: null,
+  created_at: NOW, updated_at: NOW, threads: [{ slug: 'work', seed_record_id: 'seed', thread_id: 'client-thread', subject: 'Cobalt request' }] },
+  chat_session_id: 's', needs_review: true, sources: [], warnings: [] });
+const mainTurns = (f: ReturnType<typeof fixture>, from: number) => f.prompts.slice(from).filter(p => Array.isArray(p.packet.available_tools));
+
+it('marks a deleted work\'s handoff as history when its Chat follows new work, and says so', async () => {
+  const f = fixture();
+  try {
+    await f.send(followed('mw_deleted', 'Client cancelled by phone; do not make an offer.'));
+    const from = f.prompts.length;
+    await f.send(followed('mw_new', '', 'Make an offer.'));
+    const [turn] = mainTurns(f, from);
+    const earlier = turn!.packet.chat_tail.filter((m: any) => m.role === 'user' && m.content.includes('mw_deleted'));
+    expect(earlier.length).toBeGreaterThan(0);
+    for (const m of earlier) expect(m.content.startsWith(`${MAIL_WORK_EARLIER_WORK_LABEL}\n`)).toBe(true);
+    for (const s of turn!.packet.pending_user_statements ?? []) {
+      if (String(s).includes('mw_deleted')) expect(String(s).startsWith(`${MAIL_WORK_EARLIER_WORK_LABEL}\n`)).toBe(true);
+    }
+    expect(turn!.system).toContain(MAIL_WORK_EARLIER_WORK_GUIDANCE);
+    const evidence = (turn!.packet.prior_tool_calls ?? []).find((call: any) =>
+      call.tool_name === 'context.mail_work_evidence' || call.tool_name === 'context.mail_work_source_catalog')?.result;
+    expect(evidence).toBeDefined();
+    expect(JSON.stringify(evidence.owner_updates ?? [])).not.toContain('do not make an offer');
+    // A later turn on the new work, with no handoff of its own, still tells them apart.
+    const later = f.prompts.length;
+    await f.send('Make it shorter.', false);
+    const [next] = mainTurns(f, later);
+    expect(next!.system).toContain(MAIL_WORK_EARLIER_WORK_GUIDANCE);
+    for (const m of next!.packet.chat_tail.filter((m: any) => m.role === 'user' && m.content.includes('mw_deleted'))) {
+      expect(m.content.startsWith(`${MAIL_WORK_EARLIER_WORK_LABEL}\n`)).toBe(true);
+    }
+    expect(next!.packet.chat_tail.some((m: any) => m.role === 'user' && m.content === followed('mw_new', '', 'Make an offer.'))).toBe(true);
+  } finally { f.close(); }
+});
+
+it('marks it among the unsummarised statements and keeps it out of the evidence while no fold has taken it', async () => {
+  const f = fixture();
+  try {
+    // A turn that asks for a tool outside the exact carry is folded, and a fold that fails keeps the statements it
+    // was given: the deleted work's handoff is still waiting when the new work is handed over.
+    f.control.requestWrite = true;
+    f.control.summary = 7 as never;
+    const deleted = followed('mw_deleted', 'Client cancelled by phone; do not make an offer.');
+    await f.send(deleted);
+    f.control.requestWrite = false;
+    const from = f.prompts.length;
+    await f.send(followed('mw_new', '', 'Make an offer.'));
+    const [turn] = mainTurns(f, from);
+    expect(turn!.packet.pending_user_statements).toContain(`${MAIL_WORK_EARLIER_WORK_LABEL}\n${deleted}`);
+    expect(turn!.packet.pending_user_statements).not.toContain(deleted);
+    const evidence = (turn!.packet.prior_tool_calls ?? []).find((call: any) =>
+      call.tool_name === 'context.mail_work_evidence' || call.tool_name === 'context.mail_work_source_catalog')?.result;
+    expect(JSON.stringify(evidence)).not.toContain('do not make an offer');
+    expect(turn!.system).toContain(MAIL_WORK_EARLIER_WORK_GUIDANCE);
+  } finally { f.close(); }
+});
+
+it('leaves the same work handed over twice as it was, with nothing marked or added', async () => {
+  const f = fixture();
+  try {
+    await f.send(followed('mw_same', 'Notes one.'));
+    const from = f.prompts.length;
+    await f.send(followed('mw_same', 'Notes two.'));
+    const [turn] = mainTurns(f, from);
+    expect(JSON.stringify(turn!.packet)).not.toContain(MAIL_WORK_EARLIER_WORK_LABEL);
+    expect(turn!.system).not.toContain(MAIL_WORK_EARLIER_WORK_GUIDANCE);
+    expect(turn!.packet.chat_tail.some((m: any) => m.role === 'user' && m.content === followed('mw_same', 'Notes one.'))).toBe(true);
   } finally { f.close(); }
 });

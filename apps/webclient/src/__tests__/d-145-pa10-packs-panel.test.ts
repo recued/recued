@@ -769,7 +769,7 @@ describe('D-145 PA10 follow-on — install dialog', () => {
     const labelledby = dialog!.getAttribute('aria-labelledby');
     expect(labelledby).toBe('packs-dialog-heading-test-pack');
     // The heading carries the matching id
-    const heading = dialog!.children.find((c) => c.id === labelledby);
+    const heading = flattenChildren(dialog!).find((element) => element.id === labelledby);
     expect(heading).not.toBeUndefined();
     const dialogCopy = collectTextContent(dialog!);
     expect(dialogCopy).toContain('Setting up this Pack');

@@ -10,7 +10,7 @@ import { createReminderDraftCheckpoint, reminderDraftAt, reminderDraftSource, re
 export const mountReminderCreateForm = (options: {
   host: HTMLElement; kind?: 'alarm' | 'reminder'; now?: () => number;
   create: (args: ReminderCreateRequest) => Promise<ReminderCreateResult>;
-  timeZone?: () => string | undefined; recovery?: ReminderRecoveryStore;
+  timeZone?: () => string | undefined; recovery?: ReminderRecoveryStore; desktopSplit?: boolean;
   onClose: (result?: ReminderCreateResult, keptId?: string) => void;
 }) => {
   const { host } = options, doc = host.ownerDocument, now = options.now ?? Date.now;
@@ -29,34 +29,44 @@ export const mountReminderCreateForm = (options: {
     const draft = values!, alarm = draft.kind === 'alarm';
     const form = doc.createElement('form'); form.dataset.reminderCreateForm = '';
     if (alarm) form.dataset.automationAlarmForm = '';
-    const heading = doc.createElement('h3'); heading.textContent = alarm ? 'Alarm details' : draft.fromHistory ? 'Remind again' : 'New reminder'; form.append(heading);
+    if (options.desktopSplit) form.dataset.reminderCreateWorkspace = '';
+    const group = (className: string): HTMLElement => {
+      if (!options.desktopSplit) return form;
+      const section = doc.createElement('div');
+      section.className = className;
+      form.append(section);
+      return section;
+    };
+    const header = group('reminder-create-heading');
+    const heading = doc.createElement('h3'); heading.textContent = alarm ? 'Alarm details' : draft.fromHistory ? 'Remind again' : 'New reminder'; header.append(heading);
     const intro = doc.createElement('p'); intro.textContent = draft.fromHistory
       ? 'Create a new one-off reminder. The original stays in history. Your notification settings and quiet hours apply.'
-      : 'Send yourself a one-off reminder at the chosen time. It follows your notification settings and quiet hours.'; form.append(intro);
+      : 'Send yourself a one-off reminder at the chosen time. It follows your notification settings and quiet hours.'; header.append(intro);
     const source = reminderDraftSource(draft);
-    if (source) { const link = doc.createElement('a'); link.href = source.href; link.textContent = source.label; form.append(link); }
+    if (source) { const link = doc.createElement('a'); link.href = source.href; link.textContent = source.label; header.append(link); }
     if (options.recovery) {
       const status = doc.createElement('p'); status.setAttribute('role', 'status'); status.dataset.reminderRecoveryStatus = '';
-      status.textContent = checkpoint.message(); form.append(status);
+      status.textContent = checkpoint.message(); header.append(status);
     }
-    const field = (label: string, input: HTMLTextAreaElement | HTMLInputElement) => {
+    const field = (container: HTMLElement, label: string, input: HTMLTextAreaElement | HTMLInputElement) => {
       const wrapper = doc.createElement('label'), caption = doc.createElement('span'); caption.textContent = label;
-      wrapper.append(caption, input); form.append(wrapper);
+      wrapper.append(caption, input); container.append(wrapper);
     };
     const message = doc.createElement('textarea'); message.required = true; message.maxLength = REMINDER_TEXT_MAX; message.rows = 3;
-    message.value = draft.text; field(alarm ? 'Alarm message' : 'Reminder', message);
+    message.value = draft.text; field(form, alarm ? 'Alarm message' : 'Reminder', message);
+    const timing = group('reminder-create-timing');
     const time = doc.createElement('input'); time.type = 'datetime-local'; time.required = true; time.value = draft.time;
     readFields = () => {
       if (busy || needsCheck) return;
       draft.text = message.value;
       if (draft.time !== time.value) { draft.time = time.value; draft.chosenAt = null; draft.chosenAt = reminderDraftAt(draft); }
     };
-    field(`Date and time (${draft.zone})`, time);
+    field(timing, `Date and time (${draft.zone})`, time);
     const preview = doc.createElement('p'); preview.setAttribute('role', 'status');
     if (draft.chosenAt !== null) preview.textContent = formatReminderTimePreview(draft.chosenAt, draft.zone);
     const error = doc.createElement('p'); error.setAttribute('role', 'alert');
     if (needsCheck) error.textContent = 'This save was interrupted. Check its original request before creating another reminder.';
-    form.append(error);
+    timing.append(error);
     const presets: HTMLButtonElement[] = [];
     if (draft.mail_ref) {
       const choices = doc.createElement('div'); choices.className = 'reminder-create-actions';
@@ -73,10 +83,11 @@ export const mountReminderCreateForm = (options: {
         choices.append(button); presets.push(button);
       }
       const custom = doc.createElement('button'); custom.type = 'button'; custom.className = 'data-button'; custom.textContent = 'Choose date and time';
-      custom.addEventListener('click', () => time.focus()); choices.append(custom); presets.push(custom); form.append(choices);
+      custom.addEventListener('click', () => time.focus()); choices.append(custom); presets.push(custom); timing.append(choices);
     }
-    form.append(preview);
+    timing.append(preview);
     const actions = doc.createElement('div'); actions.className = 'reminder-create-actions automation-alarm-actions';
+    if (options.desktopSplit) actions.classList.add('reminder-create-footer');
     const save = doc.createElement('button'); save.type = 'submit'; save.className = alarm ? 'data-button automation-button automation-button--primary' : 'data-button';
     const keep = options.recovery ? doc.createElement('button') : undefined;
     if (keep) {
@@ -197,6 +208,38 @@ export const REMINDER_CREATE_STYLES = `
 [data-recued-reminders] [data-reminder-create-form] [role=alert]:empty { display:none; }
 [data-recued-reminders] [data-reminder-create-form] [role=alert] { color:var(--danger); }
 [data-recued-reminders] .reminder-create-actions { display:flex; flex-wrap:wrap; gap:.5rem; }
+[data-reminder-create-workspace] > :is(.reminder-create-heading, .reminder-create-timing) { display: contents; }
+@media (min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine) {
+  [data-recued-webclient-content]:has([data-reminder-create-workspace]) {
+    scroll-padding-block-end: calc(var(--wc-control-h, 40px) + 24px);
+  }
+  [data-recued-reminders] [data-reminder-create-workspace] {
+    display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    align-items: start; gap: 12px 24px;
+  }
+  [data-reminder-create-workspace] > .reminder-create-heading {
+    grid-column: 1 / -1; grid-row: 1; display: grid; grid-template-columns: minmax(0, 1fr) fit-content(42%);
+    gap: 4px 16px; align-items: start; overflow-wrap: anywhere;
+  }
+  .reminder-create-heading > h3 { grid-column: 1; grid-row: 1; }
+  .reminder-create-heading > :is(a, p:not([data-reminder-recovery-status])) { grid-column: 1 / -1; }
+  .reminder-create-heading > [data-reminder-recovery-status] {
+    grid-column: 2; grid-row: 1; text-align: end; font-size: 0.8125rem; color: var(--fg-muted);
+  }
+  [data-reminder-create-workspace] > label { grid-column: 1; grid-row: 2; }
+  [data-reminder-create-workspace] > label > textarea {
+    block-size: clamp(4rem, calc(100dvh - 31rem), 5.375rem); resize: vertical;
+  }
+  [data-reminder-create-workspace] > .reminder-create-timing {
+    grid-column: 2; grid-row: 2 / span 2; display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere;
+  }
+  [data-reminder-create-workspace] [role="status"]:empty { display: none; }
+  [data-reminder-create-workspace] > .reminder-create-footer {
+    grid-column: 1; grid-row: 3; position: sticky; inset-block-end: 0;
+    padding-block: 8px; border-block-start: 1px solid var(--border); background: var(--surface);
+  }
+  [data-reminder-create-workspace] .reminder-create-footer > .data-button { min-height: var(--wc-control-h, 40px); }
+}
 `;
 
 export const REMINDER_RECOVERY_STYLES = `

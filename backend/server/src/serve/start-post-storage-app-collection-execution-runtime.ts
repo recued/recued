@@ -354,6 +354,8 @@ export const startPostBaseStorageVaultRuntime = async (
       recordsStore: storageContext.recordsStore,
       // D-339 slice 12a — a Body's page shows the owner's chats' switch for its numbers.
       bodyNumbers: storageContext.bodyNumbers,
+      // D-403 — at the disk's floor the mail and calendar poll loops hold.
+      diskRoom: storageContext.diskRoom,
     },
     execution: {
       storage: storageContext,

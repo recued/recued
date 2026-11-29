@@ -5,14 +5,17 @@ import { createWriteStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { listCollectionReferencedBlobHashes, quoteSqliteIdent } from '../../storage/collection-blob-refs.js';
 import { listReferencedBlobHashes } from '../../storage/sqlite-cache-store.js';
-import { createFileAttachmentLifecycle, type FileAttachmentLifecycle, type FileLifecycleResult } from '../../storage/file-attachment-lifecycle.js';
+import { createFileAttachmentLifecycle, fileLibraryVersionKey, type FileAttachmentLifecycle, type FileLifecycleResult } from '../../storage/file-attachment-lifecycle.js';
 import type Database from 'better-sqlite3';
 import type { StorageGate } from '@recued/storage-gate';
 import type { AuditLogStore } from '@recued/storage';
 import { RpcError, isFileCloudCapture, type FileCloudCapture } from '@recued/contracts';
 import type {
   FileLifecycleMutation,
+  FileLifecyclePreview,
   FileRenameRequest,
+  FileRestoreVersionRequest,
+  FileVersionUpdateTarget,
   CollectionHealth,
   CollectionListQuery,
   CollectionRecord,
@@ -74,6 +77,25 @@ export type FileOrigin =
   // sent with it. As untrusted as the site.
   | 'http_download';
 
+/** D-403 — where each origin's original is. The owner, 2026-11-27, asked whether a purge by date should
+ *  also take what exists only on this server, chose "Leave them out":
+ *  - `elsewhere`: Recued's copy of a file whose original stays where it came from (an email, a chat
+ *    app, a connected account, the web, a folder Recued watches). A purge by date takes it;
+ *  - `only_copy`: Recued holds the only copy (the owner's upload, a drop link's file, what a tool
+ *    made). It is deleted one at a time in Data → Files, never by date.
+ *  Keyed by every origin, so a new origin has to say which it is. */
+export const FILE_ORIGIN_COPY: Readonly<Record<FileOrigin, 'elsewhere' | 'only_copy'>> = {
+  reception_drop: 'only_copy',
+  messenger_media: 'elsewhere',
+  mail_attachment: 'elsewhere',
+  tool_output: 'only_copy',
+  connection_download: 'elsewhere',
+  webclient_upload: 'only_copy',
+  watched_folder: 'elsewhere',
+  browser_download: 'elsewhere',
+  http_download: 'elsewhere',
+};
+
 export type FileMediaClass = 'voice' | 'image' | 'document' | 'other';
 
 export type FileScanStatus = 'pending' | 'clean' | 'flagged' | 'unscanned';
@@ -91,6 +113,9 @@ export interface DataFileHotFields extends Record<string, unknown> {
   scan_status: FileScanStatus;
   media_class: FileMediaClass;
   cloud_capture?: FileCloudCapture;
+  /** Set when the owner updates or restores the saved library copy. */
+  library_version_key?: string;
+  library_version_at?: number;
   /** Not for unattended AI enrichment — the capturing op's
    *  `response_capture.ai_enrichment`. `mayAiEnrichFile` refuses it whatever the
    *  origin. Absent ⇒ the origin decides. */
@@ -141,6 +166,10 @@ export interface InboundFileCollection extends Collection {
   attachmentLifecycle?: FileAttachmentLifecycle;
   mutateLifecycle?(input: FileLifecycleMutation): FileLifecycleResult;
   renameLifecycle?(input: FileRenameRequest): FileLifecycleResult;
+  updateLibraryFile?(target: FileVersionUpdateTarget, upload: {
+    upload_id: string; filename: string; mime_type: string; content_hash: string; size_bytes: number;
+  }, recordReceipt: () => void): Promise<void>;
+  restoreLibraryVersion?(input: FileRestoreVersionRequest): Promise<FileLifecyclePreview>;
   ingest(input: InboundFileIngestInput): Promise<DataFileRecord>;
   /** A receipt can wrap publication in its transaction; events fire after commit. */
   ingestStored(input: StoredFileIngestInput, transaction?: (publish: () => DataFileRecord) => DataFileRecord): DataFileRecord;
@@ -174,6 +203,12 @@ export interface InboundFileCollection extends Collection {
   liveCasBlobHashes(): Set<string>;
   sweepOrphanCasBlobs(): Promise<InboundFileCasSweepResult>;
   totalBytes(): number;
+  /** D-403 — the owner's purge by date (`storage/received-files-purge.ts`) deletes one file as `delete`
+   *  does (its row, its storage ref, its preapproval identity) and sends no warehouse event, so no
+   *  recipe wakes for a purge, as none wakes for a mailbox's. The table's own guard keeps a file a
+   *  conversation retains or a read holds at that moment: then nothing is deleted and this returns
+   *  null, as it does for a file already gone. The blob is the caller's to free. */
+  purgeQuietly(record_id: string): { size_bytes: number; blob_hash?: string } | null;
 }
 
 export interface InboundFileCasSweepResult {
@@ -497,8 +532,17 @@ export const createInboundFileCollection = (
     if (size_bytes === undefined || !Number.isSafeInteger(size_bytes) || size_bytes < 0) {
       throw new Error('data.file.received.ingest: size_bytes required for pre-stored storage_ref');
     }
-    const record_id = inboundFileRecordId(input.origin, input.source_id);
-    const prior = table.get(record_id);
+    let record_id = inboundFileRecordId(input.origin, input.source_id);
+    let prior = table.get(record_id);
+    // Repeat delivery by the source must not overwrite the owner's library
+    // selection. Address a new source capture independently of the library.
+    while (prior?.hot_fields.library_version_key) {
+      const retained = attachmentLifecycle.resolveSnapshot(record_id, content_hash, sanitizeFileDisplayName(input.filename), input.mime_type, size_bytes);
+      const exact = retained ? attachmentLifecycle.getVersion(retained) : null;
+      if (exact?.hot_fields.origin === input.origin) return transaction ? transaction(() => exact) : exact;
+      record_id = inboundFileRecordId(input.origin, JSON.stringify(['source-capture', record_id, content_hash]));
+      prior = table.get(record_id);
+    }
     const stamp = input.now ?? nowOf();
     // The same bytes published again — a restart's scan re-reads every stored
     // email's attachments — keep the scanner's verdict: it was about these
@@ -658,6 +702,30 @@ export const createInboundFileCollection = (
     state,
   });
 
+  const changeLibraryFile = (
+    target: { record_id: string; revision: string },
+    choice: FileVersionUpdateTarget['mode'] | { restore: string },
+    replacement: (current: DataFileRecord, saved?: DataFileRecord) => DataFileRecord,
+    recordReceipt?: () => void,
+  ): FileLifecyclePreview => {
+    let previous: DataFileRecord | undefined;
+    let next: DataFileRecord | undefined;
+    let result: FileLifecyclePreview;
+    try {
+      result = attachmentLifecycle.changeLibrary(target.record_id, target.revision, choice, (current, saved) => {
+        previous = current;
+        next = replacement(current, saved);
+        upsertWithRef(next, next.storage_ref);
+        recordReceipt?.();
+      });
+    } finally { gate.setUsed(totalBytes()); }
+    if (previous && next) {
+      emitter.updated(next.record_id, previous.hot_fields, changedHotFields(previous.hot_fields, next.hot_fields), { record: next.hot_fields });
+      lastIndexedAt = next.modified_at;
+    }
+    return result;
+  };
+
   return {
     platform: 'file',
     slug,
@@ -666,6 +734,43 @@ export const createInboundFileCollection = (
     ingest,
     ingestStored,
     attachmentLifecycle,
+    async updateLibraryFile(target, upload, recordReceipt) {
+      const release = attachmentLifecycle.leaseBlob(target.record_id, upload.content_hash);
+      try {
+        if (!await blobs.has(upload.content_hash)) throw new RpcError('file_not_found', 'The uploaded file is unavailable. Upload it again.', 404);
+        changeLibraryFile(target, target.mode, current => {
+          const stamp = Math.max(nowOf(), current.modified_at + 1);
+          const ref: FileStorageRef = { kind: 'cas', blob_hash: upload.content_hash };
+          const hot_fields: DataFileHotFields = {
+            filename: sanitizeFileDisplayName(upload.filename), mime_type: upload.mime_type,
+            size: upload.size_bytes, content_hash: upload.content_hash, origin: 'webclient_upload',
+            media_class: mediaClassForMimeType(upload.mime_type),
+            scan_status: current.hot_fields.content_hash === upload.content_hash ? current.hot_fields.scan_status : 'unscanned',
+            library_version_key: sha256Hex(`library-upload:${upload.upload_id}`), library_version_at: stamp,
+            ...(current.hot_fields.ai_enrichment === 'opt_out' ? { ai_enrichment: 'opt_out' } : {}),
+          };
+          return { ...current, modified_at: stamp, size_bytes: upload.size_bytes, hot_fields, storage_ref: ref, blob_hash: ref.blob_hash };
+        }, recordReceipt);
+      } finally { release(); }
+    },
+    async restoreLibraryVersion(input) {
+      const selected = attachmentLifecycle.getVersion(input.version_id);
+      if (attachmentLifecycle.rootId(input.version_id) !== input.record_id || selected?.storage_ref.kind !== 'cas')
+        throw new RpcError('file_not_found', 'The saved version is unavailable.', 404);
+      const release = attachmentLifecycle.lease(input.version_id, selected.storage_ref.blob_hash);
+      try {
+        if (!await blobs.has(selected.storage_ref.blob_hash)) throw new RpcError('file_not_found', 'The saved version is unavailable.', 404);
+        changeLibraryFile(input, { restore: input.version_id }, (current, saved) => {
+          if (!saved || saved.storage_ref.kind !== 'cas') throw new RpcError('file_not_found', 'The saved version is unavailable.', 404);
+          return { ...current, modified_at: Math.max(nowOf(), current.modified_at + 1), size_bytes: saved.size_bytes,
+            hot_fields: { ...saved.hot_fields, library_version_key: fileLibraryVersionKey(current.record_id, saved),
+              library_version_at: saved.hot_fields.library_version_at ?? saved.received_at,
+              ...(current.hot_fields.ai_enrichment === 'opt_out' ? { ai_enrichment: 'opt_out' } : {}) },
+            storage_ref: saved.storage_ref, blob_hash: saved.storage_ref.blob_hash };
+        });
+      } finally { release(); }
+      return attachmentLifecycle.preview(input.record_id);
+    },
     renameLifecycle(input) {
       const filename = input.filename.normalize('NFC').trim();
       if (!filename || filename === '.' || filename === '..' || /[\\/\x00-\x1f\x7f]/.test(input.filename)) {
@@ -704,7 +809,7 @@ export const createInboundFileCollection = (
           } else {
             throw new RpcError('bad_request', 'Choose archive, restore or delete.');
           }
-        });
+        }, undefined, input.delete_scope);
       } finally { gate.setUsed(totalBytes()); }
       const previous = changed[0];
       if (previous) {
@@ -736,6 +841,25 @@ export const createInboundFileCollection = (
       const prev = tx();
       if (prev) emitter.deleted(record_id, prev.hot_fields);
       return prev !== null;
+    },
+    purgeQuietly(record_id) {
+      let prev: CollectionRecord | null;
+      try {
+        prev = db.transaction(() => {
+          if (!table.get(record_id)) return null;
+          synchronizePreapprovalIdentity(db, 'file_source', `${slug}:${record_id}`, null);
+          const deleted = table.delete(record_id);
+          refDelete.run(slug, record_id);
+          return deleted;
+        }).immediate();
+      } catch (error) {
+        // The delete guard (`file-attachment-lifecycle.ts`): a conversation retains the file, a read
+        // holds it, or the chat history is still being indexed. The file stays.
+        if ((error as { code?: unknown }).code === 'SQLITE_CONSTRAINT_TRIGGER') return null;
+        throw error;
+      }
+      if (!prev) return null;
+      return { size_bytes: prev.size_bytes, ...(typeof prev.blob_hash === 'string' && prev.blob_hash ? { blob_hash: prev.blob_hash } : {}) };
     },
     get(record_id) {
       return attachmentLifecycle.getVersion(record_id) ?? hydrate(table.get(record_id));

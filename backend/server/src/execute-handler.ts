@@ -88,7 +88,9 @@ import {
 import { isReceptionOriginSource } from './reception-inbox-handler.js';
 import type { ReceptionInboxFanoutMode } from '@recued/contracts';
 import type { ChainRuleHooks } from '@recued/contracts';
-import { createChainRuleAdmission, teachesChains } from './chain-evidence.js';
+import {
+  chainRuleAskOfferFor, createChainRuleAdmission, createRecipeChainRuleAdmission, noteRecipeChainHeldRun, teachesChains,
+} from './chain-evidence.js';
 import type {
   AdmissionDecision,
   ChunkedUploadAuditInfo,
@@ -168,6 +170,9 @@ import {
   isOutboundSendSlug,
   isRecordsExecutionBinding,
   kernelOpForBackingSlug,
+  ownerAutomation,
+  ownerRunByHand,
+  chainRecipeStartOf,
   originProvenanceFromOptionalSource,
   runAttentionForTriggerSource,
   resolveDeep,
@@ -254,7 +259,10 @@ import { browserPassOfferFor, browserPassSiteFor, useBrowserPass, useBrowserRequ
 import { browserStepNeeds, browserStepRefusal, runBrowserWork, runBrowsersOf } from './browser-step-check.js';
 import { gatewayKindGrantOffer } from './kind-grants.js';
 import { gatherOpKey } from './chat-gather.js';
-import { createNeutralWriteOf, heldCallOpLabel, recipeStepOps, triggerPreapprovalOfferFor } from './trigger-preapproval-ops.js';
+import {
+  createNeutralWriteOf, heldCallOpLabel, recipeAiDecidedWrites, recipeAiWrittenArgs, recipeOwnerOnlyWrites, recipeStepOps,
+  triggerPreapprovalOfferFor,
+} from './trigger-preapproval-ops.js';
 import { createScheduledPromptBrowserUse, scheduledPromptBrowserOffer } from './scheduled-prompt-preapproval.js';
 import { browserTrials } from './bridges/browser-trials.js';
 import { createCallerPreapprovalAdmission, createTriggerPreapprovalAdmission } from './trigger-preapproval-admission.js';
@@ -5040,6 +5048,24 @@ const handleExecuteInner = async (
       },
     );
   const grantedRecipeSteps = grantedByRecipe !== undefined;
+  // ── D-409 — THE WRITES AN AI DECIDES, in a run the owner starts by hand ──
+  // Resolved ONCE at run scope, as the grant above is, and handed to every per-call gate (the commit
+  // gateway's probe, its fallback twin below, the catalog gateway through the engine context), so they answer
+  // the same. Only the owner's own run: every other caller's ceiling is already the AI's or lower.
+  const aiDecidedWrites: ReadonlySet<string> = executionSource !== undefined && ownerRunByHand(executionSource)
+    ? recipeAiDecidedWrites(recipe, {
+      manifestOf: (slug) => deps.executorConfig.manifests.get(slug),
+      ...(runPackOps !== undefined ? { packs: runPackOps } : {}),
+    })
+    : new Set<string>();
+  // D-409 ruling 8 — the same split for the owner's automation: a write only the owner sees, whose record no AI
+  // step picks, runs without asking there (the gate checks the caller again before it raises anything).
+  const ownerOnlyWrites: ReadonlySet<string> = executionSource !== undefined && ownerAutomation(executionSource)
+    ? recipeOwnerOnlyWrites(recipe, {
+      manifestOf: (slug) => deps.executorConfig.manifests.get(slug),
+      ...(runPackOps !== undefined ? { packs: runPackOps } : {}),
+    })
+    : new Set<string>();
   // ⛔⛔ D-247 + D-232 § 20.19 — INHERITED COVERAGE IS NOT RE-DERIVABLE FROM THIS
   // RUN'S BODY, AND RE-DERIVING IT BREAKS THE EXCHANGE CARRIER.
   //
@@ -5529,6 +5555,7 @@ const handleExecuteInner = async (
         slug: string,
         input: Record<string, unknown>,
         operationId?: string,
+        stepId?: string,
       ) => AdmissionDecision | null)
     | undefined =
     executionSource !== undefined
@@ -5572,6 +5599,8 @@ const handleExecuteInner = async (
               // D-172 I-4 intent (the inner file read is independently
               // op-scopable, not silently op-exempt).
               operationId?: string,
+              // D-409 — the step dispatching, so a write an AI step decided takes the AI's ceiling.
+              stepId?: string,
             ): AdmissionDecision | null => {
               if (deps.situationAccess) {
                 try {
@@ -5804,7 +5833,10 @@ const handleExecuteInner = async (
               // (success, failure, or in_doubt — spec :253) and never on the static
               // pre-run walk (this probe is the per-dispatch boundary, spec :251; the
               // walk is per-run).
-              return admitOne(slug, input, operationId);
+              return admitOne(slug, input, operationId, stepId === undefined ? undefined : {
+                ...(aiDecidedWrites.has(stepId) ? { ai_decided: true } : {}),
+                ...(ownerOnlyWrites.has(stepId) ? { owner_only: true } : {}),
+              });
             };
           })()
         : executionSource === undefined
@@ -6419,7 +6451,8 @@ const handleExecuteInner = async (
             lastBrowserTargetRead = undefined;
             // Slice X — a batch the pass let through may open a tab on the pass's site only.
             if (stripCorePrefix(slug) === 'dom-act') browserBatchAdmissions.record(run_id, input, { open: new Set([offer.key.site]) });
-            letThrough.record('site_pass');
+            // D-402 — the app's pass until this job ends says so: it stands only while the job does.
+            letThrough.record(pass.kind === 'session' && pass.channel_session_id?.startsWith('job:') === true ? 'job_pass' : 'site_pass');
             if (deps.auditLog !== undefined) {
               const at = Date.now();
               void deps.auditLog.logActivity({
@@ -6492,6 +6525,10 @@ const handleExecuteInner = async (
   // D-348 slice 5 — the rule the owner accepted for the request the chat turn that started this run
   // is part of: a held call on it goes ahead without asking, at either gate. A run resumed after an
   // approval carries no request (its options are the resumer's), and asks.
+  // D-409 slice 3 — a run the owner started by hand, or one of the owner's automation, learns under its recipe and
+  // how it was started (`chainRecipeStartOf`), so its rule is the recipe's: a held call goes ahead without asking
+  // only when every address it names is on it. A resumed run is the same run, and carries the same.
+  const chainRecipe = request.execution_source !== undefined ? chainRecipeStartOf(request.execution_source) : undefined;
   const chainRules: ChainRuleHooks | undefined =
     deps.chainRules !== undefined && internal.chain_request_key !== undefined
       && request.execution_source !== undefined && teachesChains(request.execution_source)
@@ -6501,7 +6538,14 @@ const handleExecuteInner = async (
           ...(deps.auditLog !== undefined ? { auditLog: deps.auditLog } : {}),
           ...(deps.now !== undefined ? { now: deps.now } : {}),
         }), () => letThrough.record('rule'))
-      : undefined;
+      : deps.chainRules !== undefined && chainRecipe !== undefined
+        ? countedAdmission(createRecipeChainRuleAdmission({
+            rules: deps.chainRules, recipe: { recipe_id: recipe.recipe_id, started: chainRecipe }, run_id,
+            recipe_source_hash: authoredRecipeHash,
+            ...(deps.auditLog !== undefined ? { auditLog: deps.auditLog } : {}),
+            ...(deps.now !== undefined ? { now: deps.now } : {}),
+          }), () => letThrough.record('rule'))
+        : undefined;
 
   // D-339 slice 12a — a read held at `always` the owner lets this run's caller make without asking:
   // their chats' "Allow" for a Body's numbers. Audited once a run, as the first read it lets through.
@@ -7001,6 +7045,7 @@ const handleExecuteInner = async (
             stepMeta?.surface_dispatch === true
               ? stepMeta.surface_operation_key
               : undefined,
+            stepMeta?.step_id,
           );
           if (decision?.verdict === 'deny') {
             throw new PreflightDeniedError(slug, decision.code, decision.detail);
@@ -8174,6 +8219,8 @@ const handleExecuteInner = async (
       // Conditional-spread so a source-less dispatch leaves the audit fields
       // unstamped (legacy direct rpc / dbless tests) — never breaking dispatch.
       ...(executionSource !== undefined ? { execution_source: executionSource } : {}),
+      // D-409 — the steps whose write an AI decided, for the catalog gateway's ceiling.
+      ...(aiDecidedWrites.size > 0 ? { ai_decided_write_steps: aiDecidedWrites } : {}),
       // D-209 #1 — thread the resolved contract snapshot onto the ctx so the
       // catalog gateway's per-op ceiling is PER-DOOR (the snapshot's authored
       // `max_risk_without_approval`), not the flat contracted default. Absent
@@ -9152,6 +9199,28 @@ const handleExecuteInner = async (
             ...(browserPassOffer !== undefined ? { browser_pass: browserPassOffer } : {}),
             ...(heldOffer !== undefined ? { trigger_preapproval: heldOffer } : {}),
             ...(kindGrantOffer !== undefined ? { kind_grant: kindGrantOffer } : {}),
+            // D-409 slice 2 — the held call's arguments an AI step's output reaches: its ask says its AI decides
+            // what it writes, and its card shows each of them, whatever the operation marks reviewable. Not the
+            // kernel run-ingredient recipe, whose arguments are its caller's (a door's ask names who started it).
+            ...((): { ai_written_args?: readonly string[] } => {
+              const gated = awaitingApproval.gated_step_id;
+              if (typeof gated !== 'string' || recipe.recipe_id === RUN_INGREDIENT_RECIPE.recipe_id) return {};
+              try {
+                const written = recipeAiWrittenArgs(recipe, {
+                  manifestOf: (slug) => deps.executorConfig.manifests.get(slug),
+                  ...(runPackOps !== undefined ? { packs: runPackOps } : {}),
+                }, gated);
+                const held = (awaitingApproval.step_state as Record<string, unknown> | undefined)?.[gated] as
+                  { input?: unknown; args?: unknown } | undefined;
+                const heldInput = held?.input ?? held?.args;
+                const keys = written.all && heldInput !== null && typeof heldInput === 'object' && !Array.isArray(heldInput)
+                  ? Object.keys(heldInput)
+                  : written.keys;
+                return keys.length > 0 ? { ai_written_args: keys } : {};
+              } catch {
+                return {};
+              }
+            })(),
             ...(awaitingApproval.egress_bound !== undefined
               ? { egress_bound: awaitingApproval.egress_bound }
               : {}),
@@ -9268,9 +9337,17 @@ const handleExecuteInner = async (
           } catch (err) {
             console.warn(`[execute-handler] held call details unreadable for run ${run_id}: ${err instanceof Error ? err.message : String(err)}`);
           }
-          const checkpoint: Checkpoint = heldDetails !== undefined && heldDetails !== null && heldDetails.length > 0
+          const detailed: Checkpoint = heldDetails !== undefined && heldDetails !== null && heldDetails.length > 0
             ? { ...heldCheckpoint, preflight_context: { ...heldCheckpoint.preflight_context, held_details: heldDetails } }
             : heldCheckpoint;
+          // D-409 ruling 16 — once the learner has its three for exactly this call, its ask offers "Always allow (30
+          // days / 100 uses)" beside Approve: a run the owner started, or the owner's automation, only.
+          const chainRuleOffer = chainRuleAskOfferFor(deps.chainRules,
+            chainRecipe !== undefined ? { recipe_id: recipe.recipe_id, started: chainRecipe } : undefined,
+            heldCheckpoint, (deps.now ?? Date.now)());
+          const checkpoint: Checkpoint = chainRuleOffer !== undefined
+            ? { ...detailed, preflight_context: { ...detailed.preflight_context, chain_rule_offer: chainRuleOffer } }
+            : detailed;
           if (internal.preapproval_run !== undefined) await deps.preapprovalRuntime!.writeCheckpoint(internal.preapproval_run, checkpoint);
           else if (internal.preapproval_candidate !== undefined) await deps.preapprovalRuntime!.writeCandidateCheckpoint(internal.preapproval_candidate, checkpoint);
           else await deps.checkpointStore.write(checkpoint);
@@ -9577,6 +9654,10 @@ const handleExecuteInner = async (
                   // D-177 N.15 — and one that offers "Allow in this chat", which a batch ask does
                   // not offer either (gathering a turn's holds into one ask is §N.15.6 ruling 4).
                   && kindGrantOffer === undefined
+                  // D-409 ruling 16 — and one that offers "Always allow (30 days / 100 uses)", which a batch ask
+                  // does not offer either: a run the owner started by hand held its send in a batch of one, and the
+                  // learned rule never showed (found live, slice 5).
+                  && chainRuleOffer === undefined
                   // Slice J — a sequence asks on its own too: its ask lists each step as the
                   // page shows it, hiding what goes into a password field, and a batch ask
                   // would list its raw steps instead.
@@ -10715,6 +10796,14 @@ const handleExecuteInner = async (
             : undefined;
     const isDurablyPaused = durablePauseMarker !== undefined;
     if (isDurablyPaused) resumedChatCall?.hold();
+    // D-409 slice 3 — a run the owner started, or the owner's automation ran, held for the owner's approval: its
+    // answer and outcome teach its recipe's rule (`noteRecipeChainHeldRun`).
+    if (durablePauseMarker !== undefined && 'awaiting_approval' in durablePauseMarker && chainRecipe !== undefined) {
+      noteRecipeChainHeldRun(deps.chainEvidence, {
+        run_id, recipe: { recipe_id: recipe.recipe_id, started: chainRecipe }, name: recipe.metadata?.name ?? recipe.recipe_id,
+        at: (deps.now ?? Date.now)(),
+      });
+    }
     if (!result.trigger_skipped && !isDurablyPaused) {
       const terminalSuccess = result.success && !pauseFailureError;
       emitExecution(deps.eventBus, {

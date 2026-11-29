@@ -22,12 +22,17 @@
 
 import {
   coversWholeRecipe,
+  describeTriggerPreapprovalReach,
+  writeRecipientsInWords,
   TRIGGER_PREAPPROVAL_AI_NOTE,
   TRIGGER_PREAPPROVAL_ALL_WRITES,
   TRIGGER_PREAPPROVAL_MAX_PER_RUN,
   TRIGGER_PREAPPROVAL_TRIGGER_NOUNS,
   triggerPreapprovalOption,
   triggerPreapprovalTerms,
+  TRIGGER_PREAPPROVAL_TURN_OFF,
+  triggerPreapprovalTurnedOff,
+  triggerPreapprovalTurnOffConfirm,
   type TriggerPreapprovalChoice,
   type TriggerPreapprovalKind,
   type TriggerPreapprovalGrantRequest,
@@ -58,7 +63,14 @@ export interface TriggerPreapprovalPanelCallers {
 export interface TriggerPreapprovalSupport {
   /** A section the page made for `trigger`: hidden now if the server is known not to offer
    *  pre-approvals, or once it answers so. */
-  show(section: HTMLElement, trigger: TriggerPreapprovalTrigger): void;
+  show(section: HTMLElement, trigger: TriggerPreapprovalTrigger, opts?: TriggerPreapprovalShowOptions): void;
+}
+
+export interface TriggerPreapprovalShowOptions {
+  /** D-409 ruling 12 (the owner, 2026-11-28: *"expose off switch at recipe and automation"*) — open `section`
+   *  once its trigger has an "Always allow" in force, so what runs without asking and its **End it** show
+   *  without a click. It asks about its own trigger; the page still asks once whether there are any. */
+  readonly openWhenOn?: boolean;
 }
 
 export const createTriggerPreapprovalSupport = (
@@ -67,15 +79,39 @@ export const createTriggerPreapprovalSupport = (
   let offered: boolean | undefined;
   let asking = false;
   const waiting = new Set<HTMLElement>();
+  /** Sections waiting on the page's first answer before they ask about their own trigger. */
+  const toOpen: Array<() => void> = [];
   return {
-    show(section, trigger) {
+    show(section, trigger, opts = {}) {
+      // D-409 ruling 12 — opened once its trigger has one in force; not a section the page has let go of.
+      const openIfOn = (recipes: ReadonlyArray<TriggerPreapprovalChoice> | undefined): void => {
+        if (opts.openWhenOn !== true || section.isConnected === false) return;
+        if ((recipes ?? []).some((recipe) => recipe.preapprovals.some((row) => row.state === 'live'))) {
+          (section as HTMLDetailsElement).open = true;
+        }
+      };
+      const askOwn = (): void => {
+        void choices({ trigger }).then((answer) => openIfOn(answer?.recipes), () => undefined);
+      };
       if (offered === false) { section.hidden = true; return; }
-      if (offered === true) return;
+      if (offered === true) {
+        if (opts.openWhenOn === true) askOwn();
+        return;
+      }
       waiting.add(section);
-      if (asking) return;
+      if (asking) {
+        if (opts.openWhenOn === true) toOpen.push(askOwn);
+        return;
+      }
       asking = true;
-      void choices({ trigger }).then(() => { offered = true; waiting.clear(); }, (error: unknown) => {
+      void choices({ trigger }).then((answer) => {
+        offered = true;
+        waiting.clear();
+        openIfOn(answer?.recipes);
+        for (const ask of toOpen.splice(0)) ask();
+      }, (error: unknown) => {
         asking = false;
+        toOpen.length = 0;
         // Any other failure says nothing of what the server offers: the next section asks again.
         if (classifyRpcError(error).code !== 'unknown_method') return;
         offered = false;
@@ -102,8 +138,12 @@ export const TRIGGER_PREAPPROVAL_PANEL_CONFIRM_ATTR = 'data-recued-trigger-preap
 export const TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR = 'data-recued-trigger-preapproval-write';
 export const TRIGGER_PREAPPROVAL_PANEL_PER_RUN_ATTR = 'data-recued-trigger-preapproval-per-run';
 export const TRIGGER_PREAPPROVAL_PANEL_AI_ATTR = 'data-recued-trigger-preapproval-ai';
+/** D-409 slice 4 — whom a write reaches (its op), or a live pre-approval's writes (empty). */
+export const TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR = 'data-recued-trigger-preapproval-reach';
 export const TRIGGER_PREAPPROVAL_PANEL_GRANT_ATTR = 'data-recued-trigger-preapproval-grant';
 export const TRIGGER_PREAPPROVAL_PANEL_ERROR_ATTR = 'data-recued-trigger-preapproval-error';
+/** D-409 ruling 13 — what it says once an "Always allow" is turned off. */
+export const TRIGGER_PREAPPROVAL_PANEL_NOTE_ATTR = 'data-recued-trigger-preapproval-note';
 
 /** How the trigger runs the recipe, said on the trigger's own page (the ask, about a recipe, says
  *  "its webhook"): "when this webhook runs it"; for an auto-run "when it runs on its own"; for a
@@ -159,6 +199,8 @@ export const mountTriggerPreapprovalPanel = (options: {
   let listError: string | null = null;
   let actionError: { id: string; message: string } | null = null;
   let ending: string | null = null;
+  /** What the last "Turn off" did, until the next grant or turn-off. */
+  let note: string | null = null;
   let busy: string | null = null;
   let disposed = false;
   let generation = 0;
@@ -219,6 +261,7 @@ export const mountTriggerPreapprovalPanel = (options: {
     if (busy !== null) return;
     busy = id;
     actionError = null;
+    note = null;
     focusNext = pressed;
     render();
     try {
@@ -239,13 +282,23 @@ export const mountTriggerPreapprovalPanel = (options: {
     card.setAttribute(TRIGGER_PREAPPROVAL_PANEL_ROW_ATTR, row.id);
     const info = el('div', 'tpa-info');
     info.appendChild(el('div', 'tpa-heading', `Without asking: ${row.write_labels.join('; ')}`));
+    // D-409 slice 4 — whom they reach. `row.reach` is absent from a server before it.
+    const reach = describeTriggerPreapprovalReach(row.reach, row.trigger.kind);
+    if (reach !== undefined) {
+      const line = el('div', 'tpa-terms', reach);
+      line.setAttribute(TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR, '');
+      info.appendChild(line);
+    }
     info.appendChild(el('div', 'tpa-terms', terms(row)));
     card.appendChild(info);
     const actions = el('div', 'tpa-actions');
     if (ending === row.id) {
-      actions.appendChild(el('span', 'tpa-confirm-prompt', 'It asks again from now on.'));
-      const confirm = button(`confirm:${row.id}`, TRIGGER_PREAPPROVAL_PANEL_CONFIRM_ATTR, 'tpa-danger', 'End it', () => {
-        void act(row.id, `confirm:${row.id}`, () => callers.revoke({ id: row.id }));
+      actions.appendChild(el('span', 'tpa-confirm-prompt', triggerPreapprovalTurnOffConfirm(row.trigger.kind)));
+      const confirm = button(`confirm:${row.id}`, TRIGGER_PREAPPROVAL_PANEL_CONFIRM_ATTR, 'tpa-danger', TRIGGER_PREAPPROVAL_TURN_OFF, () => {
+        void act(row.id, `confirm:${row.id}`, async () => {
+          await callers.revoke({ id: row.id });
+          note = triggerPreapprovalTurnedOff(row.trigger.kind);
+        });
       });
       actions.appendChild(busy === row.id ? working(confirm) : confirm);
       actions.appendChild(button(`cancel:${row.id}`, 'data-recued-trigger-preapproval-cancel', 'tpa-secondary', 'Cancel', () => {
@@ -254,7 +307,7 @@ export const mountTriggerPreapprovalPanel = (options: {
         render();
       }));
     } else {
-      actions.appendChild(button(`end:${row.id}`, TRIGGER_PREAPPROVAL_PANEL_END_ATTR, 'tpa-secondary', 'End it', () => {
+      actions.appendChild(button(`end:${row.id}`, TRIGGER_PREAPPROVAL_PANEL_END_ATTR, 'tpa-secondary', TRIGGER_PREAPPROVAL_TURN_OFF, () => {
         ending = row.id;
         actionError = null;
         focusNext = `confirm:${row.id}`;
@@ -279,6 +332,18 @@ export const mountTriggerPreapprovalPanel = (options: {
     input.addEventListener('input', () => onInput(input.value));
     wrap.appendChild(input);
     return wrap;
+  };
+
+  /** D-409 slice 4 — whom a write reaches, under it: "Who it reaches: whoever writes to you." */
+  const reachLine = (
+    write: TriggerPreapprovalChoice['writes'][number], kind: TriggerPreapprovalKind, into: HTMLElement,
+    /** Under a write with a box to tick: lined up with its words, past the box. */
+    boxed = false,
+  ): void => {
+    if (write.recipients === undefined) return;
+    const line = el('p', boxed ? 'tpa-reach tpa-reach-boxed' : 'tpa-reach', `Who it reaches: ${writeRecipientsInWords(write.recipients, kind)}.`);
+    line.setAttribute(TRIGGER_PREAPPROVAL_PANEL_REACH_ATTR, write.op);
+    into.appendChild(line);
   };
 
   const renderForm = (choice: TriggerPreapprovalChoice): HTMLElement | null => {
@@ -311,13 +376,14 @@ export const mountTriggerPreapprovalPanel = (options: {
           const line = el('p', 'tpa-write', write.label);
           line.setAttribute(TRIGGER_PREAPPROVAL_PANEL_WRITE_ATTR, write.op);
           form.appendChild(line);
+          reachLine(write, trigger.kind, form);
         }
       }
       for (const write of asking) {
         form.appendChild(el('p', 'tpa-asks', `Always asks: ${write.label}. ${write.reason ?? ''}`.trim()));
       }
       if (whole || offerable.length === 0) return asking.length > 0 ? form : null;
-      form.appendChild(el('p', 'tpa-asks', 'Every time it runs, until you end it. A change to the recipe asks you again.'));
+      form.appendChild(el('p', 'tpa-asks', 'Every time it runs, until you turn it off. A change to the recipe asks you again.'));
       const wholeId = `grant:${choice.recipe_id}`;
       const wholeActions = el('div', 'tpa-actions');
       const allow = button(wholeId, TRIGGER_PREAPPROVAL_PANEL_GRANT_ATTR, 'tpa-primary', 'Allow without asking', () => {
@@ -349,6 +415,7 @@ export const mountTriggerPreapprovalPanel = (options: {
         line.appendChild(box);
         line.appendChild(el('span', undefined, write.label));
         form.appendChild(line);
+        reachLine(write, trigger.kind, form, true);
       }
     }
     for (const write of asking) {
@@ -359,7 +426,7 @@ export const mountTriggerPreapprovalPanel = (options: {
     row.appendChild(boundInput(TRIGGER_PREAPPROVAL_PANEL_PER_RUN_ATTR, 'Times a run', chosen,
       TRIGGER_PREAPPROVAL_MAX_PER_RUN, (value) => { perRun.set(choice.recipe_id, value); }));
     form.appendChild(row);
-    form.appendChild(el('p', 'tpa-asks', 'It stays on until you end it.'));
+    form.appendChild(el('p', 'tpa-asks', 'It stays on until you turn it off.'));
     const id = `grant:${choice.recipe_id}`;
     const actions = el('div', 'tpa-actions');
     const grant = button(id, TRIGGER_PREAPPROVAL_PANEL_GRANT_ATTR, 'tpa-primary', 'Allow without asking', () => {
@@ -407,6 +474,12 @@ export const mountTriggerPreapprovalPanel = (options: {
       const line = el('p', 'tpa-error', `Recued could not load what this may do without asking: ${listError}`);
       line.setAttribute('role', 'alert');
       line.setAttribute(TRIGGER_PREAPPROVAL_PANEL_ERROR_ATTR, '');
+      root.appendChild(line);
+    }
+    if (note !== null) {
+      const line = el('p', 'tpa-note', note);
+      line.setAttribute('role', 'status');
+      line.setAttribute(TRIGGER_PREAPPROVAL_PANEL_NOTE_ATTR, '');
       root.appendChild(line);
     }
     if (recipes === undefined) {
@@ -487,6 +560,7 @@ export const TRIGGER_PREAPPROVAL_PANEL_STYLES = `
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-recipe { display: grid; gap: 8px; }
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-recipe-name { margin: 0; font-size: 14px; }
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-copy { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
+[${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-note { margin: 0; font-size: 13px; color: var(--fg); line-height: 1.45; }
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-row {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
@@ -497,8 +571,11 @@ export const TRIGGER_PREAPPROVAL_PANEL_STYLES = `
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-form { display: grid; gap: 8px; }
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-write {
   display: flex; gap: 8px; align-items: flex-start; font-size: 13px; font-weight: 400; color: var(--fg); overflow-wrap: anywhere;
+  margin: 0;
 }
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-write input { width: auto; flex: none; margin: 2px 0 0; }
+[${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-reach { font-size: 12px; color: var(--muted); margin: -6px 0 0; overflow-wrap: anywhere; }
+[${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-reach-boxed { margin-left: 21px; }
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-bounds { display: flex; flex-wrap: wrap; gap: 8px; }
 [${TRIGGER_PREAPPROVAL_PANEL_ATTR}] .tpa-bound {
   display: flex; flex-direction: column; gap: 2px; font-size: 11px; font-weight: 400; color: var(--muted);

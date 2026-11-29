@@ -25,6 +25,7 @@ let provider: CalendarProvider;
 let instances: ReturnType<typeof createInstanceStore>;
 let remote: ProviderEventPayload;
 let notificationSupported: boolean;
+let declineWithoutReply: boolean;
 const deps = () => ({ instances, getCollection: (slug: string) => slug === ref.slug ? collection : undefined });
 const updateInstance = (patch: Partial<Parameters<typeof instances.upsert>[0]>) =>
   instances.upsert({ ...instances.get('calendar', ref.slug)!, ...patch, platform: 'calendar', slug: ref.slug });
@@ -46,10 +47,11 @@ beforeEach(async () => {
     organizer: { email: 'host@example.com', display_name: 'Host' },
     attendees: [{ email: 'me@example.com', is_self: true, response_status: 'needs_action' }],
   };
-  remote = { event, etag: 'e1', description_bytes: 6 }; notificationSupported = true;
+  remote = { event, etag: 'e1', description_bytes: 6 }; notificationSupported = true; declineWithoutReply = false;
   provider = {
     ...createLocalCalendarProvider({ slug: ref.slug, now: () => NOW, readEvent: () => null }), kind: 'gcal', accountEmail: 'me@example.com',
-    readInvitation: vi.fn(async () => ({ payload: structuredClone(remote), notification_supported: notificationSupported })),
+    readInvitation: vi.fn(async () => ({ payload: structuredClone(remote), notification_supported: notificationSupported,
+      decline_without_reply: declineWithoutReply })),
     rsvpEvent: vi.fn(async input => {
       input.before_send?.();
       remote = { ...remote, etag: 'e2', event: { ...remote.event, updated_at: NOW + 1,
@@ -239,4 +241,94 @@ it('removes a declined provider copy only after an acknowledged response', async
   vi.mocked(provider.rsvpEvent).mockResolvedValueOnce({ removed: true, source_id: ref.source_id, response_status: 'declined' });
   expect(await respondToCalendarEvent(deps(), input)).toEqual({ removed: true, source_id: ref.source_id, response: 'declined' });
   expect(collection.table.get(ref.source_id)).toBeNull();
+});
+
+// "Remove without replying": Outlook declines without telling the organizer when
+// asked (`sendResponse: false`) and still takes the invitation off the
+// calendar. Google's and CalDAV's quiet paths are not verified, so they offer none.
+const asOutlook = (): void => {
+  updateInstance({ adapter_type: 'graph' });
+  (provider as { kind: string }).kind = 'graph';
+};
+
+it('an Outlook invitation offers a decline without a reply, and sends the decline with none', async () => {
+  asOutlook();
+  const view = await getOwnerCalendarEvent(deps(), ref);
+  expect(view.invitation).toMatchObject({ can_respond: true, can_decline_without_reply: true });
+  vi.mocked(provider.rsvpEvent).mockResolvedValueOnce({ removed: true, source_id: ref.source_id, response_status: 'declined' });
+  const input = { ...(await request('declined')), send_reply: false as const };
+  expect(await respondToCalendarEvent(deps(), input)).toEqual({ removed: true, source_id: ref.source_id, response: 'declined' });
+  expect(provider.rsvpEvent).toHaveBeenCalledWith(expect.objectContaining({ response: 'declined', send_reply: false }));
+  expect(collection.table.get(ref.source_id)).toBeNull();
+});
+
+it('an ordinary Outlook decline still replies', async () => {
+  asOutlook();
+  vi.mocked(provider.rsvpEvent).mockResolvedValueOnce({ removed: true, source_id: ref.source_id, response_status: 'declined' });
+  await respondToCalendarEvent(deps(), await request('declined'));
+  expect(vi.mocked(provider.rsvpEvent).mock.calls[0]?.[0]).not.toHaveProperty('send_reply');
+});
+
+it("a Google organizer's invitation offers no decline without a reply, and refuses one", async () => {
+  const view = await getOwnerCalendarEvent(deps(), ref);
+  expect(view.invitation?.can_respond).toBe(true);
+  expect(view.invitation).not.toHaveProperty('can_decline_without_reply');
+  await expect(respondToCalendarEvent(deps(), { ...(await request('declined')), send_reply: false }))
+    .rejects.toMatchObject({ code: 'forbidden', message: expect.stringContaining('cannot be declined without telling the organizer') });
+  expect(provider.rsvpEvent).not.toHaveBeenCalled();
+});
+
+it('only a decline goes without a reply', async () => {
+  asOutlook();
+  await expect(respondToCalendarEvent(deps(), { ...(await request('accepted')), send_reply: false } as never))
+    .rejects.toMatchObject({ code: 'invalid_args' });
+  await expect(respondToCalendarEvent(deps(), { ...(await request('declined')), send_reply: true } as never))
+    .rejects.toMatchObject({ code: 'invalid_args' });
+  expect(provider.rsvpEvent).not.toHaveBeenCalled();
+});
+
+// A calendar that can remove an invitation without a reply but cannot answer it offers only that.
+it('an invitation its calendar can remove but not answer offers only a decline without a reply, and removes it', async () => {
+  notificationSupported = false; declineWithoutReply = true;
+  const view = await getOwnerCalendarEvent(deps(), ref);
+  expect(view.invitation).toMatchObject({ can_respond: false, can_decline_without_reply: true,
+    unavailable_reason: 'Organizer notification could not be verified for this invitation.' });
+  await expect(respondToCalendarEvent(deps(), await request('declined')))
+    .rejects.toMatchObject({ code: 'forbidden', message: 'Organizer notification could not be verified for this invitation.' });
+  expect(provider.rsvpEvent).not.toHaveBeenCalled();
+  vi.mocked(provider.rsvpEvent).mockResolvedValueOnce({ removed: true, source_id: ref.source_id, response_status: 'declined' });
+  const input = { ...(await request('declined')), send_reply: false as const };
+  expect(await respondToCalendarEvent(deps(), input)).toEqual({ removed: true, source_id: ref.source_id, response: 'declined' });
+  expect(provider.rsvpEvent).toHaveBeenCalledWith(expect.objectContaining({ response: 'declined', send_reply: false }));
+  expect(collection.table.get(ref.source_id)).toBeNull();
+});
+
+it('a decline without a reply still stops where every change stops', async () => {
+  notificationSupported = false; declineWithoutReply = true;
+  const quiet = async () => ({ ...(await request('declined')), send_reply: false as const });
+  remote.event.status = 'cancelled';
+  await collection.applyVerifiedUpsert(remote);
+  expect((await getOwnerCalendarEvent(deps(), ref)).invitation).not.toHaveProperty('can_decline_without_reply');
+  await expect(respondToCalendarEvent(deps(), await quiet())).rejects.toMatchObject({ code: 'forbidden', message: 'This invitation was cancelled.' });
+  remote.event.status = 'confirmed';
+  await collection.applyVerifiedUpsert(remote);
+  updateInstance({ auth_state: 'expired' });
+  expect((await getOwnerCalendarEvent(deps(), ref)).invitation).not.toHaveProperty('can_decline_without_reply');
+  await expect(respondToCalendarEvent(deps(), await quiet())).rejects.toMatchObject({ code: 'forbidden', message: 'Reconnect this calendar before responding.' });
+  updateInstance({ auth_state: 'healthy' });
+  expect((await getOwnerCalendarEvent({ ...deps(), isPaused: () => true }, ref)).invitation).not.toHaveProperty('can_decline_without_reply');
+  expect((await getOwnerCalendarEvent(deps(), ref)).invitation).toMatchObject({ can_decline_without_reply: true });
+  expect(provider.rsvpEvent).not.toHaveBeenCalled();
+});
+
+// Google's copy of an invitation from outside Google: its answers go out as the reply Google
+// emails, and it can also be removed without one.
+it("Google's copy of an invitation from outside Google offers the answers and a decline without a reply", async () => {
+  declineWithoutReply = true;
+  const view = await getOwnerCalendarEvent(deps(), ref);
+  expect(view.invitation).toMatchObject({ can_respond: true, can_decline_without_reply: true });
+  expect(view.invitation).not.toHaveProperty('unavailable_reason');
+  const result = await respondToCalendarEvent(deps(), await request('declined'));
+  expect(result).toMatchObject({ removed: false, snapshot: { invitation: { response: 'declined' } } });
+  expect(vi.mocked(provider.rsvpEvent).mock.calls[0]?.[0]).not.toHaveProperty('send_reply');
 });

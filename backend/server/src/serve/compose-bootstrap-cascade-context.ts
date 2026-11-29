@@ -3,7 +3,6 @@ import type { AuditLogStore } from '@recued/storage';
 
 import type { AuditRetention } from '../audit-retention.js';
 import type { BootstrapHandlerDeps } from '../bootstrap-handler.js';
-import type { CollectionRegistry } from '../collections/registry.js';
 import {
   createEvictionCascade,
   DEFAULT_CASCADE_CONFIG,
@@ -45,6 +44,8 @@ export interface ComposeBootstrapCascadeContextOptions {
     | 'sharedBlobs'
     | 'annotationStoreRef'
   >;
+  /** Not read since D-403 (2026-11-27): the cascade reclaims no collection. Kept so the boot's
+   *  options, built across three files, need not change with it. */
   readonly collection: Pick<CollectionContext, 'collectionRegistry'>;
   readonly warn?: (message: string) => void;
 }
@@ -87,7 +88,6 @@ const composeCascade = (deps: {
   sharedStore: SharedStore | undefined;
   sharedBlobs: BlobStore | undefined;
   annotationStore: AnnotationStore | undefined;
-  collectionRegistry: CollectionRegistry;
   runtimeConfig: BaseContext['runtimeConfig'];
 }): EvictionCascade | undefined => {
   const {
@@ -101,7 +101,6 @@ const composeCascade = (deps: {
     sharedStore,
     sharedBlobs,
     annotationStore,
-    collectionRegistry,
     runtimeConfig,
   } = deps;
 
@@ -135,7 +134,6 @@ const composeCascade = (deps: {
       ? () => listAnnotationReferencedBlobHashes(db)
       : undefined,
     auditRetention,
-    collectionRegistry,
     config: () => resolveCascadeConfig(runtimeConfig),
     db,
   });
@@ -149,7 +147,6 @@ export const composeBootstrapCascadeContext = (
     serverVersion,
     storage,
     app,
-    collection,
     warn = (message) => console.warn(message),
   } = options;
 
@@ -164,7 +161,6 @@ export const composeBootstrapCascadeContext = (
     sharedStore: app.sharedStoreRef,
     sharedBlobs: app.sharedBlobs,
     annotationStore: app.annotationStoreRef,
-    collectionRegistry: collection.collectionRegistry,
     runtimeConfig: base.runtimeConfig,
   });
 
@@ -172,7 +168,11 @@ export const composeBootstrapCascadeContext = (
     ? {
         bootstrap: base.loadedConfig.bootstrap,
         state: app.serverState,
-        gates: storage.gateRegistry?.all() ?? [],
+        // ⛔ READ AT EACH STATUS, NOT ONCE HERE. Mail, calendar and file collections register their
+        // gates after this is composed, so a snapshot never showed a single copy in the read-out
+        // (Maintenance, the server pill, the heartbeat), nor let the crash-loop halt reach them.
+        // Found by D-403's live drive (2026-11-27), whose copies read held in Storage and absent here.
+        get gates() { return storage.gateRegistry?.all() ?? []; },
         version: serverVersion,
         auditLog: storage.auditLog,
         pressureState: storage.pressureState,

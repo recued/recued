@@ -25,6 +25,7 @@ import {
   BRIDGE_SCROLL_TO,
   isHorizontalScrollDirection,
   BRIDGE_FILE_MAX_BYTES,
+  BRIDGE_INSPECT_MAX_VALUE_CHARS,
   BRIDGE_TEXT_MAX_CHARS,
   BRIDGE_UPLOAD_MAX_FILES,
   BRIDGE_GENERATED_DOWNLOAD_KEY,
@@ -34,6 +35,9 @@ import {
   isPatternWithinGrantedOrigins,
   isBrowserClickRefusal,
   parseBridgeKey,
+  readBrowserClickPoint,
+  readBrowserClickModifiers,
+  readBrowserWheelGesture,
   readBrowserDragTarget,
   type BridgeAction,
   type BridgeActedOn,
@@ -60,7 +64,7 @@ import { clickPageElement, fillPageField, readNavigationGuard, readPageField, su
 import { pageChallenge } from './page-challenge.js';
 import { pressPageKey } from './page-keys.js';
 import { seekPageMedia } from './page-media.js';
-import { hoverPageElement } from './page-hover.js';
+import { wheelPageElement } from './page-hover.js';
 import { dragPageElement } from './page-drag.js';
 import { attachPageFile, BLOCKED_DOWNLOAD_MESSAGE, fetchFile, fileTooLarge, NO_FILE_ADDRESS, NOT_FILE_FIELD, pageFileAddress, type AttachedFile,
   type FetchedFile, type PageFileAddress, type UploadPart } from './page-files.js';
@@ -284,9 +288,16 @@ const fieldOutcome = (
   if (!outputs || typeof outputs !== 'object' || Array.isArray(outputs)) return unproven;
   const only = outputs as Record<string, unknown>;
   const keys = Object.keys(only);
+  const downloadOutput = (key: string) => capturesDownload
+    && (key === BRIDGE_GENERATED_DOWNLOAD_KEY || key === BRIDGE_GENERATED_DOWNLOADS_KEY);
   // Slice U — a key pressed, and whether Enter sent the form it was pressed in.
   if (action === 'press') {
-    return typeof only.pressed === 'string' && keys.every((key) => key === 'pressed' || (key === 'sent' && only.sent === true))
+    return typeof only.pressed === 'string' && keys.every(key =>
+      key === 'pressed' || key === 'sent' && only.sent === true
+      || key === 'selected_text' && typeof only.selected_text === 'string'
+        && only.selected_text.length > 0 && only.selected_text.length <= BRIDGE_INSPECT_MAX_VALUE_CHARS
+      || key === 'focused' && typeof only.focused === 'string' && only.focused.length > 0 && only.focused.length <= 201
+      || downloadOutput(key))
       ? { status: 'ok', outputs: only } : unproven;
   }
   if (action === 'seek_media') {
@@ -294,8 +305,7 @@ const fieldOutcome = (
       ? { status: 'ok', outputs: only } : unproven;
   }
   if (action === 'click' && capturesDownload) {
-    return only.clicked === true && keys.every(key => key === 'clicked'
-      || key === BRIDGE_GENERATED_DOWNLOAD_KEY || key === BRIDGE_GENERATED_DOWNLOADS_KEY)
+    return only.clicked === true && keys.every(key => key === 'clicked' || downloadOutput(key))
       ? { status: 'ok', outputs: only } : unproven;
   }
   if (keys.length !== 1) return unproven;
@@ -409,7 +419,7 @@ const runInDocument = async (
     if (api.onScriptTiming) {
       const phase: BridgeScriptTiming['phase'] = func === rebindPageRef ? 'rebind'
         : func === describePageElement ? 'describe'
-          : [clickPageElement, fillPageField, submitPageForm, pressPageKey, seekPageMedia, attachPageFile, hoverPageElement, dragPageElement].some(write => write === func) ? 'write'
+          : [clickPageElement, fillPageField, submitPageForm, pressPageKey, seekPageMedia, attachPageFile, wheelPageElement, dragPageElement].some(write => write === func) ? 'write'
             : [inspectPage, readPageField, readPageTable].some(read => read === func) ? 'read' : 'check';
       try {
         const pending = api.onScriptTiming({ phase, duration_ms: Math.max(0, performance.now() - begun), outcome });
@@ -586,6 +596,16 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       || !command.reviewed_document && !parsePageHandle(command.args.page))) {
       return errorOutcome('unknown', 'bridge: a double-click needs a document-bound click');
     }
+    const clickPoint = readBrowserClickPoint(command.args.click_point);
+    if (command.args.click_point !== undefined && (clickPoint === undefined || action !== 'click' || navigationGuard
+      || !command.reviewed_document && !parsePageHandle(command.args.page))) {
+      return errorOutcome('unknown', 'bridge: a click position needs a document-bound click and nonnegative x and y offsets');
+    }
+    const clickModifiers = readBrowserClickModifiers(command.args.click_modifiers);
+    if (command.args.click_modifiers !== undefined && (clickModifiers === undefined || action !== 'click' || navigationGuard
+      || !command.reviewed_document && !parsePageHandle(command.args.page))) {
+      return errorOutcome('unknown', 'bridge: modifiers need a document-bound click and distinct Control, Alt, Shift or Meta keys');
+    }
     const pastes = action === 'fill' && command.args.delivery === 'paste';
     if ((action === 'fill' || action === 'submit' || action === 'pick') && command.args.delivery !== undefined
       && (!pastes || command.reviewed_document || !parsePageHandle(command.args.page)
@@ -594,9 +614,11 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       return errorOutcome('unknown', 'bridge: paste needs nonempty text within the size limit and a document-bound target');
     }
     const downloadWait = command.args.download_wait_ms;
-    const capturesDownload = action === 'click' && command.expects_output_keys.includes(BRIDGE_GENERATED_DOWNLOAD_KEY);
+    const press = action === 'press' ? parseBridgeKey(command.args.key) : null;
+    const capturesDownload = (action === 'click' || press?.key === 'Enter' || press?.key === ' ')
+      && command.expects_output_keys.includes(BRIDGE_GENERATED_DOWNLOAD_KEY);
     const capturesDownloadSet = capturesDownload && command.expects_output_keys.includes(BRIDGE_GENERATED_DOWNLOADS_KEY);
-    if (downloadWait !== undefined && (!capturesDownload || !parsePageHandle(command.args.page)
+    if (downloadWait !== undefined && (action !== 'click' || !capturesDownload || !parsePageHandle(command.args.page)
       || typeof downloadWait !== 'number' || !Number.isFinite(downloadWait) || downloadWait <= 0
       || downloadWait > BRIDGE_WATCH_MAX_MS || navigationGuard || command.reviewed_document)) {
       return errorOutcome('unknown', 'bridge: a download wait needs a document-bound click with download capture enabled');
@@ -684,10 +706,12 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
     }
     // D-335 slice X — pointing at an element, for a menu that opens under the pointer: read as a write
     // by ref is (the element first, then the pointer, at the address just read), and changing nothing.
-    if (action === 'hover') {
+    if (action === 'hover' || action === 'wheel') {
+      const wheel = action === 'wheel' ? readBrowserWheelGesture(command.args.direction, command.args.pixels) : undefined;
+      if (action === 'wheel' && !wheel) return errorOutcome('unknown', 'bridge: give a wheel direction and a valid pixel distance');
       const request = readElementRequest(command.args);
       if ('error' in request) return errorOutcome('unknown', `bridge: ${request.error}`);
-      if (!request.page) return errorOutcome('unknown', 'bridge: hover needs the page the element is on');
+      if (!request.page) return errorOutcome('unknown', `bridge: ${action} needs the page the element is on`);
       if (!api.executeInDocument) return errorOutcome('unknown', 'bridge: this browser cannot act on a page by ref');
       const document = request.page;
       const refused = await pageRefusal(document.tab_id, blocked);
@@ -704,14 +728,25 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       if (listedHere) return listedHere;
       if (cancel.signalled) return cancelled();
       const url = found.outputs!.url as string;
-      const ran = await byRef(api, document, request.scope.ref, true, cancel, () => runInDocument(api, document, hoverPageElement,
-        [request.scope.selector ?? '', url, request.scope.ref ?? null]));
-      if (!ran || ran.document_id !== document.document_id) return errorOutcome('selector_not_found', PAGE_GONE);
-      const answer = ran.result as { hovered?: unknown; blocked?: unknown; missing?: unknown; stale?: unknown } | null;
+      const scope = [request.scope.selector ?? '', url, request.scope.ref ?? null];
+      const ran = await byRef(api, document, request.scope.ref, true, cancel, () => wheel
+        ? runInDocument(api, document, wheelPageElement, [...scope, wheel])
+        : runInDocument(api, document, clickPageElement, [...scope, ...Array(10).fill(null), true]));
+      if (!ran || ran.document_id !== document.document_id) return wheel ? uncertain() : errorOutcome('selector_not_found', PAGE_GONE);
+      const answer = ran.result as Record<string, unknown> | null;
       if (answer?.stale === true) return errorOutcome('selector_not_found', PAGE_CHANGED);
       if (answer?.missing === true) return selectorMissing(request.scope.ref ?? request.scope.selector!);
-      if (answer?.hovered !== true) return errorOutcome('tab_navigation_blocked', 'The page moved before the pointer reached it.');
-      return { status: 'ok', outputs: { hovered: true, page: formatPageHandle(document), url, title: found.outputs!.title } };
+      const place = { page: formatPageHandle(document), url, title: found.outputs!.title };
+      if (wheel) {
+        if (answer?.not_hit === true) return errorOutcome('selector_not_found', 'The wheel target is outside the visible viewport or covered.');
+        if (answer?.blocked === true) return errorOutcome('tab_navigation_blocked', 'The page moved before the wheel gesture.');
+        if (answer?.wheel_dispatched !== true || typeof answer.wheel_prevented !== 'boolean') return uncertain();
+        return { status: 'ok', outputs: { wheel_dispatched: true, wheel_prevented: answer.wheel_prevented, ...place } };
+      }
+      if ((answer?.outputs as { hovered?: unknown } | undefined)?.hovered !== true) {
+        return errorOutcome('tab_navigation_blocked', 'The page moved before the pointer reached it.');
+      }
+      return { status: 'ok', outputs: { hovered: true, ...place } };
     }
 
     if (action === 'drag') {
@@ -1023,7 +1058,6 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       if (action === 'seek_media' && (typeof atSeconds !== 'number' || !Number.isFinite(atSeconds) || atSeconds < 0)) {
         return errorOutcome('value_not_applied', 'Seek needs a finite, nonnegative media timestamp.');
       }
-      const press = action === 'press' ? parseBridgeKey(command.args.key) : null;
       if (action === 'press' && press === null) {
         return errorOutcome('unknown', 'bridge: key is not one the Bridge presses: a named key such as Enter or Escape, a letter, a digit, '
           + 'or one of those after Control, Meta, Alt or Shift and a +');
@@ -1065,6 +1099,8 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
         { pattern: command.target_domain_pattern, blockedMessage: 'The owner client cannot be automated.' });
       if (found.status !== 'ok') return found;
       const stable = keeps ? { acted_on: actedOn(found.outputs!) } : {};
+      const reportFocus = press?.key === 'Tab' && command.expects_output_keys.includes('focused');
+      const reportSelection = command.expects_output_keys.includes('selected_text');
       // Slice R — a handle can name a frame, whose site is its own: nothing is typed or clicked in a
       // document on a listed site.
       const listedHere = siteRefusal(String(found.outputs!.url), blocked);
@@ -1132,17 +1168,22 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       }
       const clickWait = Math.max(0, Math.min(BRIDGE_CLICK_WAIT_MS, clickBudget - 15_000));
       if (cancel.signalled) return cancelled();
-      const ran = await byRef(api, document, navigationGuard ? undefined : request.scope.ref, true, cancel, () => action === 'click'
+      const ran = await byRef(api, document, navigationGuard || clickPoint || clickModifiers ? undefined : request.scope.ref, true, cancel, () => action === 'click'
         ? runInDocument(api, document, clickPageElement, [selector, url, request.scope.ref ?? null, clickWait,
-          ...(clickCount === 2 ? [null, rowTexts, rowCard, capturesDownload ? BRIDGE_FILE_MAX_BYTES : null,
-            downloadWait ?? null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null, clickCount]
+          ...(clickCount === 2 || clickPoint || clickModifiers ? [null, rowTexts, rowCard, capturesDownload ? BRIDGE_FILE_MAX_BYTES : null,
+            downloadWait ?? null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null, clickCount ?? null,
+            ...(clickModifiers ? [clickPoint ?? null, clickModifiers] : clickPoint ? [clickPoint] : [])]
             : capturesDownload ? [navigationGuard?.after_url ?? null, rowTexts, rowCard, BRIDGE_FILE_MAX_BYTES,
             ...(downloadWait !== undefined || capturesDownloadSet ? [downloadWait ?? null] : []),
             ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])]
             : [...(navigationGuard ? [navigationGuard.after_url] : rowTexts !== null ? [null] : []),
               ...(rowTexts !== null ? [rowTexts, rowCard] : [])])])
         : action === 'press'
-          ? runInDocument(api, document, pressPageKey, [selector, url, request.scope.ref ?? null, press])
+          ? runInDocument(api, document, pressPageKey, [selector, url, request.scope.ref ?? null, press,
+            ...(reportSelection || reportFocus
+              ? [capturesDownload ? BRIDGE_FILE_MAX_BYTES : null, capturesDownloadSet ? BRIDGE_UPLOAD_MAX_FILES : null,
+                reportSelection ? BRIDGE_INSPECT_MAX_VALUE_CHARS : null, ...(reportFocus ? [true] : [])]
+              : capturesDownload ? [BRIDGE_FILE_MAX_BYTES, ...(capturesDownloadSet ? [BRIDGE_UPLOAD_MAX_FILES] : [])] : [])])
         : action === 'submit' && !typesFirst
           ? runInDocument(api, document, submitPageForm, [selector, url, request.scope.ref ?? null])
           // Typing, and typing then sending in the same script (slice J).
@@ -1214,7 +1255,9 @@ export const buildActionExecutor = (api: BridgeBrowserApi): BridgeActionExecutor
       // Only what the server asked for: an older one refuses a key it does not know. Why the form
       // was not sent says more than anything the watch saw.
       const wanted = Object.fromEntries(Object.entries(after).filter(([key]) => command.expects_output_keys.includes(key)));
-      return { ...done, outputs: { ...done.outputs, ...wanted, ...sent } };
+      const outputs: Record<string, unknown> = { ...done.outputs, ...wanted, ...sent };
+      if (wanted.moved === true) delete outputs.focused;
+      return { ...done, outputs };
     }
 
     // D-335 slice L — types into a field that suggests as you type, then picks the suggestion whose

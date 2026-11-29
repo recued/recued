@@ -185,6 +185,7 @@ export interface UploadCreateRpcRequest {
   readonly declared_size: number;
   readonly mime_reported: string;
   readonly fingerprint?: string | null;
+  readonly file_update?: import('./file-lifecycle.js').FileVersionUpdateTarget;
 }
 
 export type UploadCreateRpcResponse =
@@ -196,8 +197,10 @@ export type UploadCreateRpcResponse =
         | 'size_cap_exceeded'
         | 'too_many_sessions'
         | 'pending_bytes_exceeded'
-        // M5 S3 — live free disk can't fit the declared upload plus headroom
-        // (archive restore's statfs pre-flight; other consumers never emit it).
+        // The live free disk can't fit the declared upload: M5 S3's archive
+        // restore (statfs pre-flight, the upload plus headroom), and since D-403
+        // the webclient's own uploads, which may take only the room the disk has
+        // above Recued's floor, and none once it is at the floor.
         | 'insufficient_disk'
         | 'rejected';
       readonly detail?: string;

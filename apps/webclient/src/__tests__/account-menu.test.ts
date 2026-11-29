@@ -73,6 +73,7 @@ import {
   SERVER_SWITCHER_RENAME_FORM_ATTR,
 } from '../shell/server-switcher.js';
 import { SERVER_CONTROL_POPOVER_ATTR } from '../shell/server-pill-host.js';
+import { STOPPED_MAC_SERVER_STEP } from '../boot/stopped-mac-server.js';
 
 interface FakeEvent {
   type: string;
@@ -2633,12 +2634,16 @@ describe('the outage explainer', () => {
   it('carries steps that do not send the owner somewhere the outage blocks', () => {
     const { host } = setup({ unreachable: true });
     const steps = findByAttr(host, ACCOUNT_MENU_RECOVERY_STEPS_ATTR)!;
-    expect(steps.children).toHaveLength(2);
+    expect(steps.children).toHaveLength(3);
     const text = steps.children.map((c) => c.textContent).join(' ');
     expect(text).toContain('this device is online');
     expect(text).toContain('server is switched on');
     // The retired third step. Settings cannot load without the server.
     expect(text).not.toContain('Server settings');
+    // Temporary: a Mac server a restart stopped, and the way back from its own terminal.
+    expect(steps.children[2]?.textContent).toBe(STOPPED_MAC_SERVER_STEP);
+    expect(STOPPED_MAC_SERVER_STEP).toContain('before 26.11.22');
+    expect(STOPPED_MAC_SERVER_STEP).toContain('run recued update apply, then recued start');
   });
 
   it('open() lets the offline banner bring the owner straight here', () => {

@@ -75,6 +75,10 @@ export interface ProviderEventPayload {
    *  an `updated` event — a reschedule tracker would otherwise count every
    *  event once. */
   correction?: true;
+  /** A create's asked-for UID that the calendar did not keep: Recued's copy
+   *  keeps it from now on (`CalendarUpsertInput.kept_ical_uid`). Set by the
+   *  create op only. */
+  kept_ical_uid?: string;
 }
 
 /** CalDAV: the complete set of rows one calendar object resource makes in a
@@ -209,6 +213,10 @@ export interface ProviderEventEditContext {
   edit_notice?: string;
   notify_attendees?: boolean;
   notification_supported?: boolean;
+  /** This invitation can be declined without telling its organizer (`RsvpEventInput.send_reply: false`), even where
+   *  `notification_supported` is false: Google's copy of an invitation from outside Google. Outlook's rule is the
+   *  invitation handler's own. */
+  decline_without_reply?: boolean;
 }
 
 export interface UpdateEventInput {
@@ -248,6 +256,11 @@ export interface RsvpEventInput {
   source_id: string;
   response: 'accepted' | 'declined' | 'tentative';
   comment?: string;
+  /** `false`: decline without telling the organizer (Graph `sendResponse:
+   *  false`; Google deletes its copy of an invitation from outside Google with
+   *  `sendUpdates=none`). Only a provider whose invitations advertise
+   *  `can_decline_without_reply` is ever asked. */
+  send_reply?: false;
   /** Email of the signed-in user, used to locate the self-attendee
    *  entry. gcal + caldav need this; graph's `/me/events/{id}/accept`
    *  endpoint infers self from the token and ignores it. */
@@ -329,6 +342,8 @@ export interface CalendarProvider {
   readInvitation?(calendar_id: string, source_id: string): Promise<{
     payload: ProviderEventPayload;
     notification_supported: boolean;
+    /** As `ProviderEventEditContext.decline_without_reply`. */
+    decline_without_reply?: boolean;
   }>;
 }
 

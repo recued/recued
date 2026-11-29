@@ -1,5 +1,6 @@
 import { ensureWorkBodyLinkSchema, registerWorkBodyLinkFunction, workBodyLinkOwners, type WorkBodyLinkQuery } from './work-entity-body-links.js';
 import { NoteEditConflictError, noteEditRevision } from '../note-edit-revision.js';
+import { createTaskRepeatStore, ensureTaskRepeatSchema, type TaskRepeatStore } from './task-repeats.js';
 /** D-145 PA1 — Canonical work entity storage (`task` / `note` /
  *  `commitment` / `project`) + Source registry + note access ledger.
  *
@@ -29,7 +30,7 @@ import {
   type FtsWordCheck,
 } from '@recued/fts';
 import type Database from 'better-sqlite3';
-import type { AssetWriterDeliveryOutcome } from '@recued/contracts';
+import type { AssetWriterDeliveryOutcome, TaskRepeatOptions } from '@recued/contracts';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJsonString, canonicalRecipeDefinition } from '@recued/recipes';
 import { readAssetTypeSearchTerms } from '../asset-search-terms.js';
@@ -303,6 +304,7 @@ const registerWorkEntitySqlFunctions = (db: Database.Database): void => {
 };
 
 export const ensureWorkEntitySchema = (db: Database.Database): void => {
+  ensureTaskRepeatSchema(db);
   registerWorkEntitySqlFunctions(db);
   // Foreign-key enforcement matches existing stores' assumption.
   db.exec(`
@@ -319,6 +321,12 @@ export const ensureWorkEntitySchema = (db: Database.Database): void => {
     );
     CREATE INDEX IF NOT EXISTS idx_source_registry_kind
       ON ${SOURCE_REGISTRY_TABLE} (top_tier_kind);
+    CREATE TABLE IF NOT EXISTS project_copy_receipts (
+      request_id TEXT PRIMARY KEY,
+      request_hash TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      task_count INTEGER NOT NULL
+    );
   `);
 
   // D-145 PA11 — Settings → Work Entities user toggle. `enabled`
@@ -1245,6 +1253,7 @@ export interface TaskWriteInput extends WorkEntitySourceIdentityInput {
   progress?: number;
   created_at?: number;
   updated_at?: number;
+  repeat?: TaskRepeatOptions;
 }
 
 export interface NoteWriteInput extends WorkEntitySourceIdentityInput {
@@ -1418,10 +1427,11 @@ type NormalizedListQuery = Omit<Required<WorkEntityListQuery>, 'task_filter' | '
   time_zone: string | undefined;
 };
 const normalizeListQuery = (q?: WorkEntityListQuery, searchLimit = 200): NormalizedListQuery => {
+  const pausedRepeats = q?.task_filter?.completion === 'paused_repeats';
   const sync_states =
     q?.sync_states && q.sync_states.length > 0
       ? q.sync_states
-      : (['live', 'stale_unreachable'] as const);
+      : pausedRepeats ? (['live', 'tombstoned'] as const) : (['live', 'stale_unreachable'] as const);
   for (const s of sync_states) {
     if (!SYNC_STATE_SET.has(s)) {
       throw new WorkEntityValidationError(`unknown sync_state '${s}'`, 'sync_states');
@@ -1464,7 +1474,7 @@ const normalizeListQuery = (q?: WorkEntityListQuery, searchLimit = 200): Normali
   return {
     sync_states,
     source_id: q?.source_id ?? '',
-    include_deleted: q?.include_deleted ?? false,
+    include_deleted: q?.include_deleted ?? pausedRepeats,
     parent_project_id: q?.parent_project_id ?? '',
     related_project_id: q?.related_project_id ?? '',
     blocks_project_id: q?.blocks_project_id ?? '',
@@ -1588,7 +1598,9 @@ const buildListWhere = (
   if (q.task_filter !== null) {
     if (!taskFilters) throw new WorkEntityValidationError('task_filter requires tasks', 'task_filter');
     const { completion, due } = q.task_filter;
-    if (completion !== 'all') {
+    if (completion === 'paused_repeats') {
+      clauses.push('id IN (SELECT head_task_id FROM task_repeat_series WHERE paused = 1)');
+    } else if (completion !== 'all') {
       clauses.push('done = ?');
       params.push(completion === 'completed' ? 1 : 0);
     }
@@ -1598,10 +1610,10 @@ const buildListWhere = (
     // is an instant and is compared as one, exactly as before. (Live drive:
     // "due Monday" was listed overdue on Sunday evening in Pacific time.)
     const DAY = 'due_at % 86400000 = 0';
-    if (due.kind === 'overdue') {
+    if (completion !== 'paused_repeats' && due.kind === 'overdue') {
       clauses.push(`done = 0 AND ((${DAY} AND due_at < ?) OR (NOT ${DAY} AND due_at < ?))`);
       params.push(localDayAsDateOnly(due.before, q.time_zone), due.before);
-    } else if (due.kind === 'range') {
+    } else if (completion !== 'paused_repeats' && due.kind === 'range') {
       clauses.push(
         `((${DAY} AND due_at >= ? AND due_at < ?) OR (NOT ${DAY} AND due_at >= ? AND due_at < ?))`,
       );
@@ -2546,6 +2558,7 @@ export interface WorkEntityStore {
   // ── tasks ──────────────────────────────────────────────────────
   listBodyLinkOwners(query: WorkBodyLinkQuery): Array<{ kind: 'task' | 'note'; id: string }>;
   writeTask(input: TaskWriteInput, now?: number): Task;
+  taskRepeats: TaskRepeatStore;
   /** Atomic create-if-absent for a caller-derived stable local task id. The
    * existing row is returned unchanged; callers verify their idempotency
    * marker before treating it as the same logical task. */
@@ -2681,6 +2694,13 @@ export interface WorkEntityStore {
   countByKind(kind: WorkEntityKind, query?: WorkEntityListQuery): number;
   /** Synchronous local reads sharing one SQLite snapshot; never call a provider. */
   readSnapshot<T>(read: () => T): T;
+  writeProjectCopy(requestId: string, requestHash: string, prepare: (projectId: string) => {
+    project: ProjectWriteInput;
+    tasks: TaskWriteInput[];
+  }, now?: number): {
+    result: { project_id: string; task_count: number };
+    created?: { project: Project; tasks: Task[] };
+  };
   /** Generic by-kind list across all Sources (or one when
    *  `query.source_id` is set). Returns rows tagged with `_kind`. */
   listByKind(kind: WorkEntityKind, query?: WorkEntityListQuery): WorkEntity[];
@@ -3718,7 +3738,7 @@ export const createWorkEntityStore = (
     db.prepare('SELECT * FROM asset_retirement_job ORDER BY created_at,asset_id').all() as ReturnType<WorkEntityStore['pendingAssetRetirements']>;
   const acknowledgeAssetRetirement: WorkEntityStore['acknowledgeAssetRetirement'] = id => { db.prepare('DELETE FROM asset_retirement_job WHERE asset_id=?').run(id); };
 
-  const writeTask: WorkEntityStore['writeTask'] = (input, now = Date.now()) => {
+  const writeTaskRow: WorkEntityStore['writeTask'] = (input, now = Date.now()) => {
     validateTaskInput(input);
     const id = input.id ?? newId();
     const created_at = input.created_at ?? now;
@@ -3946,6 +3966,10 @@ export const createWorkEntityStore = (
     ftsDeleteRecord(db, WORK_ENTITY_FTS_TABLE, workEntityFtsKey('task', id));
     return result.changes > 0;
   };
+
+  const taskRepeats = createTaskRepeatStore(db, { read: readTask, write: writeTaskRow, remove: deleteTask });
+  const writeTask: WorkEntityStore['writeTask'] = (input, now = Date.now()) =>
+    input.repeat === undefined ? taskRepeats.writeOccurrence(input, now) : taskRepeats.write(input, now);
 
   const countTasks: WorkEntityStore['countTasks'] = (q) => {
     const norm = normalizeListQuery(q, 2000);
@@ -5021,6 +5045,24 @@ export const createWorkEntityStore = (
     return apply.immediate();
   };
 
+  const writeProjectCopy: WorkEntityStore['writeProjectCopy'] = (requestId, requestHash, prepare, now = Date.now()) =>
+    db.transaction(() => {
+      const receipt = db.prepare('SELECT request_hash,project_id,task_count FROM project_copy_receipts WHERE request_id=?')
+        .get(requestId) as { request_hash: string; project_id: string; task_count: number } | undefined;
+      if (receipt) {
+        if (receipt.request_hash !== requestHash) throw new WorkEntityValidationError('This project copy request was already used.');
+        return { result: { project_id: receipt.project_id, task_count: receipt.task_count } };
+      }
+      const projectId = newId();
+      const plan = prepare(projectId);
+      const project = writeProject({ ...plan.project, id: projectId }, now);
+      const tasks = plan.tasks.map(input => writeTask(input, now));
+      const result = { project_id: project.id, task_count: tasks.length };
+      db.prepare('INSERT INTO project_copy_receipts VALUES (?,?,?,?)')
+        .run(requestId, requestHash, project.id, tasks.length);
+      return { result, created: { project, tasks } };
+    }).immediate();
+
   const ensureBooking: WorkEntityStore['ensureBooking'] = (input, now = Date.now()) => {
     validateBookingInput(input);
     if (input.id.length === 0) throw new WorkEntityValidationError('id is required', 'id');
@@ -5035,6 +5077,7 @@ export const createWorkEntityStore = (
     listBodyLinkOwners: query => workBodyLinkOwners(db, query),
     summarizeContactRelationships,
     writeTask,
+    taskRepeats,
     ensureTask,
     readTask,
     listTasks,
@@ -5091,6 +5134,7 @@ export const createWorkEntityStore = (
     readBySourceIdentity,
     countByKind,
     readSnapshot: read => db.transaction(read).deferred(),
+    writeProjectCopy,
     listByKind,
     listRecordIdentitiesForSource,
     searchIdsByText,

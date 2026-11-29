@@ -1364,8 +1364,12 @@ describe('D-403 — a kind\'s rows older than a date, for the owner\'s purge', (
     create('a', T0); create('b', T0 + DAY); create('c', T0 + 40 * DAY);
     tick = T0 + 41 * DAY;
     const ages = store.ownerKindAges(T0 + 10 * DAY);
-    expect(ages).toEqual([{ owner: OWNER, kind: 'job', rows: 3, payload_bytes: store.getNamespace(OWNER)!.quota.payload_bytes,
-      oldest_updated_at: T0, added_since: 1 }]);
+    // D-403 slice 6 — and what those rows added, which names the kind that grew most.
+    const total = store.getNamespace(OWNER)!.quota.payload_bytes;
+    const added = total - store.ownerCountOlderThan(OWNER, 'job', T0 + 10 * DAY).payload_bytes;
+    expect(added).toBeGreaterThan(0);
+    expect(ages).toEqual([{ owner: OWNER, kind: 'job', rows: 3, payload_bytes: total,
+      oldest_updated_at: T0, added_since: 1, added_bytes_since: added }]);
   });
 
   it('deletes only the rows last saved before the cutoff, as an owner delete that wakes no recipe', () => {

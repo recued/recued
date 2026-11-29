@@ -159,17 +159,32 @@ export const parseInspectHtml = (html: string, preserveStructure = false): Outli
   return root;
 };
 
-const selectedTextOf = (field: OutlineElement): string | undefined => {
-  const text = field.attrs['data-recued-selected-text'];
-  return (field.tag === 'input' || field.tag === 'textarea') && typeof text === 'string' && text !== '' ? text : undefined;
+const selectedTextOf = (element: OutlineElement): string | undefined => {
+  const text = element.attrs['data-recued-selected-text'];
+  return typeof text === 'string' && text !== '' ? text : undefined;
 };
 
-/** The exact selection when a read scoped to the field itself. */
+const selectedFilesOf = (field: OutlineElement): { count: number; names: string[] } | undefined => {
+  const count = field.attrs['data-recued-file-count'];
+  const names = field.attrs['data-recued-file-names'];
+  if (typeof count !== 'string' || !/^\d+$/.test(count) || typeof names !== 'string') return undefined;
+  try {
+    const list: unknown = JSON.parse(names);
+    const total = Number(count);
+    if (Number.isSafeInteger(total) && Array.isArray(list)
+      && list.length <= total && list.every(name => typeof name === 'string')) return { count: total, names: list };
+  } catch {
+    // Older or incomplete captures have no file selection evidence.
+  }
+  return undefined;
+};
+
+/** The exact field or document selection attached to the captured root. */
 export const scopedSelectedText = (html: string): string | undefined => {
   if (!html.includes(' data-recued-selected-text=')) return undefined;
   const { children } = parseInspectHtml(html);
-  const field = children.length === 1 ? children[0] : undefined;
-  return field?.kind === 'element' ? selectedTextOf(field) : undefined;
+  const root = children.length === 1 ? children[0] : undefined;
+  return root?.kind === 'element' ? selectedTextOf(root) : undefined;
 };
 
 /** The elements that start a line of their own. Anything else (a `span`, a custom element) is
@@ -210,8 +225,14 @@ const currentMarker = (element: OutlineElement): string => {
   return CURRENT_KINDS.has(current) ? `[current ${current}]` : '[current]';
 };
 
-export const capturedAriaLabel = (element: OutlineElement): string | undefined =>
-  attr(element, 'data-recued-labelledby-name') ?? attr(element, 'aria-label');
+export const capturedAriaLabel = (element: OutlineElement): string | undefined => {
+  const label = attr(element, 'data-recued-labelledby-name') ?? attr(element, 'aria-label');
+  return label?.trim() ? label : attr(element, 'data-recued-accessible-name') ?? label;
+};
+
+export const capturedButtonCaption = (element: OutlineElement): string | undefined =>
+  element.tag === 'input' && /^(?:reset|submit)$/i.test(attr(element, 'type') ?? '')
+    ? attr(element, 'data-recued-button-caption') : undefined;
 
 const capturedHref = (element: OutlineElement): string | undefined => {
   const resolved = element.attrs['data-recued-resolved-href'];
@@ -257,10 +278,12 @@ export const isOfCardKind = (element: OutlineElement, kind: string): boolean => 
  *  its own, so "First appeared" arrives as `First<span></span>appeared`. */
 type Piece =
   /** `whole`: the text in full where `text` shortens it. `plain` can omit outline annotations. */
-  | { text: string; ref?: undefined; gap?: true; whole?: string; plain?: string }
+  | { text: string; ref?: undefined; gap?: true; whole?: string; plain?: string; verbatim?: true; struck?: true }
   /** `whole`: the label with every picture's description in full. `plain`: what the page's text
    *  shows of it (slice Q): a link's words, and nothing for a field, a button or another control. */
-  | { text: string; ref: string; anchor?: string; whole?: string; plain?: string; help?: string; interactionNote?: string;
+  | { text: string; ref: string; anchor?: string; destination?: OutlineElement; sectionLink?: true;
+      whole?: string; plain?: string; help?: string; interactionNote?: string;
+      keepLabelWhitespace?: true;
       /** Display annotations do not consume the page-content clipping budget. */
       typeLabel?: string; limits?: string;
       suggestions?: { choices: string[]; partial: boolean } };
@@ -289,6 +312,28 @@ const joinTexts = (texts: string[]): string => texts.reduce((all, next) =>
 const textInside = (node: OutlineNode): string => node.kind === 'text' ? node.text
   : renderedTextOf(node) ?? (node.tag === 'img' ? (attr(node, 'alt') ?? '') : joinTexts(node.children.map(textInside)));
 const words = (text: string) => squash(text).trim();
+const rubyPlacement = (element: OutlineElement) => {
+  if (element.tag !== 'rt' || element.children.length === 0) return undefined;
+  const position = attr(element, 'data-recued-ruby-position');
+  return position === 'above' || position === 'below' ? position : undefined;
+};
+
+/** Keep line breaks already present in the cleaned editor, including soft breaks. */
+const editorContents = (node: OutlineNode): string => {
+  if (node.kind === 'text') return node.text;
+  if (node.tag === 'br') return '\n';
+  const displayed = renderedTextOf(node);
+  if (displayed !== undefined) return displayed;
+  const parts: string[] = [];
+  let previousBlock = false;
+  for (const child of node.children) {
+    const block = child.kind === 'element' && BLOCK.has(child.tag);
+    if (parts.length && (previousBlock || block)) parts.push('\n');
+    parts.push(editorContents(child));
+    previousBlock = block;
+  }
+  return joinTexts(parts);
+};
 
 const nativeSuggestions = (element: OutlineElement): { choices: string[]; partial: boolean } | undefined => {
   const captured = element.attrs['data-recued-suggestions'];
@@ -306,12 +351,14 @@ const nativeSuggestions = (element: OutlineElement): { choices: string[]; partia
 };
 
 const svgLinkRef = (node: OutlineElement): boolean => node.tag === 'a' && attr(node, 'ref') !== undefined;
+const defaultDisclosure = (node: OutlineElement): boolean => node.tag === 'details' && attr(node, 'ref') !== undefined
+  && ['true', 'false'].includes(attr(node, 'data-recued-summary-expanded') ?? '');
 
-/** Visible SVG labels, with one line per group of adjacent labels. */
-const svgLabelLines = (svg: OutlineElement): string[] => {
+/** Visible SVG labels in adjacent groups, with embedded HTML at its position in the diagram. */
+const svgLabelsAndContent = (svg: OutlineElement): Array<string | OutlineElement> => {
   const text = (node: OutlineNode): string => node.kind === 'text' ? node.text
     : svgLinkRef(node) ? '' : node.children.map(text).join('');
-  const lines: string[] = [];
+  const lines: Array<string | OutlineElement> = [];
   const visit = (group: OutlineElement) => {
     let labels: string[] = [];
     const flush = () => {
@@ -323,6 +370,13 @@ const svgLabelLines = (svg: OutlineElement): string[] => {
       if (child.tag === 'text') {
         const label = words(text(child));
         if (label) labels.push(label);
+      } else if (child.tag === 'use') {
+        flush();
+        const label = renderedTextOf(child);
+        if (label) lines.push(...label.split('\n'));
+      } else if (child.tag === 'foreignobject') {
+        flush();
+        lines.push(child);
       } else if (['svg', 'g', 'switch', 'a'].includes(child.tag)) {
         flush();
         visit(child);
@@ -361,6 +415,17 @@ export interface OutlineLine {
   block: string | undefined;
   /** Inside the page's main content (its `main`, or its one `article`), or the page has none. */
   main: boolean;
+  /** Server-rendered destination hints in this line's abbreviated outline. */
+  references?: OutlineReference[];
+}
+
+type OutlineDestination = { kind: 'section'; from: number; to?: undefined; caption?: string; readLink?: string }
+  | ({ kind: 'target' | 'dialog' | 'cover' } & BrowserReadRange);
+
+interface OutlineReference {
+  offset: number;
+  length: number;
+  destination: OutlineDestination;
 }
 
 /** D-335 slice Y — one thing a person can act on, as the outline names it: its ref, its kind
@@ -411,13 +476,24 @@ export interface PageOutline {
   /** Slice Y — every control the outline names, in page order. */
   controls: OutlineControl[];
   /** Slice AL — each id a heading carries (on it, or on a part of it), by the line it starts: what a
-   *  `find` of `#Work` reads the section of, as the contents name it `(e13 #Work, line 104)`. */
+   *  `find` of `#Work` reads the section of, as the contents name it `[section, read(find: "#Work")]`. */
   headings: Map<string, number>;
 }
 
 /** The roles of a control: text a person types into or a choice they make, not words of the page. */
 const CONTROL_ROLES = new Set(['button', 'checkbox', 'radio', 'switch', 'slider', 'spinbutton', 'textbox', 'searchbox',
   'combobox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'tab']);
+
+/** Where keyboard focus is, noted after the element that has it (`data-recued-keyboard-owner`,
+ *  `data-recued-focused`): what a `press` without a ref would reach. */
+const KEYBOARD_FOCUS_OWNER_NOTE = ' [keyboard focus owner. Use this ref for press]';
+const KEYBOARD_FOCUS_NOTE = ' [keyboard focus for press]';
+/** A line as the kept read matches it against another read: without where keyboard focus is. Focus
+ *  moving is not the page changing. A click focuses the control it clicked, so a match that read the
+ *  note answered every click with a change, its line new and gone at once (slice T, 2026-11-28). The
+ *  kept read still notes where focus is now. */
+const withoutFocusNotes = (text: string): string =>
+  text.replaceAll(KEYBOARD_FOCUS_OWNER_NOTE, '').replaceAll(KEYBOARD_FOCUS_NOTE, '');
 
 /** The outline of a read. `nextBlock` numbers the cut lines, so a page read again never reuses a
  *  number that named another line. `firstLine` is the number the first line gets among the page's
@@ -429,7 +505,32 @@ export const outlinePage = (html: string,
   let counter = 0;
   const nextBlock = options.nextBlock ?? (() => `b${String(++counter)}`);
   const root = parseInspectHtml(html);
+  const scrollAreaOf = (element: OutlineElement): string => {
+    const axis = attr(element, 'data-recued-scroll-area');
+    return axis === 'both' ? 'scroll area'
+      : axis === 'vertical' || axis === 'horizontal' ? `${axis} scroll area` : '';
+  };
+  const focusNoteOf = (element: OutlineElement): string =>
+    element.attrs['data-recued-keyboard-owner'] === true ? KEYBOARD_FOCUS_OWNER_NOTE
+      : element.attrs['data-recued-focused'] === true ? KEYBOARD_FOCUS_NOTE : '';
   const scopedTarget = options.region && root.children.length === 1 ? root.children[0] : undefined;
+  const literalScope = scopedTarget?.kind === 'element' && (scopedTarget.tag === 'textarea'
+    || Object.hasOwn(scopedTarget.attrs, 'contenteditable') && attr(scopedTarget, 'contenteditable') !== 'false'
+    || scopedTarget.tag === 'input' && attr(scopedTarget, 'type')?.toLowerCase() === 'file');
+  const verbatimNodes = new WeakSet<OutlineNode>();
+  if (html.includes(' data-recued-white-space=')) {
+    const visit = (node: OutlineNode, inherited: boolean) => {
+      const mode = node.kind === 'element' ? attr(node, 'data-recued-white-space') : undefined;
+      const preserve = mode !== undefined ? mode !== 'collapse'
+        : node.kind === 'element' && node.tag === 'pre' || inherited;
+      if (preserve) verbatimNodes.add(node);
+      if (node.kind === 'element') {
+        const childInherits = preserve && !['iframe', 'frame', 'object'].includes(node.tag);
+        for (const child of node.children) visit(child, childInherits);
+      }
+    };
+    visit(root, false);
+  }
   const page = (() => {
     try {
       const url = new URL(options.url ?? '');
@@ -444,7 +545,7 @@ export const outlinePage = (html: string,
     if (href === undefined) return undefined;
     if (/^#[^\s#]+$/.test(href)) return href;
     try {
-      const url = new URL(href);
+      const url = new URL(href, page);
       const fragment = url.hash;
       url.hash = '';
       return page !== undefined && url.href === page && /^#[^\s#]+$/.test(fragment) ? fragment : undefined;
@@ -460,9 +561,10 @@ export const outlinePage = (html: string,
   // reads them beside it (`<label>Email <input></label>`): for a step naming it by its text.
   const labelAround = new WeakMap<OutlineElement, string>();
   const labelledField = (node: OutlineElement): boolean => ['input', 'select', 'textarea'].includes(node.tag)
-    || node.tag === 'meter' && attr(node, 'value') !== undefined;
+    || node.tag === 'meter' && attr(node, 'value') !== undefined
+    || node.tag === 'progress' && attr(node, 'max') !== undefined;
   const labelWords = (node: OutlineNode): string => node.kind === 'text' ? node.text
-    : FIELD_TAGS.has(node.tag) || node.tag === 'meter' ? '' : joinTexts(node.children.map(labelWords));
+    : FIELD_TAGS.has(node.tag) || node.tag === 'meter' || node.tag === 'progress' ? '' : joinTexts(node.children.map(labelWords));
   const fieldIn = (node: OutlineNode): OutlineElement | undefined => node.kind !== 'element' ? undefined
     : labelledField(node) ? node
       : node.children.map(fieldIn).find((found) => found !== undefined);
@@ -480,15 +582,32 @@ export const outlinePage = (html: string,
   };
   index(root);
 
-  const meterReading = (node: OutlineElement): string | undefined => {
-    const value = attr(node, 'value');
-    if (value === undefined || !Number.isFinite(Number(value))) return undefined;
+  const rangeRoles = new Set(['slider', 'spinbutton', 'meter', 'progressbar', 'scrollbar', 'separator']);
+  const measureReading = (node: OutlineElement): { kind: string; text: string } | undefined => {
+    const role = (attr(node, 'role') ?? '').trim().split(/\s+/)[0]!;
+    const nativeMeasure = node.tag === 'meter' || node.tag === 'progress';
+    const inputType = node.tag === 'input' ? attr(node, 'type')?.toLowerCase() : undefined;
+    const kind = nativeMeasure ? node.tag : rangeRoles.has(role) ? role
+      : inputType === 'range' ? 'slider' : inputType === 'number' ? 'spinbutton' : undefined;
+    if (kind === undefined) return undefined;
     const id = attr(node, 'id');
     const name = capturedAriaLabel(node) ?? (id === undefined ? undefined : labelFor.get(id))
       ?? labelAround.get(node) ?? attr(node, 'title');
-    const min = attr(node, 'min'), max = attr(node, 'max');
-    const range = min !== undefined && max !== undefined ? ` (${min} to ${max})` : '';
-    return (name ? name + ' = ' : '') + value + range;
+    const prefix = name ? name + ' = ' : '';
+    const valueText = words(attr(node, 'aria-valuetext') ?? '');
+    if (valueText) return { kind, text: prefix + valueText };
+    const value = attr(node, nativeMeasure ? 'value' : 'aria-valuenow');
+    if (value !== undefined && (value.trim() === '' || !Number.isFinite(Number(value)))) return undefined;
+    const min = attr(node, nativeMeasure ? 'min' : 'aria-valuemin');
+    const max = attr(node, nativeMeasure ? 'max' : 'aria-valuemax');
+    if (node.tag === 'progress') {
+      // A Bridge without native progress capture does not supply a maximum.
+      if (max === undefined || !Number.isFinite(Number(max)) || Number(max) <= 0) return undefined;
+      return { kind, text: prefix + (value === undefined ? 'indeterminate' : `${value} of ${max}`) };
+    }
+    if (value === undefined) return undefined;
+    const range = min && max && Number.isFinite(Number(min)) && Number.isFinite(Number(max)) ? ` (${min} to ${max})` : '';
+    return { kind, text: prefix + value + range };
   };
 
   // D-402 slice G (§4.1) — the row each element sits in: the nearest list item, table row, article or
@@ -515,6 +634,16 @@ export const outlinePage = (html: string,
   const elements = (node: OutlineNode): OutlineElement[] => node.kind !== 'element' ? []
     : [node, ...node.children.flatMap(elements)];
   const all = elements(root);
+  const struckNodes = new WeakSet<OutlineNode>();
+  if (html.includes(' data-recued-text-decoration=')) {
+    for (const element of all) {
+      if (element.attrs['data-recued-text-decoration'] !== 'line-through') continue;
+      struckNodes.add(element);
+      for (const child of element.children) if (child.kind === 'text') struckNodes.add(child);
+    }
+  }
+  const textPiece = (node: OutlineNode, text: string): Piece => ({ text,
+    ...(verbatimNodes.has(node) ? { verbatim: true } : {}), ...(struckNodes.has(node) ? { struck: true } : {}) });
   // 2026-11-21 (D-402, task P) — the cards a control no row holds sits in: for each kind of card above it that
   // the page shows more than once, the nearest element of that kind (as `closest()` finds it) and what it shows.
   const parentOf = new WeakMap<OutlineElement, OutlineElement>();
@@ -555,6 +684,32 @@ export const outlinePage = (html: string,
     return Object.keys(cards).length > 0 ? cards : undefined;
   };
   const controlScope = browserControlScope(root);
+  const inPageDocument = (element: OutlineElement): boolean => {
+    for (let at = controlScope.parents.get(element); at !== undefined; at = controlScope.parents.get(at)) {
+      if (at.tag === 'iframe' || at.tag === 'frame' || at.tag === 'object') return false;
+    }
+    return true;
+  };
+  const fragmentTarget = (source: OutlineElement, fragment: string): OutlineElement | undefined => {
+    const id = fragment.slice(1);
+    let decoded = id;
+    try { decoded = decodeURIComponent(id); } catch { /* The literal fragment may still match. */ }
+    const literal = controlScope.ids.get(id), decodedTarget = controlScope.ids.get(decoded);
+    if (literal !== undefined && decodedTarget !== undefined && literal !== decodedTarget) return undefined;
+    const target = literal ?? decodedTarget;
+    return target && target !== source && !Object.hasOwn(target.attrs, 'data-recued-id-unaddressable')
+      && inPageDocument(source) && inPageDocument(target) ? target : undefined;
+  };
+  const readTargetOf = (element: OutlineElement): string | undefined => {
+    const ref = attr(element, 'ref');
+    if (ref !== undefined && /^e[1-9]\d{0,8}$/.test(ref)) return `ref: ${JSON.stringify(ref)}`;
+    const id = element.attrs.id;
+    if (typeof id !== 'string' || id === '' || controlScope.ids.get(id) !== element
+        || Object.hasOwn(element.attrs, 'data-recued-id-unaddressable') || !inPageDocument(element)) return undefined;
+    const selector = /^[A-Za-z_][\w-]*$/.test(id) ? `#${id}`
+      : `[id="${id.replace(/["\\\s\x00-\x1f\x7f]/g, char => '\\' + char.charCodeAt(0).toString(16) + ' ')}"]`;
+    return selector.length <= 1_000 ? `selector: ${JSON.stringify(selector)}` : undefined;
+  };
   const articles = all.filter((element) => element.tag === 'article');
   const mainElement = all.find((element) => element.tag === 'main' || attr(element, 'role') === 'main')
     ?? (articles.length === 1 ? articles[0] : undefined);
@@ -578,6 +733,8 @@ export const outlinePage = (html: string,
   let heading: string | undefined;
   /** The line each heading's ids start, for a contents link to name: `#History` → 68. */
   const headingLines = new Map<string, number>();
+  const resolveDestinationLines: Array<() => void> = [];
+  const elementRanges = new WeakMap<OutlineElement, BrowserReadRange>();
   // D-335 slice U — a dialog that blocks the page (shown as a modal one, or marked aria-modal): the
   // outline's first line says it is open and where, since a model reading from the top would
   // otherwise try what is behind it. The line is kept first, so every number after it holds, and
@@ -588,7 +745,6 @@ export const outlinePage = (html: string,
     : undefined;
   // Under Google's vignette ad, its own note names the cover (`pageCoveredByAd`): no line for it here.
   const noted = modal !== undefined && !(Object.hasOwn(modal.attrs, 'data-recued-cover') && pageCoveredByAd(options.url ?? ''));
-  let modalAt: number | undefined;
   if (noted) {
     rendered.push('');
     out.lines.push({ text: '', plain: '', heading: undefined, block: undefined, main: true });
@@ -596,13 +752,18 @@ export const outlinePage = (html: string,
   const sourceLines = new WeakMap<OutlineElement, number>();
   const reached = (element: OutlineElement) => {
     if (!sourceLines.has(element)) sourceLines.set(element, firstLine + out.lines.length);
-    if (element === modal && modalAt === undefined) modalAt = firstLine + out.lines.length;
+  };
+  const rememberElementRange = (element: OutlineElement, start: number) => {
+    if (out.lines.length > start && (element === modal || typeof element.attrs.id === 'string')) {
+      elementRanges.set(element, { from: firstLine + start, to: firstLine + out.lines.length - 1 });
+    }
   };
 
   /** One thing a person can act on, as `[label](eN)`; the refs inside it follow it. */
   const actionable = (element: OutlineElement, pieces: Piece[]) => {
     const ref = attr(element, 'ref')!;
     const tag = element.tag;
+    const fallback = defaultDisclosure(element);
     const nativeLink = tag === 'a' || tag === 'area';
     const role = attr(element, 'role')?.split(/\s+/)[0];
     const labelChoice = tag === 'label' ? attr(element, 'data-recued-label-choice') : undefined;
@@ -614,39 +775,49 @@ export const outlinePage = (html: string,
     const flags = `${state}${element.attrs.disabled === true ? ' disabled' : ''}`;
     const svgLabel = attr(element, 'data-recued-svg-label');
     const ariaName = capturedAriaLabel(element);
-    const named = ariaName ?? (attr(element, 'id') ? labelFor.get(attr(element, 'id')!) : undefined)
-      ?? attr(element, 'placeholder') ?? attr(element, 'title') ?? svgLabel;
-    const reading = tag === 'meter' ? meterReading(element) : undefined;
+    const nativeCaption = capturedButtonCaption(element);
+    const named = (fallback ? 'Details' : ariaName) ?? (attr(element, 'id') ? labelFor.get(attr(element, 'id')!) : undefined)
+      ?? attr(element, 'placeholder') ?? attr(element, 'title') ?? svgLabel ?? nativeCaption;
+    const reading = measureReading(element);
     const gapped: Piece[] = [];
     const displayed = renderedTextOf(element);
-    if (displayed !== undefined) gapped.push({ text: displayed });
-    else for (const child of element.children) inline(child, gapped, true);
+    if (displayed !== undefined) gapped.push(textPiece(element, displayed));
+    else if (!fallback) for (const child of element.children) inline(child, gapped, true);
     const inner = closeGaps(gapped);
     const own = words(joinTexts(inner.filter((piece) => piece.ref === undefined).map((piece) => piece.text)));
     // The same with each picture's description whole, for the line in full and the page's text.
     const ownWhole = words(joinTexts(inner.filter((piece) => piece.ref === undefined).map((piece) => piece.whole ?? piece.text)));
     // Put the interaction kind beside the label the model selects. Keep the
     // same raw names below for lookup and the same plain text for page reads.
-    const kind = labelChoice === 'radio' || labelChoice === 'checkbox' ? FIELD_WORDS[labelChoice]!
+    const kind = fallback ? 'summary' : labelChoice === 'radio' || labelChoice === 'checkbox' ? FIELD_WORDS[labelChoice]!
       : tag === 'input' ? FIELD_WORDS[inputType] ?? 'text field'
       : tag === 'select' ? 'list' : tag === 'textarea' ? 'text area'
         : Object.hasOwn(element.attrs, 'contenteditable') && attr(element, 'contenteditable') !== 'false' ? 'text editor'
           : role !== undefined && role !== 'button' && role !== 'link' && ROLE_WORDS[role] !== undefined ? ROLE_WORDS[role]!
             : nativeLink || role === 'link' ? 'link' : tag === 'button' || role === 'button' ? 'button' : tag;
+    const editorValue = kind === 'text editor' ? editorContents(element) : undefined;
+    const editorLayout = editorValue?.includes('\n') ? editorValue : undefined;
+    // The cleaned textarea contains the exact current value.
+    const textareaValue = tag === 'textarea' ? element.children.map(child => child.kind === 'text' ? child.text : '').join('') : undefined;
     let label: string;
     const literal = (key: string): string | undefined => typeof element.attrs[key] === 'string' ? element.attrs[key]
       : element.attrs[key] === true ? '' : undefined;
     const attributes = [['type', tag === 'input' || tag === 'button' ? literal('type') : undefined],
       ['role', literal('role')], ['contenteditable', literal('contenteditable')],
       ['draggable', literal('draggable')?.toLowerCase() === 'true' ? 'true' : undefined]] as const;
-    const typeLabel = (nativeLink && literal('role') === undefined && literal('contenteditable') === undefined ? 'link' : tag)
+    const typeLabel = (fallback ? 'summary'
+      : nativeLink && literal('role') === undefined && literal('contenteditable') === undefined ? 'link' : tag)
       + attributes.filter(([, value]) => value !== undefined).map(([key, value]) => ` ${key}=${JSON.stringify(value)}`).join('')
       + ((tag === 'select' || tag === 'input' && literal('type') === 'file') && Object.hasOwn(element.attrs, 'multiple') ? ' multiple' : '');
-    const limits = BOUNDED_INPUTS.has(inputType) ? ['min', 'max', 'step'].flatMap(key => {
+    const limitKeys = BOUNDED_INPUTS.has(inputType) ? ['min', 'max', 'step']
+      : tag === 'input' || tag === 'textarea' ? ['minlength', 'maxlength'] : [];
+    const limits = limitKeys.flatMap(key => {
       const value = attr(element, key);
       return value === undefined ? [] : [` ${key}=${value}`];
-    }).join('') : '';
-    if (tag === 'input') {
+    }).join('');
+    if (reading !== undefined) {
+      label = reading.text + flags;
+    } else if (tag === 'input') {
       const value = attr(element, 'value');
       const name = named ?? (kind === 'button' ? value : undefined) ?? attr(element, 'name') ?? '';
       // A fallback name equal to the copyable #id adds no identity. Keep human
@@ -654,8 +825,6 @@ export const outlinePage = (html: string,
       const displayName = named === undefined && kind !== 'button' && name === attr(element, 'id') && /^[A-Za-z][\w-]*$/.test(name) ? '' : name;
       const shown = kind !== 'button' && kind !== 'checkbox' && kind !== 'radio button' && value !== undefined ? `${displayName ? ' = ' : ''}${JSON.stringify(value)}` : '';
       label = `${displayName}${shown}${flags}`.trim();
-    } else if (reading !== undefined) {
-      label = reading;
     } else if (tag === 'select') {
       const chosen: string[] = [];
       const listed: string[] = [];
@@ -665,7 +834,7 @@ export const outlinePage = (html: string,
         const options = child.tag === 'option' ? [child] : child.tag === 'optgroup'
           ? child.children.filter((part): part is OutlineElement => part.kind === 'element' && part.tag === 'option') : [];
         const names = options.map(option => {
-          const name = words(textInside(option));
+          const name = words(attr(option, 'label') || textInside(option));
           if (option.attrs.selected === true) chosen.push(group ? `${group} / ${name}` : name);
           return name;
         });
@@ -677,9 +846,10 @@ export const outlinePage = (html: string,
       const choices = listed.join(' | ');
       if (choices) label += `${label ? ': ' : ''}${choices}`;
     } else if (tag === 'textarea') {
-      label = `${named ?? ''}${own ? `${named ? ' = ' : ''}${JSON.stringify(own)}` : ''}${flags}`.trim();
+      label = `${named ?? ''}${textareaValue ? `${named ? ' = ' : ''}${JSON.stringify(textareaValue)}` : ''}${flags}`.trim();
     } else if (literal('contenteditable') !== undefined && literal('contenteditable') !== 'false') {
-      label = `${named ?? ''}${own ? `${named ? ' = ' : ''}${JSON.stringify(own)}` : ''}${flags}`.trim();
+      const draft = editorLayout ?? own;
+      label = `${named ?? ''}${draft ? `${named ? ' = ' : ''}${JSON.stringify(draft)}` : ''}${flags}`.trim();
     } else {
       const text = own || named || attr(element, 'alt') || nameInside(element)
         || (kind === 'button' || kind === 'link' ? '' : tag);
@@ -692,6 +862,9 @@ export const outlinePage = (html: string,
     const id = attr(element, 'id');
     const anchor = nativeLink ? sectionOf(capturedHref(element))
       : FIELD_TAGS.has(tag) && id !== undefined && /^[A-Za-z][\w-]*$/.test(id) ? `#${id}` : undefined;
+    const destination = nativeLink && anchor !== undefined ? fragmentTarget(element, anchor) : undefined;
+    const hasDownload = literal('download') !== undefined || Object.hasOwn(element.attrs, 'data-recued-download');
+    const sectionLink = nativeLink && anchor !== undefined && typeLabel === 'link' && !hasDownload;
     // In the page's text a link is its words; a field, a button or another control is not text.
     const control = FIELD_TAGS.has(tag) || (role !== undefined && CONTROL_ROLES.has(role))
       || (Object.hasOwn(element.attrs, 'contenteditable') && attr(element, 'contenteditable') !== 'false');
@@ -701,9 +874,9 @@ export const outlinePage = (html: string,
     // label around it, which the outline shows as a line of their own.
     // What a list, a text area or an editor holds (its options, its text) is no name of it.
     const holds = tag === 'select' || tag === 'textarea' || kind === 'text editor';
-    const names = [ariaName, id !== undefined ? labelFor.get(id) : undefined, labelAround.get(element),
+    const names = fallback ? ['Details'] : [ariaName, id !== undefined ? labelFor.get(id) : undefined, labelAround.get(element),
       attr(element, 'placeholder'), attr(element, 'title'), holds ? undefined : own, holds ? undefined : ownWhole,
-      attr(element, 'alt'), svgLabel, holds ? undefined : nameInside(element),
+      attr(element, 'alt'), svgLabel, nativeCaption, holds ? undefined : nameInside(element),
       tag === 'input' && (FIELD_WORDS[attr(element, 'type') ?? 'text'] === 'button') ? attr(element, 'value') : undefined,
       FIELD_TAGS.has(tag) && tag !== 'button' ? attr(element, 'name') : undefined]
       .filter((name): name is string => name !== undefined && name.trim() !== '');
@@ -711,7 +884,7 @@ export const outlinePage = (html: string,
     const href = nativeLink ? capturedLinkUrl(element, options.url)?.href : undefined;
     const landmark = controlScope.modal && controlScope.allowed.has(element) ? 'dialog' : landmarks.get(element);
     const fieldContext = attr(element, 'data-recued-field-context');
-    const selection = selectedTextOf(element);
+    const selection = tag === 'input' || tag === 'textarea' ? selectedTextOf(element) : undefined;
     const identityElement = selection === undefined ? element
       : { ...element, attrs: { ...element.attrs, 'data-recued-selected-text': undefined } };
     const fieldIdentity = fieldContext !== undefined && fieldContext.length <= 4_000 && !fieldContext.endsWith('…')
@@ -738,34 +911,93 @@ export const outlinePage = (html: string,
     const mediaState = attr(element, 'data-recued-media-state');
     const mediaTime = attr(element, 'data-recued-media-current');
     const mediaDuration = attr(element, 'data-recued-media-duration');
+    const mediaRate = attr(element, 'data-recued-media-rate');
+    const mediaMuted = attr(element, 'data-recued-media-muted');
+    const mediaSpeed = mediaRate === undefined ? '' : `, ${mediaRate}x speed`;
+    const mediaSound = mediaMuted === 'true' ? ', muted' : mediaMuted === 'false' ? ', unmuted' : '';
     const mediaNote = (tag === 'audio' || tag === 'video') && mediaState && mediaTime
-      ? ` [${mediaState} at ${mediaTime}${mediaDuration ? ` / ${mediaDuration}` : ''}. Seek with do:"seek", this ref, and at_seconds]` : '';
+      ? ` [${mediaState} at ${mediaTime}${mediaDuration ? ` / ${mediaDuration}` : ''}${mediaSpeed}${mediaSound}. Seek with do:"seek", this ref, and at_seconds]` : '';
     const caption = videoCaption(element);
     const captionNote = caption ? ` [caption] ${caption}` : '';
-    const validation = controlScope.allowed.has(element) ? attr(element, 'data-recued-validation-message') : undefined;
+    const allowed = controlScope.allowed.has(element);
+    const shortcuts = allowed ? attr(element, 'aria-keyshortcuts') : undefined;
+    const shortcutNote = !shortcuts ? '' : shortcuts.length <= lineChars
+      ? ` [Keyboard shortcuts: ${shortcuts}]` : ' [Keyboard shortcuts in scoped HTML]';
+    const patternNote = tag === 'input' && allowed && literal('pattern') !== undefined
+      ? ' [Validation pattern. Read this ref as HTML]' : '';
+    const formRoute = allowed ? attr(element, 'data-recued-submit-route') : undefined;
+    const routeNote = !formRoute ? '' : formRoute.length <= lineChars
+      ? ` [Form route: ${formRoute}]` : ' [Form route in scoped HTML]';
+    const download = nativeLink && allowed && hasDownload ? literal('download') ?? '' : undefined;
+    const quotedDownload = download ? JSON.stringify(download) : undefined;
+    const downloadNote = quotedDownload === undefined ? (download === '' ? ' [download]' : '')
+      : words(quotedDownload) === quotedDownload ? ` [download filename: ${quotedDownload}]`
+        : ' [download filename in HTML]';
+    const listboxNote = tag === 'select' && allowed
+      && (Object.hasOwn(element.attrs, 'multiple') || Number(attr(element, 'size')) > 1)
+      ? ' [typeahead: press letter keys]' : '';
+    const requirement = allowed ? attr(element, 'data-recued-required-state') : undefined;
+    const requirementNote = requirement === 'missing' ? ' [required value missing]'
+      : requirement === 'required' ? ' [required]' : '';
+    const validation = allowed ? attr(element, 'data-recued-validation-message') : undefined;
     const validationNote = validation ? ` [browser validation: ${validation}]` : '';
-    const quotedSelection = selection !== undefined && controlScope.allowed.has(element) ? JSON.stringify(selection) : undefined;
+    const error = allowed ? attr(element, 'data-recued-field-error') : undefined;
+    const errorNote = error ? ` [error: ${error}]` : '';
+    const quotedSelection = selection !== undefined && allowed ? JSON.stringify(selection) : undefined;
     const selectedNote = quotedSelection === undefined ? '' : words(quotedSelection) === quotedSelection
       ? ` [selected text: ${quotedSelection}]` : ' [selection in this field. Read this ref for exact selected_text]';
     const current = currentMarker(element);
-    const interactionNote = selectedNote + mediaNote + captionNote + validationNote
+    const files = inputType === 'file' && allowed ? selectedFilesOf(element) : undefined;
+    const filenames = files === undefined ? undefined : JSON.stringify(files.names);
+    const fileCount = files === undefined ? undefined
+      : `Selected files (${files.count}${files.names.length < files.count ? `, showing ${files.names.length}` : ''})`;
+    const fileText = fileCount === undefined ? undefined : `${fileCount}: ${filenames}`;
+    const fileNote = filenames === undefined ? '' : words(filenames) === filenames
+      ? ` [${fileText}]` : ` [${fileCount}. Read this ref as text for exact filenames]`;
+    const pickerLabels = files === undefined ? [] : [
+      attr(element, 'data-recued-file-button'),
+      files.count === 0 ? attr(element, 'data-recued-file-empty') : undefined,
+    ].filter(Boolean);
+    const pickerNote = pickerLabels.length ? ` [${pickerLabels.join(', ')}]` : '';
+    const accept = inputType === 'file' && allowed ? literal('accept') : undefined;
+    const filters = accept?.split(',').map(filter => filter.trim()).filter(Boolean).join(', ');
+    const filterText = filters ? `File types: ${filters}` : '';
+    const filterNote = !filterText ? '' : element === scopedTarget ? ` [${filterText}]`
+      : ' [File type filters declared. Read this ref as text or HTML for exact types]';
+    const struck = inner.filter(piece => piece.ref === undefined && piece.struck).map(piece => words(piece.text)).join(' ').trim();
+    const struckNote = struck ? ` [struck text: ${JSON.stringify(struck.slice(0, 200))}]` : '';
+    const pressed = allowed ? attr(element, 'aria-pressed') : undefined;
+    const pressedNote = pressed === 'true' || pressed === 'false' || pressed === 'mixed' ? ` [pressed=${pressed}]` : '';
+    const disclosureNote = fallback ? attr(element, 'data-recued-summary-expanded') === 'true' ? ' [expanded]' : ' [collapsed]' : '';
+    const scrollArea = allowed ? scrollAreaOf(element) : '';
+    const interactionNote = downloadNote + listboxNote + requirementNote + selectedNote + mediaNote + captionNote
+      + validationNote + patternNote + errorNote + fileNote + pickerNote + filterNote + struckNote + pressedNote + shortcutNote + routeNote + disclosureNote
+      + (scrollArea ? ` [${scrollArea}]` : '')
       + (current ? ` ${current}` : '')
       + (element.attrs['data-recued-keyboard-item'] === true ? ' [keyboard-focused item]' : '')
-      + (element.attrs['data-recued-keyboard-owner'] === true ? ' [keyboard focus owner. Use this ref for press]' : '')
+      + focusNoteOf(element)
       + (pasteAffordance ? ' [Paste text with do:"type", delivery:"paste" and this ref. Put the actual text, including tabs and newlines, in value. Finish any data call first and copy its result. $input is literal here.]' : '');
     // An explicit read of an editor includes the current value already
     // allowed in the cleaned capture. Whole-page text still omits it.
     const scopedEdit = element !== scopedTarget ? undefined
-      : tag === 'textarea' || kind === 'text editor' ? ownWhole
-        : tag === 'input' && /^(?:text|search|url|tel|email|number)$/.test(inputType) ? attr(element, 'value') : undefined;
-    const readable = scopedEdit ?? reading ?? (control ? '' : ownWhole || named || attr(element, 'alt') || nameInside(element) || '');
+      : textareaValue !== undefined ? textareaValue : kind === 'text editor' ? editorLayout ?? ownWhole
+          : tag === 'input' && /^(?:text|search|url|tel|email|number)$/.test(inputType) ? attr(element, 'value') : undefined;
+    const scopedState = element !== scopedTarget ? undefined
+      : [fileText, ...pickerLabels, filterText].filter(Boolean).join('\n') || (pressedNote ? (named ?? (ownWhole || kind)) + pressedNote : undefined);
+    const readable = reading?.text ?? scopedEdit ?? scopedState
+      ?? (control ? '' : ownWhole || named || attr(element, 'alt') || nameInside(element) || '');
     const text = caption === undefined ? readable : element === scopedTarget ? caption : (readable + captionNote).trimStart();
     const plain = current ? `${text || names[0] || kind} ${current}` : text;
+    const message = [plain, validation ? `Browser validation for ${names[0] ?? kind}: ${validation}` : '',
+      error ? `Error for ${names[0] ?? kind}: ${error}` : ''].filter(Boolean).join(' ');
     pieces.push({ text: label, ref, typeLabel, ...(limits ? { limits } : {}), ...(suggestions ? { suggestions } : {}),
+      ...(textareaValue && words(label) !== label ? { keepLabelWhitespace: true as const } : {}),
       ...(help ? { help } : {}),
       ...(interactionNote ? { interactionNote } : {}),
-      ...(anchor !== undefined ? { anchor } : {}), ...(whole !== undefined ? { whole } : {}),
-      plain: validation ? `${plain ? `${plain} ` : ''}Browser validation for ${names[0] ?? kind}: ${validation}` : plain });
+      ...(anchor !== undefined ? { anchor } : {}), ...(destination !== undefined ? { destination } : {}),
+      ...(sectionLink ? { sectionLink: true as const } : {}),
+      ...(whole !== undefined ? { whole } : {}),
+      plain: message });
     // What can be acted on inside it (a link in a card that is itself a button) follows it.
     for (const piece of inner) if (piece.ref !== undefined) pieces.push(piece);
   };
@@ -793,12 +1025,13 @@ export const outlinePage = (html: string,
    *  part of its label; elsewhere a block is the caller's to start a line for. */
   const inline = (node: OutlineNode, pieces: Piece[], inLabel = false): void => {
     if (node.kind === 'text') {
-      pieces.push({ text: node.text });
+      pieces.push(textPiece(node, node.text));
       return;
     }
     reached(node);
     if (attr(node, 'ref') !== undefined) {
       actionable(node, pieces);
+      if (defaultDisclosure(node)) for (const child of node.children) inline(child, pieces, true);
       return;
     }
     const order = displayOrderNote(node);
@@ -811,18 +1044,17 @@ export const outlinePage = (html: string,
       return;
     }
     if (node.tag === 'svg' && node.children.length > 0) {
-      svgReadLines(node).forEach((line, index) => {
+      svgReadLines(node).forEach((entry, index) => {
         if (index > 0) pieces.push({ text: ' / ' });
-        pieces.push(...line);
+        if (Array.isArray(entry)) pieces.push(...entry);
+        else inline(entry, pieces, true);
       });
       return;
     }
-    if (node.tag === 'meter') {
-      const reading = meterReading(node);
-      if (reading !== undefined) {
-        pieces.push({ text: `[meter: ${reading}]` });
-        return;
-      }
+    const reading = measureReading(node);
+    if (reading !== undefined) {
+      pieces.push({ text: `[${reading.kind}: ${reading.text}]` });
+      return;
     }
     if (node.tag === 'img') {
       // A picture's description can be a sentence; a line shows its start, so the text beside it
@@ -830,22 +1062,25 @@ export const outlinePage = (html: string,
       const alt = attr(node, 'alt');
       // The line in full and the page's text keep the description whole (slice Q).
       if (alt) {
-        pieces.push(alt.length > IMAGE_ALT_CHARS ? { text: `[image: ${alt.slice(0, IMAGE_ALT_CHARS).trimEnd()}…]`, whole: `[image: ${alt}]` }
-          : { text: `[image: ${alt}]` });
+        const label = node.attrs['data-recued-image-fallback'] === true ? 'image fallback' : 'image';
+        pieces.push(alt.length > IMAGE_ALT_CHARS ? { text: `[${label}: ${alt.slice(0, IMAGE_ALT_CHARS).trimEnd()}…]`, whole: `[${label}: ${alt}]` }
+          : { text: `[${label}: ${alt}]` });
         const source = attr(node, 'data-recued-current-src');
         if (source) pieces.push({ text: `[source: ${source}]` });
       }
       return;
     }
     if (node.tag === 'br') {
-      pieces.push({ text: ' ' });
+      pieces.push(textPiece(node, verbatimNodes.has(node) ? '\n' : ' '));
       return;
     }
     // A label that names a field already says so on the field.
     if (node.tag === 'label' && attr(node, 'for') && fieldIds.has(attr(node, 'for')!)) return;
     if (!inLabel && BLOCK.has(node.tag)) return;
+    const pronunciation = rubyPlacement(node);
+    if (pronunciation !== undefined) pieces.push({ text: ` [annotation ${pronunciation}: ` });
     const displayed = renderedTextOf(node);
-    if (displayed !== undefined) pieces.push({ text: displayed });
+    if (displayed !== undefined) pieces.push(textPiece(node, displayed));
     else if (node.children.length === 0) {
       // `wbr` and the other void elements hold no space.
       if (!VOID.has(node.tag)) pieces.push({ text: '', gap: true });
@@ -853,15 +1088,27 @@ export const outlinePage = (html: string,
     } else {
       for (const child of node.children) inline(child, pieces, inLabel);
     }
+    if (pronunciation !== undefined) pieces.push({ text: ']' });
     if (node.tag === 'time') {
       const datetime = attr(node, 'datetime');
       if (datetime && datetime !== words(textInside(node))) pieces.push({ text: ` [datetime: ${datetime}]`, plain: '' });
     }
+    if (node.tag === 'data') {
+      const value = node.attrs.value;
+      if (typeof value === 'string' && value !== words(textInside(node))) {
+        const quoted = JSON.stringify(value);
+        const note = quoted.length <= lineChars && words(quoted) === quoted
+          ? ` [data value: ${quoted}]` : ' [exact data value in HTML]';
+        pieces.push({ text: note, plain: '' });
+      }
+    }
   };
 
-  const svgReadLines = (svg: OutlineElement): Piece[][] => {
-    const lines: Piece[][] = svgLabelLines(svg).map(text => [{ text }]);
-    for (const link of elements(svg).filter(svgLinkRef)) {
+  const svgReadLines = (svg: OutlineElement): Array<Piece[] | OutlineElement> => {
+    const content = svgLabelsAndContent(svg);
+    const embedded = new Set(content.flatMap(node => typeof node === 'string' ? [] : elements(node)));
+    const lines: Array<Piece[] | OutlineElement> = content.map(node => typeof node === 'string' ? [{ text: node }] : node);
+    for (const link of elements(svg).filter(node => svgLinkRef(node) && !embedded.has(node))) {
       const pieces: Piece[] = [];
       inline(link, pieces);
       lines.push(pieces);
@@ -869,58 +1116,108 @@ export const outlinePage = (html: string,
     return lines;
   };
 
-  /** Write one line: its pieces, cut at `lineChars` of text, the whole line kept when cut. */
-  const line = (prefix: string, gapped: Piece[], preformatted = false) => {
-    const pieces = closeGaps(gapped);
-    const show = (piece: Piece, text = piece.text) => {
-      if (piece.ref === undefined) return text;
-      const name = words(text + (piece.limits ?? ''));
+  const headingLineOf = (piece: Piece): number | undefined => {
+    const id = piece.ref !== undefined ? piece.destination?.attrs.id : undefined;
+    return typeof id === 'string' && !/\s/u.test(id) ? headingLines.get(id) : undefined;
+  };
+
+  /** Format a line, cutting at `lineChars` of text and keeping the whole line in its block. */
+  const formatLine = (pieces: Piece[], at: number, preformatted: boolean, block?: string) => {
+    type ShownPiece = { text: string; ref: boolean; keepWhitespace?: boolean;
+      reference?: { destination: OutlineDestination; length: number; suffix: string } };
+    const labelText = (piece: Piece, text: string): string =>
+      piece.ref !== undefined && piece.keepLabelWhitespace ? text.trim() : words(text);
+    const show = (piece: Piece, text = piece.text): ShownPiece => {
+      if (piece.ref === undefined) return { text: piece.struck ? text.replace(/\S(?:[\s\S]*\S)?/u, '~~$&~~') : text, ref: false };
+      const name = labelText(piece, text + (piece.limits ?? ''));
       const label = piece.typeLabel ? `${piece.typeLabel}${name ? `: ${name}` : ''}` : name;
-      const shown = `[${label}](${piece.ref}${piece.anchor ? ` ${piece.anchor}` : ''})`;
-      return shown + (piece.interactionNote ?? '') + (piece.help ? ` [help: ${piece.help}]` : '');
+      const heading = headingLineOf(piece);
+      const suffix = (piece.interactionNote ?? '') + (piece.help ? ` [help: ${piece.help}]` : '');
+      const keepWhitespace = piece.keepLabelWhitespace === true;
+      const link = `[${label}](${piece.ref})`;
+      const withHint = (prefix: string, hint: string, destination?: OutlineDestination): ShownPiece => ({
+        text: `${prefix ? `${prefix} ` : ''}${hint}${suffix}`, ref: true, keepWhitespace,
+        ...(destination ? { reference: { destination, length: hint.length, suffix } } : {}),
+      });
+      if (heading !== undefined && heading !== at) {
+        const fragment = '#' + String(piece.destination!.attrs.id);
+        const caption = piece.sectionLink ? name : '';
+        const hint = `${caption ? `${caption} ` : ''}[section, read(find: ${JSON.stringify(fragment)})]`;
+        const linkLabel = (caption || 'section').replace(/[\\[\]]/g, '\\$&');
+        const readLink = `[${linkLabel}](read:${fragment})`;
+        const linkFits = fragment.length <= 200 && !/[()[\]<>"\\\s\x00-\x1f\x7f]/u.test(fragment) && readLink.length <= hint.length;
+        return withHint(piece.sectionLink ? '' : link, hint, { kind: 'section', from: heading,
+          ...(caption ? { caption } : {}), ...(linkFits ? { readLink } : {}) });
+      }
+      if (heading === undefined && piece.destination !== undefined) {
+        const target = readTargetOf(piece.destination);
+        if (target !== undefined) {
+          const range = elementRanges.get(piece.destination);
+          return withHint(link, `[target, read(${target})]`, range ? { kind: 'target', ...range } : undefined);
+        }
+      }
+      return { text: `[${label}](${piece.ref}${piece.anchor ? ` ${piece.anchor}` : ''})${suffix}`,
+        ref: true, keepWhitespace };
     };
     // Fill missing spaces around referenced elements at word boundaries.
-    const join = (shown: Array<{ text: string; ref: boolean }>) => shown.reduce((all, next, i) => {
-      const touching = i > 0 && (next.ref || shown[i - 1]!.ref) && /[\w)\]…]$/.test(all) && /^[\w[]/.test(next.text);
-      return all + (touching ? ' ' : '') + next.text;
+    const join = (shown: ShownPiece[], compact = false, references?: OutlineReference[]) => shown.reduce((all, next, i) => {
+      const collapse = compact && !next.keepWhitespace;
+      let text = collapse ? squash(next.text) : next.text;
+      if (compact && /\s$/.test(all)) text = text.trimStart();
+      const touching = i > 0 && (next.ref || shown[i - 1]!.ref) && /[\w)\]…]$/.test(all) && /^[\w[]/.test(text);
+      if (references && next.reference) {
+        const { destination, length, suffix } = next.reference;
+        const end = all.length + Number(touching) + text.length - (collapse ? squash(suffix) : suffix).length;
+        references.push({ offset: end - length, length, destination });
+      }
+      return all + (touching ? ' ' : '') + text;
     }, '');
-    const joined = join(pieces.map((piece) => ({ text: show(piece), ref: piece.ref !== undefined })));
+    const flatten = (shown: ShownPiece[], raw = join(shown)) => shown.some(piece => piece.keepWhitespace)
+      ? join(shown, true).trim() : words(raw);
+    const shownPieces = pieces.map(piece => show(piece));
+    const wholePieces = pieces.map(piece => show(piece, piece.whole ?? piece.text));
+    const joined = join(shownPieces);
     // In full: each picture's description whole (slice Q).
-    const joinedWhole = join(pieces.map((piece) => ({ text: show(piece, piece.whole ?? piece.text), ref: piece.ref !== undefined })));
+    const joinedWhole = join(wholePieces);
     // As the page's text: a link's words, no controls, never cut.
     const joinedPlain = join(pieces.map((piece) => ({ text: piece.plain ?? (piece.ref === undefined ? piece.whole ?? piece.text : ''),
       ref: piece.ref !== undefined })));
     // Preformatted text keeps its line breaks when read in full, and is one line in the outline.
-    const flat = words(joined);
-    const flatWhole = words(joinedWhole);
-    const full = preformatted ? joinedWhole.replace(/^\s*\n|\n\s*$/g, '') : flatWhole;
-    const plainText = preformatted ? joinedPlain.replace(/^\s*\n|\n\s*$/g, '') : words(joinedPlain);
-    const visible = words(pieces.map((piece) => piece.text).join(''));
+    const flat = flatten(shownPieces, joined);
+    const flatWhole = flatten(wholePieces, joinedWhole);
+    const keepWhiteSpace = pieces.some(piece => piece.ref === undefined && piece.verbatim);
+    const full = preformatted ? joinedWhole.replace(/^\s*\n|\n\s*$/g, '') : keepWhiteSpace ? joinedWhole : flatWhole;
+    const plainText = literalScope ? joinedPlain
+      : preformatted ? joinedPlain.replace(/^\s*\n|\n\s*$/g, '') : keepWhiteSpace ? joinedPlain : words(joinedPlain);
+    const visible = shownPieces.some(piece => piece.keepWhitespace)
+      ? flatten(pieces.map((piece, i) => ({ text: piece.text, ref: false, keepWhitespace: shownPieces[i]!.keepWhitespace })))
+      : words(pieces.map(piece => piece.text).join(''));
     if (visible === '' && !pieces.some((piece) => piece.ref !== undefined)) return;
-    let shown = flat;
-    let block: string | undefined;
+    // An escaped literal carries the spacing without changing outline line addresses.
+    const exact = !preformatted && keepWhiteSpace && joined !== flat;
+    const quoted = exact && pieces.every(piece => piece.ref === undefined) ? JSON.stringify(joined) : undefined;
+    let shown = quoted && quoted.length <= lineChars ? `[verbatim] ${quoted}` : flat;
+    let displayPieces = shownPieces;
     // A line the cut shortens, or whose pictures' descriptions it shortened, has its block.
     if (visible.length <= lineChars && flatWhole !== flat) {
       // D-335 slice T — only a picture's description was shortened: the mark is at its end, so the
       // text beside it (a caption) reads as whole, as it is. At the line's end it sent a model to
       // read the caption's line again (live, 2026-11-05: every run of a search for one).
-      const named = nextBlock();
+      const named = block ?? nextBlock();
       block = named;
       out.blocks.set(named, full);
       const first = pieces.findIndex((piece) => piece.whole !== undefined);
-      shown = words(join(pieces.map((piece, i) => ({ text: i === first ? show(piece).replace('…]', `…(${named})]`) : show(piece),
-        ref: piece.ref !== undefined }))));
+      displayPieces = shownPieces.map((piece, i) => i === first ? { ...piece, text: piece.text.replace('…]', `…(${named})]`) } : piece);
+      shown = flatten(displayPieces);
     } else if (visible.length > lineChars) {
       // Slice AU — its start and its end, `…` between: the pieces are spans of the line's text, the
       // start keeps the first `head` characters of it and the end the last `lineChars - head`.
-      const texts = pieces.map((piece) => (piece.ref === undefined ? squash(piece.text) : words(piece.text)));
+      const texts = pieces.map(piece => piece.ref === undefined ? squash(piece.text) : labelText(piece, piece.text));
       const total = texts.reduce((sum, text) => sum + text.length, 0);
       const head = Math.round(lineChars * PAGE_OUTLINE_LINE_HEAD_SHARE);
       const tailFrom = total - (lineChars - head);
-      const shownAs = (piece: Piece, text: string) => ({ text: piece.ref === undefined ? text : show({ ...piece, text }),
-        ref: piece.ref !== undefined });
-      const start: Array<{ text: string; ref: boolean }> = [];
-      const end: Array<{ text: string; ref: boolean }> = [];
+      const start: ShownPiece[] = [];
+      const end: ShownPiece[] = [];
       // A piece holding the whole cut, such as a list naming its options, is one piece: its start
       // and its end, `…` between, never two links with one ref.
       let spanned = false;
@@ -930,30 +1227,71 @@ export const outlinePage = (html: string,
         const from = at;
         at += text.length;
         if (from < head && at > tailFrom) {
-          start.push(shownAs(piece, `${text.slice(0, head - from).trimEnd()}…${text.slice(tailFrom - from).trimStart()}`));
+          start.push(show(piece, `${text.slice(0, head - from).trimEnd()}…${text.slice(tailFrom - from).trimStart()}`));
           spanned = true;
         } else if (from < head) {
-          start.push(shownAs(piece, at <= head ? text : `${text.slice(0, head - from).trimEnd()}…`));
+          start.push(show(piece, at <= head ? text : `${text.slice(0, head - from).trimEnd()}…`));
         } else if (at > tailFrom) {
-          end.push(shownAs(piece, from >= tailFrom ? text : `…${text.slice(tailFrom - from).trimStart()}`));
+          end.push(show(piece, from >= tailFrom ? text : `…${text.slice(tailFrom - from).trimStart()}`));
         }
       });
-      block = nextBlock();
+      block ??= nextBlock();
       out.blocks.set(block, full);
       // One `…` where the middle was: a cut inside a text says so once, and a link cut inside its
       // label already says so there. Joined as pieces, so a link keeps the space beside its words.
       const last = start.at(-1);
       const first = end[0];
-      const cutInLink = (last?.ref === true && /…\]\(/.test(last.text)) || (first?.ref === true && /^\[…/.test(first.text));
+      const cutInLink = (last?.ref === true && /…(?:\]\(| \[section, )/.test(last.text))
+        || (first?.ref === true && /^\[?…/.test(first.text));
       if (!spanned && !cutInLink) {
         if (last !== undefined && !last.ref) last.text = last.text.replace(/…$/, '');
         if (first !== undefined && !first.ref) first.text = first.text.replace(/^…/, '');
       }
-      const parts = spanned || cutInLink ? [...start, ...end] : [...start, { text: '…', ref: false }, ...end];
-      shown = `${words(join(parts))}…(${block})`;
+      displayPieces = spanned || cutInLink ? [...start, ...end] : [...start, { text: '…', ref: false }, ...end];
+      shown = `${flatten(displayPieces)}…(${block})`;
     }
-    rendered.push(`${prefix}${shown}`);
-    out.lines.push({ text: `${prefix}${flatWhole}`, plain: plainText === '' ? '' : `${prefix}${plainText}`, heading, block, main: inMain });
+    if (exact && shown === flat) {
+      block ??= nextBlock();
+      out.blocks.set(block, full);
+      shown += ` [verbatim in ${block}]`;
+    }
+    const references: OutlineReference[] = [];
+    if (displayPieces.some(piece => piece.reference)) {
+      const joinedDisplay = join(displayPieces, true, references);
+      const leading = joinedDisplay.length - joinedDisplay.trimStart().length;
+      for (const reference of references) reference.offset -= leading;
+    }
+    return { shown, whole: flatWhole, plain: plainText, block, references };
+  };
+
+  const line = (prefix: string, gapped: Piece[], preformatted = false) => {
+    const pieces = closeGaps(gapped);
+    const index = out.lines.length;
+    const at = firstLine + index;
+    const formatted = formatLine(pieces, at, preformatted);
+    if (!formatted) return;
+    rendered.push(`${prefix}${formatted.shown}`);
+    const entry: OutlineLine = { text: `${prefix}${formatted.whole}`, plain: formatted.plain === '' ? '' : `${prefix}${formatted.plain}`,
+      heading, block: formatted.block, main: inMain };
+    const setReferences = (references: OutlineReference[]) => {
+      if (references.length === 0) return;
+      entry.references = references.map(reference => ({ ...reference, offset: prefix.length + reference.offset }));
+    };
+    setReferences(formatted.references);
+    out.lines.push(entry);
+    // Forward links get their destination's rendered range after the full walk.
+    const pending = pieces.filter(piece => piece.ref !== undefined && piece.destination !== undefined
+      && headingLineOf(piece) === undefined && !elementRanges.has(piece.destination));
+    if (pending.length) resolveDestinationLines.push(() => {
+      if (!pending.some(piece => piece.ref !== undefined && piece.destination !== undefined
+        && (headingLineOf(piece) !== undefined || elementRanges.has(piece.destination)))) return;
+      const resolved = formatLine(pieces, at, preformatted, formatted.block);
+      if (!resolved) return;
+      rendered[index] = `${prefix}${resolved.shown}`;
+      entry.text = `${prefix}${resolved.whole}`;
+      entry.block = resolved.block;
+      setReferences(resolved.references);
+    });
     for (const piece of pieces) {
       if (piece.ref === undefined || !piece.suggestions) continue;
       const { choices, partial } = piece.suggestions;
@@ -990,6 +1328,17 @@ export const outlinePage = (html: string,
 
   /** The lines of a container: its own text between its blocks, then each block, in order. */
   const container = (element: OutlineElement, prefix: string, listDepth: number) => {
+    const start = out.lines.length;
+    containerLines(element, prefix, listDepth);
+    rememberElementRange(element, start);
+  };
+  const containerLines = (element: OutlineElement, prefix: string, listDepth: number) => {
+    if (rubyPlacement(element) !== undefined) {
+      const annotation: Piece[] = [];
+      inline(element, annotation);
+      line(prefix, annotation);
+      return;
+    }
     reached(element);
     const entersMain = element === mainElement;
     if (entersMain) inMain = true;
@@ -1005,18 +1354,31 @@ export const outlinePage = (html: string,
       line(prefix, pieces, element.tag === 'pre');
       pieces = [];
     };
-    const displayed = renderedTextOf(element);
-    if (displayed !== undefined) pieces.push({ text: displayed });
+    if (defaultDisclosure(element)) {
+      actionable(element, pieces);
+      flush();
+    }
+    const reading = attr(element, 'ref') === undefined ? measureReading(element) : undefined;
+    const displayed = reading ? `[${reading.kind}: ${reading.text}]` : renderedTextOf(element);
+    if (displayed !== undefined) pieces.push(textPiece(element, displayed));
     else for (const child of element.children) {
-      if (child.kind === 'element' && attr(child, 'ref') !== undefined && region(child)) {
+      if (child === modal) flush();
+      const start = out.lines.length;
+      if (child.kind === 'element' && defaultDisclosure(child)) {
+        flush();
+        container(child, prefix, listDepth);
+      } else if (child.kind === 'element' && attr(child, 'ref') !== undefined && region(child)) {
         // A region a person can act on (focus, mostly): its own line, then its content.
         flush();
         const name = attr(child, 'aria-label') ?? attr(child, 'title');
-        line(prefix, [{ text: name ?? 'region', ref: attr(child, 'ref')! }]);
+        line(prefix, [{ text: name ?? 'region', ref: attr(child, 'ref')!, typeLabel: scrollAreaOf(child), interactionNote: focusNoteOf(child) }]);
         container(child, prefix, listDepth);
       } else if (child.kind === 'element' && child.tag === 'svg' && child.children.length > 0 && attr(child, 'ref') === undefined) {
         flush();
-        for (const pieces of svgReadLines(child)) line(prefix, pieces);
+        for (const entry of svgReadLines(child)) {
+          if (Array.isArray(entry)) line(prefix, entry);
+          else container(entry, prefix, listDepth);
+        }
       } else if (child.kind === 'element' && attr(child, 'ref') === undefined && BLOCK.has(child.tag)) {
         flush();
         blockLines(child, listDepth);
@@ -1027,6 +1389,10 @@ export const outlinePage = (html: string,
         container(child, prefix, listDepth);
       } else {
         inline(child, pieces);
+      }
+      if (child === modal) {
+        flush();
+        rememberElementRange(child, start);
       }
     }
     flush();
@@ -1059,6 +1425,11 @@ export const outlinePage = (html: string,
   };
 
   const blockLines = (element: OutlineElement, listDepth: number) => {
+    const start = out.lines.length;
+    emitBlockLines(element, listDepth);
+    rememberElementRange(element, start);
+  };
+  const emitBlockLines = (element: OutlineElement, listDepth: number) => {
     reached(element);
     const tag = element.tag;
     if (tag === 'iframe' || tag === 'object') {
@@ -1069,7 +1440,7 @@ export const outlinePage = (html: string,
     if (/^h[1-6]$/.test(tag)) {
       const pieces: Piece[] = [];
       const displayed = renderedTextOf(element);
-      if (displayed !== undefined) pieces.push({ text: displayed });
+      if (displayed !== undefined) pieces.push(textPiece(element, displayed));
       else for (const child of element.children) inline(child, pieces, true);
       heading = words(closeGaps(pieces).map((piece) => piece.text).join(''));
       const before = out.lines.length;
@@ -1079,8 +1450,10 @@ export const outlinePage = (html: string,
       // Its ids (on it, or on a part of it, as older wikis write them) name its line.
       if (out.lines.length > before) {
         for (const named of elements(element)) {
-          const id = attr(named, 'id');
-          if (id !== undefined && !headingLines.has(id)) headingLines.set(id, firstLine + before);
+          const id = named.attrs.id;
+          if (typeof id === 'string' && controlScope.ids.get(id) === named && !headingLines.has(id)) {
+            headingLines.set(id, firstLine + before);
+          }
         }
       }
       return;
@@ -1101,7 +1474,7 @@ export const outlinePage = (html: string,
           if (i > 0) pieces.push({ text: ' | ' });
           markCurrent(cell, pieces);
           const displayed = renderedTextOf(cell);
-          if (displayed !== undefined) pieces.push({ text: displayed });
+          if (displayed !== undefined) pieces.push(textPiece(cell, displayed));
           else for (const child of cell.children) inline(child, pieces, true);
         });
         line('| ', pieces);
@@ -1113,8 +1486,10 @@ export const outlinePage = (html: string,
       return;
     }
     if (tag === 'li') {
+      const roman = attr(element, 'data-recued-list-marker');
       const ordinal = attr(element, 'data-recued-list-ordinal');
-      const marker = ordinal !== undefined && /^-?\d{1,10}$/.test(ordinal) ? `${ordinal}. ` : '- ';
+      const marker = roman !== undefined && /^(?:[IVXLCDM]{1,15}|[ivxlcdm]{1,15})$/.test(roman) ? `${roman}. `
+        : ordinal !== undefined && /^-?\d{1,10}$/.test(ordinal) ? `${ordinal}. ` : '- ';
       container(element, `${'  '.repeat(Math.max(0, Math.min(listDepth, 4) - 1))}${marker}`, listDepth);
       return;
     }
@@ -1124,31 +1499,23 @@ export const outlinePage = (html: string,
 
   container(root, '', 0);
   if (noted && modal !== undefined) {
+    const range = elementRanges.get(modal);
     const heading = elements(modal).find((element) => /^h[1-6]$/.test(element.tag));
-    const shown = modalAt !== undefined && modalAt <= out.lines.length ? out.lines[modalAt - 1]!.plain : '';
+    const shown = range !== undefined ? out.lines[range.from - firstLine]!.plain : '';
     const label = words(attr(modal, 'aria-label') ?? (heading !== undefined ? textInside(heading) : shown));
     const named = label !== '' ? `: “${label.length > 60 ? `${label.slice(0, 60).trimEnd()}…` : label}”` : '';
-    const at = modalAt !== undefined && modalAt <= out.lines.length ? ` at line ${String(modalAt)}` : '';
-    const note = Object.hasOwn(modal.attrs, 'data-recued-cover') ? `${PAGE_COVER_NOTE_START}${at}${named}. ${PAGE_COVER_NOTE_TAIL})`
-      : `(A dialog is open${at}${named}. Answer it or close it first: what is behind it cannot be used until then.)`;
+    const cover = Object.hasOwn(modal.attrs, 'data-recued-cover');
+    const kind = cover ? 'cover' : 'dialog';
+    const read = readTargetOf(modal) ?? (range && !options.region ? `from: ${range.from}` : undefined);
+    const hint = read !== undefined ? `[${kind}, read(${read})]` : 'Its location is unavailable in this view.';
+    const before = `${cover ? PAGE_COVER_NOTE_START : '(A dialog is open'}${named}. `;
+    const after = cover ? PAGE_COVER_NOTE_TAIL : 'Answer it or close it first: what is behind it cannot be used until then.';
+    const note = `${before}${hint} ${after})`;
     rendered[0] = note;
-    out.lines[0] = { ...out.lines[0]!, text: note, plain: note };
+    out.lines[0] = { ...out.lines[0]!, text: note, plain: note,
+      ...(range ? { references: [{ offset: before.length, length: hint.length, destination: { kind, ...range } }] } : {}) };
   }
-  // Slice Q — a link to a heading on this page names the line its section starts at, so a contents
-  // list is a map: `[Work](e13 #Work, line 240)`, read on there with `from`. Not the heading's own
-  // link to itself.
-  const toSections = (text: string, at: number) => text.replace(/\((e\d+) #([^\s)]+)\)/g, (match, ref: string, id: string) => {
-    const target = headingLines.get(id);
-    return target === undefined || target === at ? match : `(${ref} #${id}, line ${String(target)})`;
-  });
-  if (headingLines.size > 0) {
-    out.lines.forEach((entry, i) => {
-      const at = firstLine + i;
-      rendered[i] = toSections(rendered[i]!, at);
-      entry.text = toSections(entry.text, at);
-      if (entry.block !== undefined) out.blocks.set(entry.block, toSections(out.blocks.get(entry.block)!, at));
-    });
-  }
+  for (const resolve of resolveDestinationLines) resolve();
   out.shown = rendered;
   out.text = rendered.join('\n');
   out.headings = headingLines;
@@ -1197,6 +1564,10 @@ export interface OutlinePart {
   url: string;
   title: string;
   text: string;
+  /** The same lines with read hints, for diagnostic previews that clip the response again. */
+  textWithReadHints?: string;
+  /** The same outline with compact reads, for responses that include their call template. */
+  textWithSectionLinks?: string;
   /** The first and the last line it holds, counted from 1 over the kept lines, and how many
    *  those are. A part from past the end holds none: `to` is then `from - 1`. */
   from: number;
@@ -1260,11 +1631,12 @@ export interface PageReadStore {
   /** Slice T — what changed between `previous` (the lines a read kept before) and the kept read:
    *  each line now there that was not, with its number and as the outline shows it, and each that
    *  went, in order. Lines are matched by their whole text, refs included, so a control the page
-   *  drew anew is a line that changed. `undefined` when nothing of the page is kept. */
+   *  drew anew is a line that changed; a note of where keyboard focus is does not count, so focus
+   *  moving changes no line. `undefined` when nothing of the page is kept. */
   changes(page: string, previous: readonly OutlineLine[]): PageChanges | undefined;
   /** Every kept line of the page that holds `text`, ignoring case, each after its line number; a
-   *  heading with the lines of its section after it. `undefined` when no read of the whole page is
-   *  kept. */
+   *  heading with the lines of its section after it. An exact heading `#id` reads that section.
+   *  `undefined` when no read of the whole page is kept. */
   find(page: string, text: string): { url: string; title: string; truncated: boolean; matches: number; lines: string;
     read_ranges: BrowserReadRange[]; complete: boolean; next?: number } | undefined;
   /** Slice AJ — the page's text under the headings that hold `text`, ignoring case: each section
@@ -1308,6 +1680,11 @@ export interface PageChanges {
 
 export type PageReadSnapshot = NonNullable<ReturnType<PageReadStore['dataSnapshot']>>;
 
+/** Internal to the tool result, including across the spreads that assemble a batch read. */
+export const OUTLINE_WITH_READ_HINTS = Symbol('outline with read hints');
+export const outlineForPreview = (read: Record<string, unknown> & { [OUTLINE_WITH_READ_HINTS]?: string }): string | undefined =>
+  read[OUTLINE_WITH_READ_HINTS] ?? (typeof read.outline === 'string' ? read.outline : undefined);
+
 const dataSnapshotOf = (read: Pick<PageRead, 'url' | 'title' | 'truncated' | 'loading' | 'entries' | 'lines' | 'blocks'>): PageReadSnapshot => ({
   url: read.url, title: read.title, truncated: read.truncated, loading: read.loading === true,
   ...(read.entries ? { entries: structuredClone(read.entries) } : {}),
@@ -1316,21 +1693,88 @@ const dataSnapshotOf = (read: Pick<PageRead, 'url' | 'title' | 'truncated' | 'lo
     heading: line.heading ?? '', level: headingRank(line.text) ?? 0 })),
 });
 
-const outlinePart = (read: Pick<PageRead, 'url' | 'title' | 'shown' | 'lines' | 'hasMain' | 'truncated' | 'acted' | 'loading' | 'control_evidence'>,
+const rangeHint = (destination: OutlineDestination, to: number) => {
+  const { kind, from } = destination;
+  const hint = from === to ? `[${kind}, line ${from}]` : `[${kind}, lines ${from}-${to}]`;
+  return kind === 'section' && destination.caption ? `${destination.caption} ${hint}` : hint;
+};
+
+/** A section spans its nested headings, up to the next heading of its level or higher. */
+const sectionEndInPart = (lines: readonly OutlineLine[], start: number, last: number, endKnown: boolean): number | undefined => {
+  const rank = headingRank(lines[start - 1]!.text);
+  if (rank === undefined) return undefined;
+  // Check the first line after the excerpt too: a heading there closes a section at `last`.
+  for (let at = start; at <= last && at < lines.length; at += 1) {
+    const next = headingRank(lines[at]!.text);
+    if (next !== undefined && next <= rank) return at;
+  }
+  return last === lines.length && endKnown ? last : undefined;
+};
+
+const referenceHintsInPart = (taken: readonly string[], lines: readonly OutlineLine[], first: number, last: number,
+  endKnown: boolean, whole: boolean): Pick<OutlinePart, 'text' | 'textWithSectionLinks'> => {
+  const sectionEnds = new Map<number, number | undefined>();
+  const withLinks: string[] = [];
+  let hasLinks = false;
+  const text = taken.map((text, i) => {
+    const references = lines[first + i - 1]!.references;
+    if (!references) {
+      withLinks.push(text);
+      return text;
+    }
+    let rendered = '', linked = '', offset = 0;
+    for (const reference of references) {
+      const destination = reference.destination;
+      const { from, to, kind } = destination;
+      const startsInPart = from >= first && from <= last;
+      if (startsInPart && kind === 'section' && !sectionEnds.has(from)) {
+        sectionEnds.set(from, sectionEndInPart(lines, from, last, endKnown && whole));
+      }
+      const end = to ?? sectionEnds.get(from);
+      const range = startsInPart && end !== undefined && end <= last && (end < lines.length || endKnown)
+        ? rangeHint(destination, end) : undefined;
+      const readLink = range === undefined && kind === 'section' ? destination.readLink : undefined;
+      if (range === undefined && readLink === undefined) continue;
+      const before = text.slice(offset, reference.offset);
+      offset = reference.offset + reference.length;
+      const hint = range ?? text.slice(reference.offset, offset);
+      rendered += before + hint;
+      linked += before + (readLink ?? hint);
+      hasLinks ||= readLink !== undefined;
+    }
+    const tail = text.slice(offset);
+    withLinks.push(linked + tail);
+    return rendered + tail;
+  }).join('\n');
+  return { text, ...(hasLinks ? { textWithSectionLinks: withLinks.join('\n') } : {}) };
+};
+
+const outlinePart = (read: Pick<PageRead, 'url' | 'title' | 'shown' | 'lines' | 'hasMain' | 'truncated' | 'acted' | 'loading' | 'whole' | 'control_evidence'>,
   from: number, form: PageForm, chars?: number): OutlinePart => {
   const budget = chars ?? (form === 'text' ? PAGE_TEXT_PART_CHARS : PAGE_OUTLINE_PART_CHARS);
   const taken: string[] = [];
+  let hasReferences = false;
   let size = 0, first = -1, last = -1, more = false;
   for (let at = Math.max(0, from - 1); at < read.lines.length; at += 1) {
     const line = read.lines[at]!;
     const text = form === 'outline' ? read.shown[at] : line.plain !== '' && (line.main || !read.hasMain) ? line.plain : undefined;
     if (text === undefined) continue;
-    if (taken.length > 0 && size + text.length + 1 > budget) { more = true; break; }
-    taken.push(text); size += text.length + 1;
+    const references = form === 'outline' ? line.references : undefined;
+    // Reserve space for the larger hint; picking the excerpt comes before choosing its hints.
+    const extra = references?.reduce((sum, ref) => sum
+      + Math.max(0, rangeHint(ref.destination, ref.destination.to ?? read.lines.length).length - ref.length), 0) ?? 0;
+    if (taken.length > 0 && size + text.length + extra + 1 > budget) { more = true; break; }
+    taken.push(text); size += text.length + extra + 1;
+    hasReferences ||= references !== undefined;
     if (first < 0) first = at;
     last = at;
   }
-  return { url: read.url, title: read.title, text: taken.join('\n'), from: first < 0 ? from : first + 1,
+  const withReads = taken.join('\n');
+  const rendered = hasReferences
+    ? referenceHintsInPart(taken, read.lines, first + 1, last + 1, !read.truncated && !read.loading && !read.acted, read.whole)
+    : { text: withReads };
+  return { url: read.url, title: read.title, ...rendered, ...(rendered.text !== withReads ? { textWithReadHints: withReads } : {}),
+    from: first < 0 ? from : first + 1,
     to: first < 0 ? from - 1 : last + 1, total: read.lines.length, more, truncated: read.truncated, hasMain: read.hasMain,
     ...(!read.acted && !read.loading && read.control_evidence ? { control_evidence: read.control_evidence } : {}) };
 };
@@ -1401,7 +1845,7 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
         // A region never establishes that the rest of a loading/changed page settled.
         if (read.loading === true) kept.loading = true;
       }
-      const local = { ...outline, ...read, loading: read.loading === true, acted: false };
+      const local = { ...outline, ...read, loading: read.loading === true, acted: false, whole: false };
       return { part: outlinePart(local, options.from ?? 1, options.form, options.chars), snapshot: dataSnapshotOf(local) };
     },
     outline(page, read) {
@@ -1429,12 +1873,14 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
       let next = kept?.next ?? 0;
       const firstBlock = next + 1;
       const outline = outlinePage(read.html, { nextBlock: () => `b${String(++next)}`, url: read.url });
-      const same = kept !== undefined && kept.truncated === read.truncated && kept.lines.length === outline.lines.length
-        && kept.lines.every((line, i) => line.text === outline.lines[i]!.text);
-      if (same) {
+      const sameLines = (key: (text: string) => string) => kept !== undefined && kept.truncated === read.truncated
+        && kept.lines.length === outline.lines.length
+        && kept.lines.every((line, i) => key(line.text) === key(outline.lines[i]!.text));
+      if (kept !== undefined && sameLines((text) => text)) {
         kept.identity = identityOf(read);
         kept.controls = outline.controls;
-        // Semantic entry boundaries can change without changing visible text.
+        // Heading ids and semantic entry boundaries can change without changing visible text.
+        kept.headings = outline.headings;
         kept.entries = outline.entries;
         kept.control_evidence = read.control_evidence;
         kept.readAt = now();
@@ -1444,9 +1890,12 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
         kept.whole = true;
         return { changed: false };
       }
+      // Only keyboard focus moved, as a click moves it: the page reads as it did. The new read is the
+      // one kept, so its notes say where focus is now.
+      const focusMoved = sameLines(withoutFocusNotes);
       keepWhole(page, read, outline, next, firstBlock);
       // A read of one part replaced by the whole page is not a change the page made.
-      return kept?.whole ? { changed: true, previous: kept.lines } : { changed: false };
+      return kept?.whole && !focusMoved ? { changed: true, previous: kept.lines } : { changed: false };
     },
     age(page) {
       const read = reads.get(page);
@@ -1482,8 +1931,11 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
     locate(page, text, near) {
       const read = reads.get(page);
       let best: number | undefined;
+      const wanted = withoutFocusNotes(text);
       read?.lines.forEach((line, at) => {
-        if (line.text === text && (best === undefined || Math.abs(at + 1 - near) < Math.abs(best - near))) best = at + 1;
+        if (withoutFocusNotes(line.text) === wanted && (best === undefined || Math.abs(at + 1 - near) < Math.abs(best - near))) {
+          best = at + 1;
+        }
       });
       return best;
     },
@@ -1504,22 +1956,28 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
       if (!read) return undefined;
       const count = (lines: readonly OutlineLine[]) => {
         const counted = new Map<string, number>();
-        for (const line of lines) counted.set(line.text, (counted.get(line.text) ?? 0) + 1);
+        for (const line of lines) {
+          const key = withoutFocusNotes(line.text);
+          counted.set(key, (counted.get(key) ?? 0) + 1);
+        }
         return counted;
       };
-      // The same text as often as before is the same line; one more is new, one fewer went.
+      // The same text as often as before is the same line, wherever keyboard focus is; one more is
+      // new, one fewer went.
       const before = count(previous);
       const added: PageChanges['added'] = [];
       read.lines.forEach((line, at) => {
-        const left = before.get(line.text) ?? 0;
-        if (left > 0) before.set(line.text, left - 1);
+        const key = withoutFocusNotes(line.text);
+        const left = before.get(key) ?? 0;
+        if (left > 0) before.set(key, left - 1);
         else added.push({ number: at + 1, shown: read.shown[at]! });
       });
       const now = count(read.lines);
       const gone = previous.filter((line) => {
-        const left = now.get(line.text) ?? 0;
+        const key = withoutFocusNotes(line.text);
+        const left = now.get(key) ?? 0;
         if (left === 0) return true;
-        now.set(line.text, left - 1);
+        now.set(key, left - 1);
         return false;
       }).map((line) => line.text);
       return { url: read.url, title: read.title, added, gone };
@@ -1527,12 +1985,17 @@ export const createPageReadStore = (options: { now?: () => number; ttlMs?: numbe
     find(page, text) {
       const read = touch(page);
       if (!read?.whole) return undefined;
+      // A section reference names its heading, even if the visible excerpt ends before it.
+      const fragment = text.trim();
+      const headingLine = fragment.length > 1 && fragment.startsWith('#') ? read.headings.get(fragment.slice(1)) : undefined;
       // Slice AL — several texts, separated by `|`: a line holding any of them.
       const needles = findNeedles(text);
       const holds = (line: OutlineLine) => needles.find((needle) => line.text.toLowerCase().includes(needle));
       const needle = needles[0] ?? text.toLowerCase();
       // Each line with its number, which `from` reads on at.
-      const found = read.lines.flatMap((line, at) => holds(line) !== undefined ? [{ line, number: at + 1 }] : []);
+      const found = headingLine !== undefined
+        ? [{ line: read.lines[headingLine - 1]!, number: headingLine }]
+        : read.lines.flatMap((line, at) => holds(line) !== undefined ? [{ line, number: at + 1 }] : []);
       const shown: string[] = [];
       const included = new Set<number>();
       let sections = 0, size = 0;

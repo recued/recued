@@ -2,7 +2,8 @@ import Database from 'better-sqlite3';
 import { deriveSubDEK } from '@recued/crypto';
 import type { ChatPriorToolCall } from '@recued/contracts';
 import { expect, it } from 'vitest';
-import { createMailWorkEvidence, mailWorkEvidenceCall, MAIL_WORK_SOURCE_CATALOG_NOTE, MAIL_WORK_EVIDENCE_NOTE, MAIL_WORK_EVIDENCE_MAX_CHARS, parseMailWorkEvidence } from '../mail-work-evidence.js';
+import { createMailWorkEvidence, isEarlierWorkHandoff, mailWorkEvidenceCall, mailWorkHandoffWorkId, mailWorkTurnWorkId, MAIL_WORK_SOURCE_CATALOG_NOTE, MAIL_WORK_EVIDENCE_NOTE, MAIL_WORK_EVIDENCE_MAX_CHARS, parseMailWorkEvidence } from '../mail-work-evidence.js';
+import { mailWorkChatPrompt } from '../../../../apps/webclient/src/mail/mail-work-investigation.js';
 import { packMailWorkEnvelopes } from '../mail-work-egress-envelope.js';
 import { createChatStore, ensureChatSchema } from '../storage/chat-store.js';
 import { handleClearSessionBrief, handleGetSessionBrief } from '../chat-handler.js';
@@ -440,4 +441,81 @@ it.each([{ projection: [] }, { projection: [['one_value']] }, { projection: [[1,
   const restore = packMailWorkEnvelopes(packet)!;
   (packet.tool_results_since[0]!.result as any[])[4] = projection;
   expect(() => restore(packet)).toThrow('Mail work passages lost data');
+});
+
+// D-408 follow-up — one Chat follows one conversation, so following an email again after deleting its work hands the
+// new work to a Chat that still holds the deleted work's handoff, its notes in the owner's own words.
+const handoff = (id: string, owner_notes: string, goal = 'Plan the next step.') => mailWorkChatPrompt({ work: { id, revision: 1,
+  title: 'Cobalt request', goal, owner_notes, status: 'active', resolution_note: '', brief: null, reviewed_fingerprint: null,
+  created_at: 100, updated_at: 100, threads: [{ slug: 'mail', seed_record_id: 'seed', thread_id: 'thread', subject: 'Cobalt request' }] },
+  chat_session_id: 'chat', needs_review: false, sources: [], warnings: [] } as never);
+
+it('reads the work a handoff names, and nothing from any other text', () => {
+  expect(mailWorkHandoffWorkId(handoff('mw_a', 'Notes.'))).toBe('mw_a');
+  expect(mailWorkHandoffWorkId('Follow this work with me. {"work_id":"mw_a"}')).toBeNull();
+  expect(isEarlierWorkHandoff(handoff('mw_a', 'Notes.'), 'mw_b')).toBe(true);
+  expect(isEarlierWorkHandoff(handoff('mw_a', 'Notes.'), 'mw_a')).toBe(false);
+  expect(isEarlierWorkHandoff(handoff('mw_a', 'Notes.'), null)).toBe(false);
+  expect(isEarlierWorkHandoff('Do not contact anyone.', 'mw_b')).toBe(false);
+});
+
+it('follows the handoff being sent, else the stored work, else the latest handoff in the tail', () => {
+  const stored = { work_id: 'mw_stored' };
+  expect(mailWorkTurnWorkId(handoff('mw_sent', ''), stored, [handoff('mw_tail', '')])).toBe('mw_sent');
+  // A long Chat: the current work's handoff has left the tail, a deleted work's may still be in it.
+  expect(mailWorkTurnWorkId('Make it shorter.', stored, [handoff('mw_deleted', '')])).toBe('mw_stored');
+  expect(mailWorkTurnWorkId('Make it shorter.', null, [handoff('mw_old', ''), 'Hi.', handoff('mw_tail', '')])).toBe('mw_tail');
+  expect(mailWorkTurnWorkId('Make it shorter.', {}, ['Hi.'])).toBeNull();
+});
+
+it('carries none of a deleted work\'s handoff into new work in the same Chat, and keeps the owner\'s own messages', () => {
+  const deleted = handoff('mw_deleted', 'Client cancelled by phone; do not make an offer.');
+  const first = createMailWorkEvidence(null, deleted, true, 200, [], undefined, { id: 'mw_deleted' });
+  first.addOwnerStatement('Keep it under 400.');
+  expect(first.snapshot().work_id).toBe('mw_deleted');
+  const current = handoff('mw_new', '', 'Make an offer.');
+  // The Chat's unsummarised messages still hold the deleted work's handoff, beside the owner's own message.
+  const next = createMailWorkEvidence(first.snapshot(), current, true, 300, [deleted, 'Keep it under 400.'], undefined,
+    { id: 'mw_new', earlier: true });
+  expect(next.snapshot()).toMatchObject({ work_id: 'mw_new', earlier_work: true, owner_updates: ['Keep it under 400.'],
+    owner_updates_before_request: 1 });
+  expect(first.snapshot().earlier_work).toBeUndefined();
+  expect(next.serializable()).not.toContain('do not make an offer');
+  expect(parseMailWorkEvidence(next.serializable()!)).toEqual(next.snapshot());
+  // A later turn on the new work keeps its work, and still drops the deleted one's handoff.
+  const refined = createMailWorkEvidence(next.snapshot(), 'Make it shorter.', false, 400, [deleted, current], undefined, { id: 'mw_new' });
+  expect(refined.snapshot()).toMatchObject({ work_id: 'mw_new', earlier_work: true });
+  expect(refined.snapshot().owner_updates).not.toContain(deleted);
+  // It is this work's: the next work followed in the Chat starts without it unless it has earlier work of its own.
+  expect(createMailWorkEvidence(refined.snapshot(), handoff('mw_third', ''), true, 500, [], undefined, { id: 'mw_third' })
+    .snapshot().earlier_work).toBeUndefined();
+  expect(refined.snapshot().owner_updates.at(-1)).toBe('Make it shorter.');
+});
+
+it('drops a deleted work\'s handoff already carried, keeping the order before and after the request', () => {
+  const deleted = handoff('mw_deleted', 'Do not make an offer.');
+  const carried = { ...createMailWorkEvidence(null, handoff('mw_new', ''), true, 200, [], undefined, { id: 'mw_new' }).snapshot(),
+    owner_updates: [deleted, 'Keep it under 400.', 'Ask me first.'], owner_updates_before_request: 2 };
+  const next = createMailWorkEvidence(carried, 'Make it shorter.', false, 300, [], undefined, { id: 'mw_new' });
+  expect(next.snapshot()).toMatchObject({ owner_updates: ['Keep it under 400.', 'Ask me first.', 'Make it shorter.'],
+    owner_updates_before_request: 1 });
+});
+
+it('keeps the same work\'s earlier handoff as before, and drops nothing without a current work', () => {
+  const earlier = handoff('mw_same', 'Notes one.');
+  const first = createMailWorkEvidence(null, earlier, true, 200, [], undefined, { id: 'mw_same' });
+  const again = createMailWorkEvidence(first.snapshot(), handoff('mw_same', 'Notes two.'), true, 300, [earlier], undefined, { id: 'mw_same' });
+  expect(again.snapshot().owner_updates).toEqual([earlier]);
+  const unknown = createMailWorkEvidence(null, 'Investigate.', true, 200, [handoff('mw_other', 'Notes.')]);
+  expect(unknown.snapshot().owner_updates).toHaveLength(1);
+  expect(unknown.snapshot().work_id).toBeUndefined();
+});
+
+it('refuses stored evidence whose work is not a plain id', () => {
+  const stored = JSON.parse(createMailWorkEvidence(null, handoff('mw_a', ''), true, 200, [], undefined, { id: 'mw_a' }).serializable()!);
+  expect(parseMailWorkEvidence(JSON.stringify({ ...stored, work_id: '' }))).toBeNull();
+  expect(parseMailWorkEvidence(JSON.stringify({ ...stored, work_id: 7 }))).toBeNull();
+  expect(parseMailWorkEvidence(JSON.stringify({ ...stored, earlier_work: false }))).toBeNull();
+  const { work_id: _, ...older } = stored;
+  expect(parseMailWorkEvidence(JSON.stringify(older))?.work_id).toBeUndefined();
 });

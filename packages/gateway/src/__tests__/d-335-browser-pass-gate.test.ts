@@ -209,6 +209,23 @@ describe('D-402 slice H4d — the ask says a pass for a recipe that names its br
 });
 
 describe('D-335 slice F — the ask offers the pass, in place of "Allow this session"', () => {
+  it('names the target, direction and distance of a wheel gesture in the approval', () => {
+    const held = checkpoint({
+      tool_slug: 'dom-act',
+      browser_target: {
+        site: 'github.com', title: 'Schedule',
+        steps: [{ role: 'region', label: 'Timeline', protected: false }],
+      },
+    });
+    const built = buildPreflightAsk({
+      checkpoint: { ...held, step_state: { click: { input: {
+        page: RESOLVED.page, steps: [{ do: 'wheel', ref: 'e12', direction: 'down', pixels: 280 }],
+      } } } },
+      context: context({ tool_slug: 'dom-act' }),
+    });
+    expect(built.message.text).toContain('Uses the mouse wheel down 280 CSS pixels over the region “Timeline”.');
+  });
+
   it('offers both site answers between approve and deny, and says what each allows', () => {
     const built = buildPreflightAsk({ checkpoint: checkpoint(), context: context() });
     expect(built.options).toEqual([

@@ -52,6 +52,9 @@ import {
   parseOpId,
   resolveTrustCeiling,
   stripCorePrefix,
+  ownerAutomation,
+  ownerRunByHand,
+  stepTrustCeiling,
   type AuthorizationProvenance,
   type BrowserActSecret,
   type ExecutionSource,
@@ -60,9 +63,11 @@ import {
   type OwnerOverridePolicy,
   type RecipeDefinition,
   type RiskTier,
+  type TrustCeiling,
 } from '@recued/contracts';
 import { describeCatalogAuthority } from '@recued/engine';
 import type { PackOpResolution } from '@recued/recipes';
+import { recipeAiDecidedWrites, recipeOwnerOnlyWrites } from './trigger-preapproval-ops.js';
 
 export interface RecipeAskLookups {
   /** The catalog each installed pack's operations run on (`buildPackOpResolution`). */
@@ -156,10 +161,12 @@ const asked = (risk: string, provenance: AuthorizationProvenance | undefined): G
 };
 
 /** The run's own gate, for a simple ingredient of this tier, as `source`, with the owner's ruling. */
-const gateAnswer = (slug: string, risk_tier: RiskTier, source: ExecutionSource, lookups: RecipeAskLookups): GateAnswer => {
+const gateAnswer = (
+  slug: string, risk_tier: RiskTier, source: ExecutionSource, lookups: RecipeAskLookups, ceiling?: TrustCeiling,
+): GateAnswer => {
   const owner_override = lookups.ownerRuling?.(slug, slug);
   const decision = admitByOpRisk({
-    slug, risk_tier, ceiling: resolveTrustCeiling(source), source,
+    slug, risk_tier, ceiling: ceiling ?? resolveTrustCeiling(source), source,
     ...(owner_override !== undefined ? { owner_override } : {}),
   });
   return decision.verdict === 'admit' ? NEVER
@@ -180,6 +187,7 @@ const specAnswer = (
   source: ExecutionSource,
   lookups: RecipeAskLookups,
   manifest?: IngredientManifest,
+  ceiling?: TrustCeiling,
 ): GateAnswer => {
   if (spec === undefined) return UNREAD;
   const owner_override = lookups.ownerRuling?.(catalog_slug, spec.operation_id ?? operation);
@@ -188,7 +196,7 @@ const specAnswer = (
     operation_id: operation,
     profile: { catalog_slug, allowed_operations: [operation] },
     catalog_slug,
-    ceiling: resolveTrustCeiling(source),
+    ceiling: ceiling ?? resolveTrustCeiling(source),
     ...(manifest?.default_policy !== undefined ? { default_policy: manifest.default_policy } : {}),
     ...(owner_override !== undefined ? { owner_override } : {}),
     ...(honorsAuthoredNever(source) ? { honor_authored_never: true } : {}),
@@ -226,10 +234,12 @@ const gateHow = (answer: GateAnswer): Pick<RecipeStepAsk, 'risk_tier' | 'pre_lif
 const strictest = (answers: readonly GateAnswer[]): GateAnswer =>
   answers.find((answer) => answer.verdict === 'still') ?? answers.find((answer) => answer.verdict === 'ahead') ?? NEVER;
 
-const kernelOpAnswer = (opId: string, source: ExecutionSource, lookups: RecipeAskLookups): GateAnswer & { readonly slug?: string } => {
+const kernelOpAnswer = (
+  opId: string, source: ExecutionSource, lookups: RecipeAskLookups, ceiling?: TrustCeiling,
+): GateAnswer & { readonly slug?: string } => {
   const entry = getKernelOp(opId);
   if (entry !== undefined && typeof entry.backing_slug === 'string' && entry.backing_slug.length > 0) {
-    return { ...gateAnswer(entry.backing_slug, entry.risk, source, lookups), slug: entry.backing_slug };
+    return { ...gateAnswer(entry.backing_slug, entry.risk, source, lookups, ceiling), slug: entry.backing_slug };
   }
   // A vendor-neutral op (`core.crm.*`) runs on the operation of whichever CRM the run binds. A
   // read cannot ask the owner. A write asks when any CRM the owner has would ask for it, each
@@ -244,7 +254,7 @@ const kernelOpAnswer = (opId: string, source: ExecutionSource, lookups: RecipeAs
   if (targets === undefined || targets.length === 0) return UNREAD;
   return strictest(targets.map((target) => {
     const manifest = lookups.getManifest(target.catalog_slug) ?? undefined;
-    return specAnswer(target.catalog_slug, target.operation, catalogSpec(manifest, target.operation), source, lookups, manifest);
+    return specAnswer(target.catalog_slug, target.operation, catalogSpec(manifest, target.operation), source, lookups, manifest, ceiling);
   }));
 };
 
@@ -288,6 +298,12 @@ interface Reading {
   readonly lookups: RecipeAskLookups;
   /** The recipes on the path to this one, itself included: one run again is not read again. */
   readonly held: ReadonlySet<string>;
+  /** D-409 — this recipe's steps whose write an AI decides, in a run the owner starts by hand: the run's gate
+   *  gives them the AI's ceiling, so they are read at it here too. */
+  readonly aiDecided?: ReadonlySet<string>;
+  /** D-409 ruling 8 — this recipe's steps whose write only the owner sees and whose record no AI step picks, in the
+   *  owner's automation: the run's gate lets them through, so they are read that way here too. */
+  readonly ownerOnly?: ReadonlySet<string>;
 }
 
 const stepIdOf = (step: unknown, index: number): string =>
@@ -311,12 +327,16 @@ const classifyStep = (
 ): RecipeStepAsk[] => {
   const { source, lookups } = reading;
   const step_id = stepIdOf(step, index);
+  // D-409 — a write an AI step decided in the owner's own run, and a write only the owner sees in the owner's
+  // automation, are read at the ceiling the run's gate gives them.
+  const marks = { ai_decided: reading.aiDecided?.has(step_id) === true, owner_only: reading.ownerOnly?.has(step_id) === true };
+  const ceiling = marks.ai_decided || marks.owner_only ? stepTrustCeiling(source, resolveTrustCeiling(source), marks) : undefined;
   const at = { step_id, recipe_id, via };
   if (!isRecord(step)) return [{ ...at, ...UNREAD }];
   if (typeof step.transform === 'string' || typeof step.guard === 'string') return [{ ...at, verdict: 'never' }];
   /** A catalog operation's step, then the steps of the recipe it runs. */
   const catalogStep = (catalog_slug: string, operation: string, manifest: IngredientManifest | undefined): RecipeStepAsk[] => {
-    const answer = specAnswer(catalog_slug, operation, catalogSpec(manifest, operation), source, lookups, manifest);
+    const answer = specAnswer(catalog_slug, operation, catalogSpec(manifest, operation), source, lookups, manifest, ceiling);
     const own: RecipeStepAsk = { ...at, verdict: answer.verdict, ...(answer.reason !== undefined ? { reason: answer.reason } : {}), ...gateHow(answer),
       slug: catalog_slug, ...(answer.operation_id !== undefined ? { operation_id: answer.operation_id } : {}),
       ...(asksAi(catalog_slug, lookups) ? { ai: true as const } : {}) };
@@ -333,7 +353,7 @@ const classifyStep = (
     const parsed = parseOpId(step.op);
     if (parsed === null) return [{ ...at, ...UNREAD }];
     if (parsed.tier === 'kernel') {
-      const answer = kernelOpAnswer(step.op, source, lookups);
+      const answer = kernelOpAnswer(step.op, source, lookups, ceiling);
       const slug = answer.slug ?? getKernelOp(step.op)?.backing_slug;
       const base: RecipeStepAsk = { ...at, verdict: answer.verdict, ...(answer.reason !== undefined ? { reason: answer.reason } : {}), ...gateHow(answer),
         ...(slug !== undefined ? { slug } : {}), ...(asksAi(slug, lookups) ? { ai: true as const } : {}),
@@ -349,7 +369,7 @@ const classifyStep = (
     const input = isRecord(step.input) ? step.input : undefined;
     const backing = kernelOpForBackingSlug(step.ingredient);
     if (backing !== undefined) {
-      const answer = kernelOpAnswer(backing, source, lookups);
+      const answer = kernelOpAnswer(backing, source, lookups, ceiling);
       const base: RecipeStepAsk = { ...at, verdict: answer.verdict, ...(answer.reason !== undefined ? { reason: answer.reason } : {}), ...gateHow(answer),
         slug: step.ingredient, ...(asksAi(step.ingredient, lookups) ? { ai: true as const } : {}),
         ...(SAVES_FILES.has(stripCorePrefix(step.ingredient)) ? { saves_files: true as const } : {}) };
@@ -364,7 +384,7 @@ const classifyStep = (
       return catalogStep(manifest.slug ?? step.ingredient, operation, manifest);
     }
     if (manifest.risk_tier === undefined) return [{ ...at, ...UNREAD, slug: step.ingredient }];
-    const answer = gateAnswer(step.ingredient, manifest.risk_tier, source, lookups);
+    const answer = gateAnswer(step.ingredient, manifest.risk_tier, source, lookups, ceiling);
     return [{ ...at, verdict: answer.verdict, ...(answer.reason !== undefined ? { reason: answer.reason } : {}), ...gateHow(answer),
       slug: step.ingredient, ...(asksAi(step.ingredient, lookups) ? { ai: true as const } : {}) }];
   }
@@ -378,7 +398,14 @@ const classifySteps = (recipe: RecipeDefinition, via: readonly string[], reading
     ...((recipe.steps ?? []) as unknown[]),
     ...((recipe.trigger_steps ?? []) as unknown[]),
   ];
-  return steps.flatMap((step, index) => classifyStep(step, index, recipe.recipe_id, via, reading));
+  // D-409 — read once per recipe, as the run reads it once (`recipeAiDecidedWrites`, `recipeOwnerOnlyWrites`).
+  const opDeps = { manifestOf: reading.lookups.getManifest, packs: reading.lookups.packOps() };
+  const aiDecided = ownerRunByHand(reading.source) ? recipeAiDecidedWrites(recipe, opDeps) : undefined;
+  const ownerOnly = ownerAutomation(reading.source) ? recipeOwnerOnlyWrites(recipe, opDeps) : undefined;
+  const { aiDecided: _parentAi, ownerOnly: _parentOwner, ...base } = reading;
+  const forRecipe: Reading = { ...base, ...(aiDecided !== undefined ? { aiDecided } : {}),
+    ...(ownerOnly !== undefined ? { ownerOnly } : {}) };
+  return steps.flatMap((step, index) => classifyStep(step, index, recipe.recipe_id, via, forRecipe));
 };
 
 /** D-402 slice F1 — what each step of this recipe, and of a recipe it runs, does about asking the

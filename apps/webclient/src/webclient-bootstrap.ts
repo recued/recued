@@ -261,7 +261,7 @@ import {
   ACCOUNT_MENU_STYLES_MARKER,
   type AccountMenuMount,
 } from './shell/account-menu.js';
-import { humanizeRpcError } from './shell/rpc-error-copy.js';
+import { classifyRpcError, humanizeRpcError } from './shell/rpc-error-copy.js';
 import { listAllRecipes, listAllTools } from './shell/paged-lists.js';
 import { runSelfPairRevocation } from './shell/server-profile-revocation.js';
 import {
@@ -381,7 +381,10 @@ import { createRecentWorkRecords } from './data/recent-work-records.js';
 import { createRecentReferenceChoices } from './data/recent-reference-choices.js';
 import { createPinnedRecords } from './data/pinned-records.js';
 import { createReaderStateStore } from './data/reader-state.js';
-import { bootstrapMailWorkRoute } from './mail/mail-work-route.js';
+import { bootstrapMailWorkRoute, mailWorkEmailHref, mailThreadChatHref } from './mail/mail-work-route.js';
+import { readExactRecordLink } from './data/exact-record-link.js';
+import { replyDraftQuestion } from './chat/mail-reply-draft.js';
+import { openRecordChat } from './chat/record-chat-open.js';
 import { MAIL_WORK_REVIEW_TIMEOUT_MS } from '@recued/contracts';
 import { bootstrapPreapprovalRoute, preapprovalHref, removePreapproval } from './approvals/preapproval-route.js';
 import { bootstrapLocalChangesRoute } from './approvals/local-change-sets-route.js';
@@ -659,6 +662,7 @@ import {
   parseChatCarryOnAddress,
   parseDataEntityVerificationAddress,
   parseFileSourceSlug,
+  parseMailSourceSlug,
   parseLogsRunAddress,
   parseRouteFromHash,
   parseShellRoute,
@@ -817,6 +821,7 @@ import type {
   WebhooksRetireCaller,
   WebhooksTestDeliveryCaller,
   WebhooksRetentionPruneCaller,
+  WebhooksDeliveryKeepCaller,
   WebhooksDeadLetterListCaller,
   WebhooksDeadLetterRequeueCaller,
   WebhooksDeadLetterResolveCaller,
@@ -3896,6 +3901,44 @@ export const bootstrapWebclient = async (
   /** A draft another surface hands to Chat, for the address it goes to: an asset's question, or
    *  D-343's reply to today's evening notice. Taken by the mount for that address only. */
   let pendingChatHandoff: { hash: string; draft: ChatRouteRecoveryDraft } | undefined;
+  /** D-408 — a passage question on its way to an email's thread Chat, for the address that opens it. */
+  let pendingThreadChatQuestion: { hash: string; question: string; shortcut?: import('./data/record-link-insert.js').PreparedRecordLink['shortcut'] } | undefined;
+  /** D-408 slice 3 — a record's lasting Chat, or a new Chat on a server without them. */
+  const recordChatDeps: import('./chat/record-chat-open.js').RecordChatOpenDeps = {
+    open: record => rpcConn.call('record_chat.open', { record }),
+    createSession: args => rpcConn.call('chat.session.create', args),
+    go: (hash, draft) => { pendingChatHandoff = { hash, draft }; navigateHash(hash); },
+  };
+  const openWorkRecordChat = (kind: 'project' | 'booking' | 'commitment', record: import('./data/record-link-insert.js').PreparedRecordLink,
+    question: string): Promise<void> => {
+    const target = record.reference.target as { tab?: string; id?: string };
+    const draft = { text: question, protected: true, modelSourceId: null, selectedRecords: [record] };
+    return typeof target.id === 'string' && target.id && target.tab === kind
+      ? openRecordChat(recordChatDeps, { kind, id: target.id }, record.reference.title, draft)
+      : (recordChatDeps.go(serializeShellRoute('chat', 'new'), draft), Promise.resolve());
+  };
+  /** D-408 — the composer hands a saved reply to its email's thread Chat: the Chat opens with the draft quoted and the
+   *  email attached, and an answer there can update that draft. A server without it, or one where the owner must first
+   *  choose among investigations, opens the thread's Chat the ordinary way with the same question. */
+  const composeAskChat = async (args: { email: { slug: string; record_id: string }; draft_id: string; revision: number; body: string }): Promise<void> => {
+    const question = replyDraftQuestion(args.body);
+    let linked: import('@recued/contracts').MailWorkThreadChatResult | undefined;
+    try { linked = await rpcConn.call('mail.work.revise_draft', { email: args.email, draft_id: args.draft_id, revision: args.revision }); }
+    catch (error) { if (classifyRpcError(error).code !== 'unknown_method') throw error; }
+    if (linked?.state === 'ready') {
+      const session = await rpcConn.call('chat.session.create', { creation_id: linked.chat_session_id, title: linked.title });
+      const record = await readExactRecordLink({ tab: 'mail', collectionSlug: args.email.slug, recordId: args.email.record_id,
+        hash: mailWorkEmailHref(args.email) }, { source: dataCollectionGetCaller }, doc?.defaultView?.location.href ?? doc?.URL ?? '');
+      const hash = serializeChatSessionAddress({ sessionId: session.session_id });
+      pendingChatHandoff = { hash, draft: { text: question, protected: true, modelSourceId: null,
+        ...(record.state === 'ready' ? { selectedRecords: [{ reference: record.match }] } : {}) } };
+      navigateHash(hash);
+      return;
+    }
+    const hash = mailThreadChatHref(args.email);
+    pendingThreadChatQuestion = { hash, question };
+    navigateHash(hash);
+  };
   let pendingYoursFileAttachment: { assetId: string; assetName: string } | undefined;
   let pendingWorkPrompt: { hash: string; prompt: string; repeat?: boolean; mailWork?: import('@recued/contracts').MailWorkReadRequest } | undefined;
   let pendingPromptRecovery: { hash: string; entry: PromptDraftEntry } | undefined;
@@ -3929,6 +3972,7 @@ export const bootstrapWebclient = async (
   const mailDraftCallers: import('./mail/mail-compose-host.js').MailDraftCallers = {
     create: args => rpcConn.call('mail.drafts.create', args),
     get: args => rpcConn.call('mail.drafts.get', args),
+    readReplyOriginal: args => rpcConn.call('collection.mail.message.get', args),
     list: args => rpcConn.call('mail.drafts.list', args),
     update: args => rpcConn.call('mail.drafts.update', args),
     delete: args => rpcConn.call('mail.drafts.delete', args),
@@ -8195,6 +8239,7 @@ export const bootstrapWebclient = async (
     createReplacement: switchWorkTracker.track(args => rpcConn.call('mail.follow_up.replacement.create', args)),
     getDeliveryReport: args => rpcConn.call('mail.follow_up.delivery_report.get', args),
     setReplyNotification: switchWorkTracker.track(args => rpcConn.call('mail.follow_up.reply_notification.set', args)),
+    setReplyPreparation: switchWorkTracker.track(args => rpcConn.call('mail.follow_up.reply_preparation.set', args)),
     list: args => rpcConn.call('mail.follow_up.list', args),
   };
   const composeReplyWatch: NonNullable<import('./mail/mail-compose-host.js').MailComposeDeps['replyWatch']> = {
@@ -9701,6 +9746,11 @@ export const bootstrapWebclient = async (
     options.enableConnectionsEnrollPanel === false
       ? undefined
       : (args) => rpcConn.call('webhook.delivery.retention.prune', args);
+  // D-201 (2026-11-28) — "Keep this message": keep one delivery past retention, or stop keeping it.
+  const webhooksDeliveryKeepCaller: WebhooksDeliveryKeepCaller | undefined =
+    options.enableConnectionsEnrollPanel === false
+      ? undefined
+      : (args) => rpcConn.call('webhook.delivery.keep', args);
   // D-201 Slice 10C — change which events an existing webhook takes. A server
   // older than 10C projects no event catalog, so the card offers no editor.
   const webhooksUpdateCaller: WebhooksUpdateCaller | undefined =
@@ -10032,6 +10082,9 @@ export const bootstrapWebclient = async (
         list: () => rpcConn.call('collection.contract.listCallerPreapprovals', undefined),
         stopAllowing: (args: Parameters<CallerPreapprovalPanelCallers['stopAllowing']>[0]) =>
           rpcConn.call('collection.contract.stopAllowing', args),
+        // D-409 ruling 12 — a recipe's page lists its automations' "Always allow" too.
+        listTriggers: () => rpcConn.call('collection.contract.listTriggerPreapprovals', undefined),
+        revokeTrigger: (args: { id: string }) => rpcConn.call('collection.contract.revokeTriggerPreapproval', args),
       };
   // D-348 — the chains the owner's approvals teach: a request they repeat, and its rule (same
   // panel gate and the same owner-only family).
@@ -10517,6 +10570,8 @@ export const bootstrapWebclient = async (
     rpcConn.call('storage.purge.preview', args);
   const storagePurgeRunCaller = (args: import('@recued/contracts').StoragePurgeRunRequest) =>
     rpcConn.call('storage.purge.run', args);
+  const storageKeepFromCaller = (args: import('@recued/contracts').StorageKeepFromRequest) =>
+    rpcConn.call('storage.copies.keep_from', args);
   const storageRecordsExportCaller = async (args: { owner: import('@recued/contracts').RecordsPackRef; entity: string; format: 'csv' }) => {
     const exported = await rpcConn.call('records.export', args);
     return { csv: 'csv' in exported ? exported.csv : '' };
@@ -11059,7 +11114,8 @@ export const bootstrapWebclient = async (
           : {}),
         ...(callerPreapprovalCallers !== undefined
           ? { callerPreapprovals: { ...callerPreapprovalCallers,
-              stopAllowing: switchWorkTracker.track(callerPreapprovalCallers.stopAllowing) } }
+              stopAllowing: switchWorkTracker.track(callerPreapprovalCallers.stopAllowing),
+              revokeTrigger: switchWorkTracker.track(callerPreapprovalCallers.revokeTrigger) } }
           : {}),
         ...(scopedSuggestionsListCaller !== undefined
           && scopedSuggestionsAcceptCaller !== undefined
@@ -11519,6 +11575,9 @@ export const bootstrapWebclient = async (
               webhooksRetentionPruneCaller: switchWorkTracker.track(
                 webhooksRetentionPruneCaller,
               ),
+              ...(webhooksDeliveryKeepCaller !== undefined
+                ? { webhooksDeliveryKeepCaller: switchWorkTracker.track(webhooksDeliveryKeepCaller) }
+                : {}),
               ...(webhooksUpdateCaller !== undefined
                 ? { webhooksUpdateCaller: switchWorkTracker.track(webhooksUpdateCaller) }
                 : {}),
@@ -12001,7 +12060,8 @@ export const bootstrapWebclient = async (
           // D-402 slice F4d — who runs the recipe without asking, on its page.
           ...(callerPreapprovalCallers !== undefined
             ? { callerPreapprovals: { ...callerPreapprovalCallers,
-                stopAllowing: switchWorkTracker.track(callerPreapprovalCallers.stopAllowing) } }
+                stopAllowing: switchWorkTracker.track(callerPreapprovalCallers.stopAllowing),
+              revokeTrigger: switchWorkTracker.track(callerPreapprovalCallers.revokeTrigger) } }
             : {}),
           // D-319 — "Running as": switching a recipe on, a dish's switch and
           // Settings, Make this the main one, Remove, and what a new dish
@@ -12064,6 +12124,7 @@ export const bootstrapWebclient = async (
         mountDiscover: (host) => {
           recipeDiscover = mountRecipeDiscovery({
             host,
+            scrollRoot: appShell.contentRoot,
             ...(options.document !== undefined ? { document: options.document } : {}),
             installBySlug: switchWorkTracker.track(recipeInstallBySlugCaller),
             listInstalled: recipesListCaller,
@@ -12123,7 +12184,8 @@ export const bootstrapWebclient = async (
       const parsedDataRoute = hashSource === null
         ? null
         : parseShellRoute(hashSource.getHash());
-      const fileSourceSlug = parsedDataRoute === null ? null : parseFileSourceSlug(parsedDataRoute);
+      const collectionSourceSlug = parsedDataRoute === null ? null
+        : parseFileSourceSlug(parsedDataRoute) ?? parseMailSourceSlug(parsedDataRoute);
       const sourceRecordAddress = parsedDataRoute === null
         ? null
         : parseSourceRecordAddress(parsedDataRoute);
@@ -12259,10 +12321,15 @@ export const bootstrapWebclient = async (
           pendingPromptRecovery = { hash, entry: structuredClone(entry) }; navigateHash(hash); return true;
         },
         projectItemsCaller: dataProjectItemsCaller, projectAttentionCaller: dataProjectAttentionCaller, projectViewMemory,
+        projectCopyCallers: {
+          source: args => rpcConn.call('work_entity.project.copy.source', args),
+          create: switchWorkTracker.track(args => rpcConn.call('work_entity.project.copy.create', args)),
+        },
         workEntityGetCaller: dataWorkEntityGetCaller,
         onOwnerRecordOpened: ref => { void rpcConn.call('yours.change', { action: 'navigation.open', ref }).catch(() => {}); },
         workEntityUpsertCaller: dataWorkEntityUpsertCaller,
         taskMarkDoneCaller: dataTaskMarkDoneCaller,
+        taskRepeatChangeCaller: switchWorkTracker.track(args => rpcConn.call('work_entity.task.repeat.change', args)),
         commitmentCloseCaller: dataCommitmentCloseCaller,
         refundCreditCallers: {
           read: args => rpcConn.call('work_entity.refund_credits.read', args),
@@ -12358,6 +12425,7 @@ export const bootstrapWebclient = async (
         },
         mailCompose: {
           recovery: mailRecovery,
+          askChatAboutDraft: composeAskChat,
           serverTimeZone: getServerTimeZone,
           drafts: mailDraftCallers, replyWatch: composeReplyWatch,
           listMailInstances: () => rpcConn.call('collection.mail.list', undefined),
@@ -12425,36 +12493,30 @@ export const bootstrapWebclient = async (
           const hash = sessionId === null ? serializeShellRoute('chat', 'new') : serializeShellRoute('chat', 'session', sessionId);
           pendingChatFile = { hash, file }; navigateHash(hash);
         },
+        // D-408 slice 3 — each record's "Chat about this" reopens its lasting Chat (`record-chat-open.ts`).
         onAskContact: contactContext => {
-          const hash = serializeShellRoute('chat', 'new');
-          pendingChatHandoff = { hash, draft: { text: 'What should I know about this contact?', protected: true, modelSourceId: null, contactContext } };
-          navigateHash(hash);
+          void openRecordChat(recordChatDeps, { kind: 'contact', id: contactContext.id }, contactContext.name,
+            { text: 'What should I know about this contact?', protected: true, modelSourceId: null, contactContext });
         },
         onAskCalendarEvent: (calendarContext, question) => {
-          const hash = serializeShellRoute('chat', 'new');
-          pendingChatHandoff = { hash, draft: { text: question, protected: true, modelSourceId: null, calendarContext } };
-          navigateHash(hash);
+          void openRecordChat(recordChatDeps, { kind: 'calendar_event', slug: calendarContext.slug, record_id: calendarContext.recordId,
+            ...(calendarContext.incarnation ? { incarnation: calendarContext.incarnation } : {}) }, calendarContext.name,
+          { text: question, protected: true, modelSourceId: null, calendarContext });
         },
         onAskProject: record => {
-          const hash = serializeShellRoute('chat', 'new');
-          pendingChatHandoff = { hash, draft: { text: 'What needs attention in this project, and what should I do next?', protected: true, modelSourceId: null, selectedRecords: [record] } };
-          navigateHash(hash);
+          void openWorkRecordChat('project', record, 'What needs attention in this project, and what should I do next?');
         },
         onAskBooking: record => {
-          const hash = serializeShellRoute('chat', 'new');
-          pendingChatHandoff = { hash, draft: { text: 'What should I know about this booking?', protected: true, modelSourceId: null, selectedRecords: [record] } };
-          navigateHash(hash);
+          void openWorkRecordChat('booking', record, 'What should I know about this booking?');
         },
         onAskCommitment: record => {
-          const hash = serializeShellRoute('chat', 'new');
-          pendingChatHandoff = { hash, draft: { text: 'What should I know about this commitment?', protected: true, modelSourceId: null, selectedRecords: [record] } };
-          navigateHash(hash);
+          void openWorkRecordChat('commitment', record, 'What should I know about this commitment?');
         },
-        // D-406 (Q5) — "Chat about this" on an email: a new chat with it added as a record, as "Add records" adds one,
-        // so the message the owner sends has it read before the first round (slice 2's `mail_refs`).
-        onAskMail: record => {
-          const hash = serializeShellRoute('chat', 'new');
-          pendingChatHandoff = { hash, draft: { text: 'What should I know about this email?', protected: true, modelSourceId: null, selectedRecords: [record] } };
+        onAskMail: email => navigateHash(mailThreadChatHref(email)),
+        mailThreadChatStatus: args => rpcConn.call('mail.work.thread_chat_status', args),
+        onAskMailPassage: (email, question, shortcut) => {
+          const hash = mailThreadChatHref(email);
+          pendingThreadChatQuestion = { hash, question, ...(shortcut ? { shortcut } : {}) };
           navigateHash(hash);
         },
         onAskSelection: (record, question) => {
@@ -12465,6 +12527,7 @@ export const bootstrapWebclient = async (
         fileUsageCaller: args => rpcConn.call('data.file.usage', args),
         fileRenameCaller: args => switchWorkTracker.track((input: typeof args) => rpcConn.call('data.file.rename', input))(args),
         fileMutateCaller: args => switchWorkTracker.track((input: typeof args) => rpcConn.call('data.file.mutate', input))(args),
+        fileRestoreVersionCaller: switchWorkTracker.track(args => rpcConn.call('data.file.versions.restore', args)),
         // D-267 — Today's zero-state capture button. The SAME shared opener the
         // drawer seat and the chat composer chip use, so a capture made from
         // Today is indistinguishable from one made anywhere else.
@@ -12481,21 +12544,21 @@ export const bootstrapWebclient = async (
             : {}),
         ...(sourceRecordAddress !== null
           ? { initialCollectionSlug: sourceRecordAddress.collectionSlug }
-          : fileSourceSlug !== null ? { initialCollectionSlug: fileSourceSlug } : {}),
+          : collectionSourceSlug !== null ? { initialCollectionSlug: collectionSourceSlug } : {}),
         ...(sourceRecordAddress !== null
           ? { initialEntityId: sourceRecordAddress.recordId }
           : sourceRecordVerificationAddress !== null
             ? { initialEntityId: sourceRecordVerificationAddress.recordId }
             : dataEntityVerificationAddress !== null
               ? { initialEntityId: dataEntityVerificationAddress.entityId }
-          : fileSourceSlug === null && deepLinkSegment('data', 1) !== undefined
+          : collectionSourceSlug === null && deepLinkSegment('data', 1) !== undefined
             ? { initialEntityId: deepLinkSegment('data', 1) }
             : {}),
         // D-315 §6 — the third level of a tab that has one (Mail facts).
         ...(sourceRecordAddress === null
           && sourceRecordVerificationAddress === null
           && dataEntityVerificationAddress === null
-          && fileSourceSlug === null
+          && collectionSourceSlug === null
           && deepLinkSegment('data', 2) !== undefined
           ? { initialDetailId: deepLinkSegment('data', 2) }
           : {}),
@@ -13141,6 +13204,10 @@ export const bootstrapWebclient = async (
         // performs a fresh mailbox-capability read and opens only when at least
         // one Source can send. No mailbox/read-only/error stays in Chat with a
         // direct Connections handoff rather than opening a dead dialog.
+        mailReplyDrafts: {
+          get: args => rpcConn.call('collection.mail.message.get', args),
+          conversation: args => rpcConn.call('collection.mail.conversation.get', args),
+        },
         mailCompose: {
           recovery: mailRecovery,
           drafts: mailDraftCallers, replyWatch: composeReplyWatch,
@@ -13223,10 +13290,14 @@ export const bootstrapWebclient = async (
       return withTrackedServerSwitchWork({
         ...chatRoute,
         navigateDeepLink: (hash: string): boolean => {
-          const address = parseChatPlanAddress(parseShellRoute(hash));
-          if (address === null || !chatRoute.openPlanLanding(address)) {
-            return false;
-          }
+          const route = parseShellRoute(hash);
+          const plan = parseChatPlanAddress(route);
+          const answer = parseChatAnswerAddress(route);
+          const session = parseChatSessionAddress(route);
+          const opened = plan !== null ? chatRoute.openPlanLanding(plan)
+            : answer !== null ? chatRoute.openBranchLanding(answer.sessionId, answer.messageId)
+              : session !== null && chatRoute.openBranchLanding(session.sessionId);
+          if (!opened) return false;
           chatHistory.adopt(chatHierarchicalAddress(hash));
           return true;
         },
@@ -14055,6 +14126,7 @@ export const bootstrapWebclient = async (
         storageKindsCaller,
         storagePurgePreviewCaller,
         storagePurgeRunCaller: switchWorkTracker.track(storagePurgeRunCaller),
+        storageKeepFromCaller: switchWorkTracker.track(storageKeepFromCaller),
         storageRecordsExportCaller,
         storageRunsExportCaller,
         ...(housekeepingPanelDriftReadCaller !== undefined
@@ -14350,12 +14422,14 @@ export const bootstrapWebclient = async (
       const address = hashSource ? parseShellRoute(hashSource.getHash()) : null;
       const replyWatchRoute = address?.segments[0] === 'reply-watch';
       const replyWatchTarget = replyWatchRoute ? parseMailFollowUpAddress(address!.segments) : null;
-      if (address && address.segments.length > 0 && !replyWatchRoute) {
+      const draftMailbox = address?.segments[0] === 'drafts' && address.segments.length === 2 ? address.segments[1] : undefined;
+      if (address && address.segments.length > 0 && !replyWatchRoute && draftMailbox === undefined) {
         activeSettingsRoute = null;
         return bootstrapMailWorkRoute({
           root: appShell.contentRoot, segments: address.segments,
           callers: {
             list: args => rpcConn.call('mail.work.list', args),
+            threadChat: args => rpcConn.call('mail.work.thread_chat', args),
             get: args => rpcConn.call('mail.work.get', args),
             create: args => rpcConn.call('mail.work.create', args),
             update: args => rpcConn.call('mail.work.update', args),
@@ -14363,10 +14437,22 @@ export const bootstrapWebclient = async (
             review: args => rpcConn.call('mail.work.review', args, { timeout: MAIL_WORK_REVIEW_TIMEOUT_MS }),
             search: args => rpcConn.call('mail.work.search', args),
             openChat: args => rpcConn.call('chat.session.create', args),
+            prepareEmail: async email => {
+              const result = await readExactRecordLink({
+                tab: 'mail', collectionSlug: email.slug, recordId: email.record_id, hash: mailWorkEmailHref(email),
+              }, { source: dataCollectionGetCaller }, doc.defaultView?.location.href ?? doc.URL);
+              if (result.state !== 'ready') throw new Error('This email could not be confirmed. Refresh it and try again.');
+              return { reference: result.match };
+            },
           },
-          explore: ({ sessionId, prompt, repeat, replace, mailWork }) => {
-            const hash = serializeChatSessionAddress({ sessionId });
+          explore: ({ sessionId, prompt, repeat, replace, mailWork, record, question }) => {
+            const hash = sessionId === null ? serializeShellRoute('chat', 'new') : serializeChatSessionAddress({ sessionId });
+            const passage = pendingThreadChatQuestion?.hash === (hashSource?.getHash() ?? activeHash) ? pendingThreadChatQuestion : undefined;
+            pendingThreadChatQuestion = undefined;
+            const asked = passage?.question ?? question;
+            const selected = record && passage?.shortcut ? { ...record, shortcut: passage.shortcut } : record;
             pendingWorkPrompt = prompt === undefined ? undefined : { hash, prompt, repeat, mailWork };
+            if (selected) pendingChatHandoff = { hash, draft: { text: asked ?? '', protected: true, modelSourceId: null, selectedRecords: [selected] } };
             if (replace === true) navigateHashInPlace(hash);
             else navigateHash(hash);
           },
@@ -14382,10 +14468,12 @@ export const bootstrapWebclient = async (
       // that resolves means the run was ACCEPTED, never that mail was sent.
       activeSettingsRoute = null;
       return bootstrapMailRoute({
+        ...(draftMailbox !== undefined ? { draftMailbox } : {}),
         ...(replyWatchTarget ? { followUpTarget: replyWatchTarget } : replyWatchRoute ? { invalidFollowUpTarget: true } : {}),
         followUps: mailFollowUpCallers,
         openReceivedReply,
         recovery: mailRecovery,
+        askChatAboutDraft: composeAskChat,
         // D-269 — the SERVER's zone for durable, server-evaluated stamps.
         serverTimeZone: getServerTimeZone,
         root: appShell.contentRoot,
@@ -14831,6 +14919,12 @@ export const bootstrapWebclient = async (
       'reception.intake_recipe_pair.clear',
       'reception.inbox.approve',
       'reception.inbox.reject',
+      // D-173 D10 (2026-11-28) — keeping a turned-away request, saving when they are cleared, removing one
+      // and, with it, its file in Data → Files.
+      'reception.inbox.keep',
+      'server.setConfigField',
+      'reception.inbox.remove',
+      'data.file.mutate',
       'execute',
     ]);
     const initialReceptionAddress = hashSource === null

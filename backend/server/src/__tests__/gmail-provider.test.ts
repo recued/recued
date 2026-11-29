@@ -11,10 +11,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   canonicalizeGmail,
   createGmailProvider,
+  GMAIL_QUOTA_WAIT_BUDGET_MS,
+  gmailQuotaWaitMs,
+  isGmailQuotaRefusal,
+  waitUnlessStopped,
   type GmailProviderConfig,
 } from '../collections/mail/gmail-provider.js';
+import { CollectionStoppedError } from '../collections/stop-signal.js';
 import type { HttpFetcher, OAuthAccountStore, OAuthProviderConfig } from '../collections/mail/oauth.js';
-import type { MailProvider, ProviderSyncEvent } from '../collections/mail/provider.js';
+import type { MailProvider, MailSyncOutcome, ProviderSyncEvent } from '../collections/mail/provider.js';
 
 // ────────────────────────────────────────────────────────────────
 // Helpers
@@ -844,5 +849,314 @@ describe('canonicalizeGmail', () => {
   it('throws when raw is missing', async () => {
     await expect(canonicalizeGmail({ id: 'id-1', threadId: 't' } as any))
       .rejects.toThrow(/missing raw body/);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// 2026-11-28 — a recovery keeps new mail flowing (A); a scan fetches several messages at once (B)
+// ────────────────────────────────────────────────────────────────
+
+describe('GmailProvider — a recovery catches up on new mail between its pages', () => {
+  const json = (status: number, body: unknown) => ({ status, ok: status >= 200 && status < 300,
+    async json() { return body; }, async text() { return typeof body === 'string' ? body : JSON.stringify(body); } });
+  const message = (id: string) => json(200, { id, threadId: 't', labelIds: ['INBOX'],
+    raw: makeRfc822Base64Url({ subject: id, messageId: `${id}@x` }), internalDate: '1' });
+  /** An aged-out cursor; the re-read lists old-1 and old-2, then old-3; Gmail's history from the boundary ('100')
+   *  holds new-1, which arrived during the re-read. */
+  const recovering = (history: (from: string) => ReturnType<typeof json> | undefined) => {
+    const calls: string[] = [];
+    const fetcher: HttpFetcher = async (url) => {
+      calls.push(url);
+      if (url.includes('/history')) {
+        const from = new URL(url).searchParams.get('startHistoryId')!;
+        if (from === 'expired') return json(404, 'historyId too old');
+        return history(from) ?? json(404, 'nope');
+      }
+      if (url.includes('/profile')) return json(200, { historyId: '100' });
+      if (url.includes('/messages?')) {
+        return new URL(url).searchParams.get('pageToken') === 'p2'
+          ? json(200, { messages: [{ id: 'old-3' }] })
+          : json(200, { messages: [{ id: 'old-1' }, { id: 'old-2' }], nextPageToken: 'p2' });
+      }
+      const id = /\/messages\/([^?/]+)/u.exec(url)?.[1];
+      return id ? message(id) : json(404, 'nope');
+    };
+    const store = makeStore({
+      'gmail.work.access_token': 'at',
+      'gmail.work.expires_at': String(Date.now() + 3600_000),
+      'gmail.work.refresh_token': 'rt',
+      'gmail.work.history_id': 'expired',
+    });
+    const provider = createGmailProvider({ slug: 'work', config: () => mkConfig(), accountStore: store, providerConfig,
+      fetcher, scheduler: () => () => undefined });
+    const catchUps = () => calls.filter(u => u.includes('/history') && !u.includes('startHistoryId=expired'))
+      .map(u => new URL(u).searchParams.get('startHistoryId'));
+    return { provider, store, catchUps };
+  };
+  const newMail = (from: string) => from === '100'
+    ? json(200, { history: [{ id: '101', messagesAdded: [{ message: { id: 'new-1', threadId: 't' } }] }], historyId: '101' })
+    : from === '101' ? json(200, { history: [], historyId: '101' }) : undefined;
+  const seen = (events: ProviderSyncEvent[]) => events.map(e => [e.kind, (e as { source_id: string }).source_id,
+    (e as { recovered?: boolean }).recovered === true]);
+
+  it('delivers mail that arrived during the re-read before its next page, and moves the cursor past it', async () => {
+    const r = recovering(newMail);
+    await r.provider.connect();
+    const events: ProviderSyncEvent[] = [];
+    const stop = await r.provider.startSync(async (event) => { events.push(event); });
+    await stop();
+    expect(seen(events)).toEqual([
+      ['updated', 'old-1', true], ['updated', 'old-2', true],
+      ['created', 'new-1', false],
+      ['updated', 'old-3', true],
+    ]);
+    // After each page: from the boundary, then from past what it delivered.
+    expect(r.catchUps()).toEqual(['100', '101']);
+    expect(r.store.data.get('gmail.work.history_id')).toBe('101');
+    await r.provider.close();
+  });
+
+  it('keeps the catch-up where it was when a delivery fails, so the next poll replays it', async () => {
+    const r = recovering(newMail);
+    await r.provider.connect();
+    const events: ProviderSyncEvent[] = [];
+    const stop = await r.provider.startSync(async (event) => {
+      if ((event as { source_id?: string }).source_id === 'new-1') throw new Error('collection refused');
+      events.push(event);
+    });
+    await stop();
+    expect(seen(events)).toEqual([['updated', 'old-1', true], ['updated', 'old-2', true], ['updated', 'old-3', true]]);
+    expect(r.catchUps()).toEqual(['100', '100']);
+    expect(r.store.data.get('gmail.work.history_id')).toBe('100');
+    await r.provider.close();
+  });
+
+  it('stops catching up when Gmail refuses the boundary too, and still replaces the cursor once the re-read is done', async () => {
+    const r = recovering(() => json(404, 'historyId too old'));
+    await r.provider.connect();
+    const events: ProviderSyncEvent[] = [];
+    const stop = await r.provider.startSync(async (event) => { events.push(event); });
+    await stop();
+    expect(seen(events)).toEqual([['updated', 'old-1', true], ['updated', 'old-2', true], ['updated', 'old-3', true]]);
+    expect(r.catchUps()).toEqual(['100']);
+    expect(r.store.data.get('gmail.work.history_id')).toBe('100');
+    await r.provider.close();
+  });
+});
+
+// Fetching several at once was tried and taken out (2026-11-28): Recued's Google project caps each user's requests per
+// minute, and four at once drew 736 quota refusals in 12 minutes, each failing the recovery so the next poll began it
+// again. These pin what a scan keeps doing either way.
+describe('GmailProvider — a scan hands messages on in list order, stops when declined, and counts a failed fetch', () => {
+  const ids = Array.from({ length: 10 }, (_, i) => `m${String(i)}`);
+  const scanning = (failing?: string) => {
+    let inFlight = 0;
+    let most = 0;
+    const fetcher: HttpFetcher = async (url) => {
+      const reply = (status: number, body: unknown) => ({ status, ok: status >= 200 && status < 300,
+        async json() { return body; }, async text() { return JSON.stringify(body); } });
+      if (url.includes('/profile')) return reply(200, { historyId: '1000' });
+      if (url.includes('/messages?')) return reply(200, { messages: ids.map(id => ({ id })) });
+      const id = /\/messages\/([^?/]+)/u.exec(url)?.[1];
+      if (!id) return reply(404, 'nope');
+      inFlight++; most = Math.max(most, inFlight);
+      // Earlier messages answer later, so they finish out of order.
+      await new Promise(done => setTimeout(done, 40 - ids.indexOf(id) * 3));
+      inFlight--;
+      if (id === failing) return reply(500, { error: 'backend error' });
+      return reply(200, { id, threadId: 't', labelIds: ['INBOX'], raw: makeRfc822Base64Url({ subject: id, messageId: `${id}@x` }),
+        internalDate: '1' });
+    };
+    const provider = createGmailProvider({ slug: 'work', config: () => mkConfig(), accountStore: makeStore({
+      'gmail.work.access_token': 'at', 'gmail.work.expires_at': String(Date.now() + 3600_000), 'gmail.work.refresh_token': 'rt',
+    }), providerConfig, fetcher, scheduler: () => () => undefined });
+    return { provider, most: () => most };
+  };
+
+  it('hands the messages on in list order', async () => {
+    const s = scanning();
+    await s.provider.connect();
+    const got: string[] = [];
+    await s.provider.initialScan({ backfill_days: 7, onMessage: async (m) => { got.push(m.subject); return true; } });
+    expect(got).toEqual(ids);
+    expect(s.most()).toBe(1);
+    await s.provider.close();
+  });
+
+  it('stops at the message the collection declines, and still reports a failed fetch as an incomplete scan', async () => {
+    const declined = scanning();
+    await declined.provider.connect();
+    const got: string[] = [];
+    await declined.provider.initialScan({ backfill_days: 7, onMessage: async (m) => { got.push(m.subject); return got.length < 3; } });
+    expect(got).toEqual(ids.slice(0, 3));
+    await declined.provider.close();
+
+    const failed = scanning('m4');
+    await failed.provider.connect();
+    const delivered: string[] = [];
+    await expect(failed.provider.initialScan({ backfill_days: 7,
+      onMessage: async (m) => { delivered.push(m.subject); return true; } })).rejects.toThrow('gmail initial scan was incomplete');
+    expect(delivered).toEqual(ids.filter(id => id !== 'm4'));
+    await failed.provider.close();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// 2026-11-28 — a sync read waits out a quota refusal and tries again
+// ────────────────────────────────────────────────────────────────
+
+/** The refusal Gmail sent the test realm when four fetches ran at once (its message, as logged). */
+const QUOTA_BODY = JSON.stringify({ error: { code: 403,
+  message: "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:205914681522'.",
+  status: 'PERMISSION_DENIED' } });
+
+describe('Gmail quota refusals', () => {
+  it('knows a quota refusal by its status or its reason, and nothing else', () => {
+    expect(isGmailQuotaRefusal(403, QUOTA_BODY)).toBe(true);
+    expect(isGmailQuotaRefusal(429, '')).toBe(true);
+    for (const reason of ['rateLimitExceeded', 'userRateLimitExceeded', 'RATE_LIMIT_EXCEEDED', 'quotaExceeded']) {
+      expect(isGmailQuotaRefusal(403, JSON.stringify({ error: { errors: [{ reason }] } }))).toBe(true);
+    }
+    expect(isGmailQuotaRefusal(403, JSON.stringify({ error: { errors: [{ reason: 'insufficientPermissions' }] } }))).toBe(false);
+    expect(isGmailQuotaRefusal(500, QUOTA_BODY)).toBe(false);
+    expect(isGmailQuotaRefusal(404, '')).toBe(false);
+  });
+
+  it('waits twice as long after each refusal, up to a minute, with under a second of jitter', () => {
+    expect([0, 1, 2, 3, 4, 5, 6].map(n => gmailQuotaWaitMs(n, 0))).toEqual([2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]);
+    expect(gmailQuotaWaitMs(0, 0.999)).toBe(2_999);
+  });
+
+  it('ends a wait at once when the collection stops', async () => {
+    await expect(waitUnlessStopped(1)).resolves.toBeUndefined();
+    const stopping = new AbortController();
+    const started = Date.now();
+    const wait = waitUnlessStopped(60_000, stopping.signal);
+    stopping.abort();
+    await expect(wait).rejects.toBeInstanceOf(CollectionStoppedError);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await expect(waitUnlessStopped(10, stopping.signal)).rejects.toBeInstanceOf(CollectionStoppedError);
+  });
+});
+
+describe('GmailProvider — a sync read waits out a quota refusal and tries again', () => {
+  const reply = (status: number, body: unknown) => ({ status, ok: status >= 200 && status < 300,
+    async json() { return body; }, async text() { return typeof body === 'string' ? body : JSON.stringify(body); } });
+  const message = (id: string) => reply(200, { id, threadId: 't', labelIds: ['INBOX'],
+    raw: makeRfc822Base64Url({ subject: id, messageId: `${id}@x` }), internalDate: '1' });
+  const withRefusals = (refuse: (url: string) => ReturnType<typeof reply> | undefined, seed: Record<string, string> = {}) => {
+    const waits: number[] = [];
+    const store = makeStore({ 'gmail.work.access_token': 'at', 'gmail.work.expires_at': String(Date.now() + 3600_000),
+      'gmail.work.refresh_token': 'rt', ...seed });
+    const fetcher: HttpFetcher = async (url) => {
+      const refused = refuse(url);
+      if (refused) return refused;
+      if (url.includes('/profile')) return reply(200, { historyId: '1000' });
+      if (url.includes('/messages?')) {
+        return new URL(url).searchParams.get('pageToken') === 'p2'
+          ? reply(200, { messages: [{ id: 'm3' }] })
+          : reply(200, { messages: [{ id: 'm1' }, { id: 'm2' }], nextPageToken: 'p2' });
+      }
+      if (url.includes('/history')) {
+        return new URL(url).searchParams.get('startHistoryId') === 'expired'
+          ? reply(404, 'historyId too old') : reply(200, { history: [], historyId: '1000' });
+      }
+      const id = /\/messages\/([^?/]+)/u.exec(url)?.[1];
+      return id ? message(id) : reply(404, 'nope');
+    };
+    const provider = createGmailProvider({ slug: 'work', config: () => mkConfig(), accountStore: store, providerConfig, fetcher,
+      scheduler: () => () => undefined, sleep: async (ms) => { waits.push(ms); } });
+    return { provider, store, waits };
+  };
+  /** Refuses `match`ing reads `times` times, then lets them through. */
+  const refusing = (match: (url: string) => boolean, times: number, status = 403, body: unknown = QUOTA_BODY) => {
+    let left = times;
+    return (url: string) => (match(url) && left-- > 0 ? reply(status, body) : undefined);
+  };
+
+  it('fetches a refused message again after waiting, and counts no failure', async () => {
+    const r = withRefusals(refusing(u => u.includes('/messages/m2'), 2));
+    await r.provider.connect();
+    const got: string[] = [];
+    await r.provider.initialScan({ backfill_days: 7, onMessage: async (m) => { got.push(m.subject); return true; } });
+    expect(got).toEqual(['m1', 'm2', 'm3']);
+    expect(r.waits).toHaveLength(2);
+    expect(r.waits[0]).toBeGreaterThanOrEqual(2_000);
+    expect(r.waits[0]).toBeLessThan(3_000);
+    expect(r.waits[1]).toBeGreaterThanOrEqual(4_000);
+    expect(r.waits[1]).toBeLessThan(5_000);
+    expect(r.provider.health().error_count_24h).toBe(0);
+    await r.provider.close();
+  });
+
+  it('waits out a 429 on a list page too', async () => {
+    const r = withRefusals(refusing(u => u.includes('pageToken=p2'), 1, 429, 'Too many requests'));
+    await r.provider.connect();
+    const got: string[] = [];
+    await r.provider.initialScan({ backfill_days: 7, onMessage: async (m) => { got.push(m.subject); return true; } });
+    expect(got).toEqual(['m1', 'm2', 'm3']);
+    expect(r.waits).toHaveLength(1);
+    await r.provider.close();
+  });
+
+  it('fails a 403 that is not a quota refusal at once, as before', async () => {
+    const r = withRefusals(refusing(u => u.includes('/messages/m2'), 99, 403, { error: { errors: [{ reason: 'insufficientPermissions' }] } }));
+    await r.provider.connect();
+    await expect(r.provider.initialScan({ backfill_days: 7, onMessage: async () => true }))
+      .rejects.toThrow('gmail initial scan was incomplete');
+    expect(r.waits).toEqual([]);
+    await r.provider.close();
+  });
+
+  it('stops waiting at its budget and fails as before', async () => {
+    const r = withRefusals(refusing(u => u.includes('pageToken=p2'), 999));
+    await r.provider.connect();
+    await expect(r.provider.initialScan({ backfill_days: 7, onMessage: async () => true }))
+      .rejects.toThrow('could not fetch a complete message page');
+    // 2 + 4 + 8 + 16 + 32 + 60 + 60 + 60 s (with jitter) fit within five minutes; one more minute would not.
+    expect(r.waits).toHaveLength(8);
+    expect(r.waits.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(GMAIL_QUOTA_WAIT_BUDGET_MS);
+    expect(r.provider.health().error_count_24h).toBe(1);
+    await r.provider.close();
+  });
+
+  it('lets a recovery that meets the quota finish, instead of starting it again', async () => {
+    const r = withRefusals(refusing(u => u.includes('pageToken=p2'), 1), { 'gmail.work.history_id': 'expired' });
+    await r.provider.connect();
+    const events: ProviderSyncEvent[] = [];
+    const stop = await r.provider.startSync(async (event) => { events.push(event); });
+    await stop();
+    expect(events.map(e => (e as { source_id: string }).source_id)).toEqual(['m1', 'm2', 'm3']);
+    expect(r.store.data.get('gmail.work.history_id')).toBe('1000');
+    expect(r.waits).toHaveLength(1);
+    await r.provider.close();
+  });
+
+  it('reports a refusal it gave up on as transient, even when its body carries a credential reason\'s word', async () => {
+    const body = JSON.stringify({ error: { code: 403, message: 'Quota exceeded: forbidden for now', errors: [{ reason: 'rateLimitExceeded' }] } });
+    const r = withRefusals(u => (u.includes('/history') ? reply(403, body) : undefined), { 'gmail.work.history_id': '900' });
+    await r.provider.connect();
+    const outcomes: MailSyncOutcome[] = [];
+    r.provider.onSyncOutcome?.((outcome) => { outcomes.push(outcome); });
+    const stop = await r.provider.startSync(async () => {});
+    await stop();
+    expect(outcomes.at(-1)).toMatchObject({ ok: false, failure: 'transient' });
+    expect(r.waits).toHaveLength(8);
+    await r.provider.close();
+  });
+
+  it('ends a read waiting out a refusal at once when the collection stops', async () => {
+    const store = makeStore({ 'gmail.work.access_token': 'at', 'gmail.work.expires_at': String(Date.now() + 3600_000),
+      'gmail.work.refresh_token': 'rt' });
+    const fetcher: HttpFetcher = async (url) => (url.includes('/profile') ? reply(200, { historyId: '1000' }) : reply(403, QUOTA_BODY));
+    const provider = createGmailProvider({ slug: 'work', config: () => mkConfig(), accountStore: store, providerConfig, fetcher,
+      scheduler: () => () => undefined });
+    await provider.connect();
+    const started = Date.now();
+    const scan = provider.initialScan({ backfill_days: 7, onMessage: async () => true });
+    await new Promise(done => setTimeout(done, 50));
+    await provider.close();
+    await expect(scan).rejects.toBeInstanceOf(CollectionStoppedError);
+    expect(Date.now() - started).toBeLessThan(1_500);
   });
 });

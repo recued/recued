@@ -291,7 +291,7 @@ log_path = "{data_path}/logs"
       { name: 'runtime.log.level', replacement: "nothing read it; no setting filters the server's log by level" },
       {
         name: 'runtime.collection.mail.default.quota_bytes',
-        replacement: "nothing read it; each mail account's own quota_bytes decides, 512 MiB when unset",
+        replacement: 'nothing read it; mail copies take what the disk allows, down to "storage.disk_floor_bytes"',
       },
       {
         name: 'runtime.collection.calendar.gcal.poll_seconds',

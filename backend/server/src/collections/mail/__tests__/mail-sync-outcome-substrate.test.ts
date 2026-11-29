@@ -397,13 +397,15 @@ describe('GmailProvider sync outcomes and stale history recovery', () => {
       at: NOW,
     }]);
     expect(h.store.data.get(GMAIL_HISTORY_KEY)).toBe('fresh-900');
-    expect(historyCalls).toBe(1);
+    // The refused read, then the recovery's catch-up from the boundary it captured, which runs after each page of
+    // the re-read, the last one included (2026-11-28, `catchUpHistory`).
+    expect(historyCalls).toBe(2);
     expect(profileCalls).toBe(1);
 
     await h.tick();
 
     expect(profileCalls).toBe(1);
-    expect(historyCalls).toBe(2);
+    expect(historyCalls).toBe(3);
     expect(h.store.data.get(GMAIL_HISTORY_KEY)).toBe('fresh-900');
     expect(h.outcomes).toEqual([
       { phase: 'poll', ok: false, failure: 'transient', at: NOW },

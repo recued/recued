@@ -1,7 +1,5 @@
-/** 2026-11-23 (the owner: "Same idle limit for the HTTP Toolkit's own download") — the HTTP Toolkit's download gives a
- *  site that stalls 20 s with nothing new, within its two minutes in all, as a step that saves a file does when the
- *  server fetches it first (task L). `public-fetch.test.ts` shows the limit itself working on a real socket; this file
- *  shows the download asking for it and saying the stall, without waiting 20 s for one. */
+/** Verify the deadlines and stall reporting for both download paths.
+ *  `public-fetch.test.ts` exercises the inactivity deadline on a real socket. */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const calls = vi.hoisted(() => [] as Array<{ address: string; options: Record<string, unknown> }>);
@@ -47,11 +45,11 @@ describe('the HTTP Toolkit\'s download lets a stalled site go after 20 s with no
     expect(kept).not.toHaveBeenCalled();
   });
 
-  it('a step\'s own fetch before the Bridge asks for the same idle limit', async () => {
+  it('allows five minutes for a progressing browser save with the same inactivity deadline', async () => {
     answer.next = () => ({ url: 'https://files.example/report.pdf', status: 200, status_text: 'OK',
       headers: { 'content-type': 'application/pdf' }, body: Buffer.from('pdf'), redirects: [], truncated: false });
     await createPublicFileFetch()('https://files.example/report.pdf');
-    expect(calls[0]!.options).toMatchObject({ idleTimeoutMs: DOWNLOAD_IDLE_MS });
+    expect(calls[0]!.options).toMatchObject({ timeoutMs: 300_000, idleTimeoutMs: DOWNLOAD_IDLE_MS });
     expect(SERVER_FIRST_IDLE_MS).toBe(DOWNLOAD_IDLE_MS);
   });
 });

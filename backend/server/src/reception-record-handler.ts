@@ -424,17 +424,30 @@ export const handleReceptionRecordOpen = async (
   if (typeof record_id !== 'string' || record_id.length === 0 || record_id.length > RECEPTION_RECORD_ID_MAX) {
     throw badRequest(method, 'reception_record_invalid', `record_id must be a string of 1 to ${RECEPTION_RECORD_ID_MAX} characters`);
   }
-  const row = deps.find(record_id);
-  if (row === null) {
-    throw new ReceptionRecordRpcError('reception_record_not_found', `${method}: no record '${record_id}'`, 404);
-  }
-  let sealed: ReceptionSealedRecord;
+  let opened: ReceptionRecordOpenResult | null;
   try {
-    sealed = await deps.open(row);
+    opened = await openReceptionRecord(deps, record_id);
   } catch {
     // ⛔ Never a record with no answers: "they told you nothing" is a claim the owner acts on.
     throw new ReceptionRecordRpcError('reception_record_unreadable', `${method}: record '${record_id}' could not be opened`, 500);
   }
+  if (opened === null) {
+    throw new ReceptionRecordRpcError('reception_record_not_found', `${method}: no record '${record_id}'`, 404);
+  }
+  return opened;
+};
+
+/** One record opened for the owner, as `reception.record.open` returns it: null when there is no reception
+ *  record with this id (a form post or booking request); throws when it cannot be opened. No caller check —
+ *  every caller checks its own. The export of turned-away requests (2026-11-28) opens each one through this,
+ *  so a request reads the same in the export as on its own. */
+export const openReceptionRecord = async (
+  deps: ReceptionRecordOpenDeps,
+  record_id: string,
+): Promise<ReceptionRecordOpenResult | null> => {
+  const row = deps.find(record_id);
+  if (row === null) return null;
+  const sealed: ReceptionSealedRecord = await deps.open(row);
   const booking = row.record_kind === 'booking';
   const answers = booking ? bookingAnswers(sealed) : intakeAnswers(row, sealed);
   const emailField = booking ? answerText(sealed.fields.email, undefined) : (sealed.visitor_email ?? '').trim();

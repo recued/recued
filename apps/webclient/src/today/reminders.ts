@@ -10,18 +10,27 @@ export const TODAY_REMINDER_FOCUS = 'data-today-reminder-focus';
 export const createTodayReminders = (deps: {
   callers?: ReminderCallers; now(): number;
   changed(): void; blocked(): boolean;
+  compact?(): boolean; initialActions?: string;
 }) => {
   const callers = deps.callers ?? {};
+  const canMove = !!(callers.get && callers.update);
+  const canCancel = !!(callers.get && callers.cancel);
   let rows: ReminderView[] = [], loaded = false, loading = false, disposed = false, sequence = 0;
   let span = todayWindow(deps.now()), error: string | undefined, unsupported = false;
   let notice: string | undefined, working: string | undefined, confirming: string | undefined;
+  let expandedActions = deps.initialActions;
   let pending = Promise.resolve(), nextFocus: string | undefined;
   let retry: { id: string; preset: ReminderTimePreset; at: number; previousAt: number } | undefined;
   const zone = (row: ReminderView) => stampZone(row.time_zone ?? 'UTC');
   const visible = (row: ReminderView) => row.state === 'pending' && !row.managed_by && row.at < span.before;
+  const showActions = (id?: string) => {
+    expandedActions = id;
+    if (confirming !== id) confirming = undefined;
+  };
   const keep = (row: ReminderView) => {
     rows = rows.filter(value => value.reminder_id !== row.reminder_id);
     if (visible(row)) rows.push(row);
+    else if (expandedActions === row.reminder_id) showActions();
     rows.sort((a, b) => a.at - b.at || a.reminder_id.localeCompare(b.reminder_id));
   };
   const load = (): Promise<void> => {
@@ -44,7 +53,7 @@ export const createTodayReminders = (deps: {
           if (!next) {
             span = window; rows = [...found.values()].filter(visible); loaded = true;
             if (retry && found.get(retry.id)?.at === retry.at) retry = undefined;
-            if (!rows.some(row => row.reminder_id === confirming)) confirming = undefined;
+            if (expandedActions && !rows.some(row => row.reminder_id === expandedActions)) showActions();
             return;
           }
           cursor = next;
@@ -118,6 +127,7 @@ export const createTodayReminders = (deps: {
     load, whenLoaded: () => pending, busy: () => working !== undefined,
     current: () => !callers.list || loaded && !loading && !error && !working,
     canClaimEmpty: () => !callers.list || loaded && !loading && !error && rows.length === 0,
+    showActions, expandedActions: () => expandedActions,
     beforeOpen(): boolean {
       if (!working && !deps.blocked()) return true;
       error = 'Finish or cancel the current change before opening a reminder.'; deps.changed(); return false;
@@ -127,8 +137,15 @@ export const createTodayReminders = (deps: {
       if (!action.startsWith('today-reminder-')) return false;
       if (working || disposed) return true;
       if (action === 'today-reminder-refresh') { void load(); return true; }
-      if (action === 'today-reminder-cancel') {
+      if (action === 'today-reminder-actions') {
+        if (deps.compact?.() && (canMove || canCancel) && rows.some(row => row.reminder_id === id)) {
+          showActions(expandedActions === id ? undefined : id);
+          nextFocus = `actions:${id}`;
+          deps.changed();
+        }
+      } else if (action === 'today-reminder-cancel') {
         if (deps.blocked()) { error = 'Finish or cancel the current change before changing a reminder.'; deps.changed(); return true; }
+        showActions(id);
         error = undefined; notice = undefined; confirming = id; nextFocus = `confirm:${id}`; deps.changed();
       } else if (action === 'today-reminder-keep') {
         confirming = undefined; nextFocus = `cancel:${id}`; deps.changed();
@@ -140,44 +157,60 @@ export const createTodayReminders = (deps: {
       return true;
     },
     restoreFocus(root: ParentNode, held?: string | null): boolean {
-      const key = nextFocus ?? held; nextFocus = undefined;
+      const requested = nextFocus;
+      const key = requested ?? held; nextFocus = undefined;
       if (!key) return false;
+      // The stacked row exposes its controls directly and has no Actions button.
+      const target = !deps.compact?.() && key.startsWith('actions:') ? `open:${key.slice('actions:'.length)}` : key;
       const controls = Array.from(root.querySelectorAll<HTMLElement>(`[${TODAY_REMINDER_FOCUS}]`));
-      (controls.find(node => node.getAttribute(TODAY_REMINDER_FOCUS) === key)
+      const control = controls.find(node => node.getAttribute(TODAY_REMINDER_FOCUS) === target && !node.closest?.('[hidden]'))
         ?? (error ? controls.find(node => node.getAttribute(TODAY_REMINDER_FOCUS) === 'error') : undefined)
         ?? (notice ? controls.find(node => node.getAttribute(TODAY_REMINDER_FOCUS) === 'notice') : undefined)
-        ?? controls.find(node => node.getAttribute(TODAY_REMINDER_FOCUS) === 'heading'))?.focus({ preventScroll: true });
+        ?? controls.find(node => node.getAttribute(TODAY_REMINDER_FOCUS) === 'heading');
+      control?.focus({ preventScroll: true });
+      if (requested && deps.compact?.()) control?.scrollIntoView?.({ block: 'nearest' });
       return true;
     },
     render(actionAttr: string): string {
       if (!callers.list) return '';
+      const compact = deps.compact?.() === true;
+      const disclose = compact && (canMove || canCancel);
       const act = (action: string, id = '') => `${actionAttr}="today-reminder-${action}" data-today-reminder-id="${e(id)}"`;
       const focus = (key: string) => `${TODAY_REMINDER_FOCUS}="${e(key)}"`;
       const blocked = working ? ' aria-disabled="true"' : '';
       const groups = [{ key: 'now', label: 'Due now', matches: (row: ReminderView) => row.at <= span.now },
         { key: 'today', label: 'Today', matches: (row: ReminderView) => row.at > span.now && row.at < span.tomorrow },
         { key: 'next', label: 'Next seven days', matches: (row: ReminderView) => row.at >= span.tomorrow }];
-      return `<section class="today-view today-reminders" data-today-reminders aria-label="One-off reminders" aria-busy="${loading}">
+      return `<section class="today-view today-reminders" data-today-reminders${compact ? ' data-today-reminders-compact' : ''} aria-label="One-off reminders" aria-busy="${loading}">
         <header class="today-header today-reminder-summary"><div><h2 tabindex="-1" ${focus('heading')}>Reminders</h2>
           <p>${loaded ? `${rows.length} waiting` : 'One-off reminders'} · Your local day</p></div>
           <button type="button" class="today-refresh" ${act('refresh')} ${focus('refresh')}${blocked}>Refresh reminders</button></header>
         ${notice ? `<p role="status" tabindex="-1" ${focus('notice')}>${e(notice)}</p>` : ''}
         ${loading ? `<p role="status">${loaded ? 'Updating reminders. These are the last confirmed results.' : 'Loading reminders…'}</p>` : ''}
-        ${error ? `<p role="${unsupported ? 'status' : 'alert'}" tabindex="-1" ${focus('error')}>${e(error)} <a href="#data/reminder">Open Reminders</a></p>` : ''}
+        ${error ? `<p role="${unsupported ? 'status' : 'alert'}" tabindex="-1" ${focus('error')}>${e(error)} <a href="#data/reminder" ${focus('open-list')}>Open Reminders</a></p>` : ''}
         ${loaded && !rows.length && !error && !loading ? '<p>No one-off reminders waiting in this window.</p>' : ''}
         ${groups.map(group => {
           const items = rows.filter(group.matches);
           return !items.length ? '' : `<section class="today-group" data-today-reminder-group="${group.key}"><h3>${group.label}<span class="today-count">${items.length}</span></h3>
-            <ul class="today-list">${items.map(row => `<li class="today-row" data-today-reminder-row="${e(row.reminder_id)}">
-              <time datetime="${e(new Date(row.at).toISOString())}">${e(formatReminderWhen(row.at, zone(row), span.now))}<br>${e(zone(row))}</time><div>
-                <a href="${e(reminderDetailLink(row.reminder_id))}" ${act('open', row.reminder_id)} ${focus(`open:${row.reminder_id}`)}>${e(row.text)}</a>
+            <ul class="today-list">${items.map(row => {
+              const id = row.reminder_id, timezone = zone(row);
+              const panelId = `today-reminder-actions-${e(id)}`, open = expandedActions === id;
+              return `<li class="today-row" data-today-reminder-row="${e(id)}">
+              <time datetime="${e(new Date(row.at).toISOString())}">${e(formatReminderWhen(row.at, timezone, span.now))}<br><span class="today-reminder-zone">${e(timezone)}</span></time>
+              <div class="today-reminder-row-content">
+                <a href="${e(reminderDetailLink(id))}" ${act('open', id)} ${focus(`open:${id}`)}>${e(row.text)}</a>
                 ${row.record_ref ? `<div class="today-meta">Linked ${e(row.record_ref.kind)}</div>` : ''}
-                <div class="today-task-actions">${callers.get && callers.update ? REMINDER_TIME_PRESETS.map(preset => `<button type="button" ${act('move', row.reminder_id)} data-today-reminder-preset="${preset.key}" ${focus(`move:${preset.key}:${row.reminder_id}`)}${blocked}>${preset.label}</button>`).join('') : ''}
-                  ${callers.get && callers.cancel ? `<button type="button" ${act('cancel', row.reminder_id)} ${focus(`cancel:${row.reminder_id}`)}${blocked}>Cancel</button>` : ''}</div>
-                ${confirming === row.reminder_id ? `<div role="group" aria-label="Cancel this reminder?"><p>Cancel this reminder?</p>
-                  <button type="button" class="today-refresh" ${act('confirm', row.reminder_id)} ${focus(`confirm:${row.reminder_id}`)}${blocked}>Cancel reminder</button>
-                  <button type="button" class="today-refresh" ${act('keep', row.reminder_id)} ${focus(`keep:${row.reminder_id}`)}${blocked}>Keep reminder</button></div>` : ''}
-              </div></li>`).join('')}</ul></section>`;
+                ${disclose ? `<button type="button" class="today-refresh today-reminder-actions-toggle" ${act('actions', id)} ${focus(`actions:${id}`)}
+                  aria-label="Actions for ${e(row.text)}" aria-expanded="${open}" aria-controls="${panelId}"${blocked}>Actions</button>` : ''}
+                <div class="today-reminder-action-panel" id="${panelId}"${disclose && !open ? ' hidden' : ''}>
+                  <div class="today-task-actions">${canMove ? REMINDER_TIME_PRESETS.map(preset => `<button type="button" ${act('move', id)} data-today-reminder-preset="${preset.key}" ${focus(`move:${preset.key}:${id}`)}${blocked}>${preset.label}</button>`).join('') : ''}
+                    ${canCancel ? `<button type="button" ${act('cancel', id)} ${focus(`cancel:${id}`)}${blocked}>Cancel</button>` : ''}</div>
+                  ${confirming === id ? `<div class="today-reminder-confirm" role="group" aria-label="Cancel this reminder?"><p>Cancel this reminder?</p>
+                    <button type="button" class="today-refresh" ${act('confirm', id)} ${focus(`confirm:${id}`)}${blocked}>Cancel reminder</button>
+                    <button type="button" class="today-refresh" ${act('keep', id)} ${focus(`keep:${id}`)}${blocked}>Keep reminder</button></div>` : ''}
+                </div>
+              </div></li>`;
+            }).join('')}</ul></section>`;
         }).join('')}
       </section>`;
     },

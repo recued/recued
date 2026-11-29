@@ -83,6 +83,19 @@ const DEFAULT_LIST_LIMIT = 100;
 export const calendarListLimit = (limit: number | undefined): number =>
   Math.max(1, Math.min(limit ?? DEFAULT_LIST_LIMIT, CALENDAR_MAX_LIST_LIMIT));
 
+/** D-403 — a row that stands for its whole series: it carries the series' rule and no series id.
+ *  That is a series master, CalDAV's first occurrence (the adapter gives only the later ones a
+ *  `recurring_event_id`), and the only row CalDAV keeps of a rule it cannot expand. The owner's
+ *  purge never deletes one, and a listing after a purge still stores one: deleting the last row of
+ *  a series still running would drop the series from Recued with nothing to bring it back. Every
+ *  other occurrence is its own row, with its own end. */
+export const CALENDAR_SERIES_ROW_SQL =
+  "json_extract(record_payload, '$.recurrence_rule') IS NOT NULL AND json_extract(record_payload, '$.recurring_event_id') IS NULL";
+
+/** {@link CALENDAR_SERIES_ROW_SQL} for an event in hand. */
+export const standsForCalendarSeries = (event: Pick<CanonicalEvent, 'recurrence_rule' | 'recurring_event_id'>): boolean =>
+  event.recurrence_rule !== undefined && event.recurring_event_id === undefined;
+
 // ────────────────────────────────────────────────────────────────
 // SQL identifier helpers
 // ────────────────────────────────────────────────────────────────
@@ -137,6 +150,13 @@ export interface CalendarUpsertInput {
    *  column is preserved across replace — only new records pick it
    *  up. Defaults to `Date.now()`. */
   now?: number;
+  /** A UID the create asked for that the calendar did not keep: Graph's
+   *  `iCalUId` is read-only, so an Outlook event Recued makes from an invite
+   *  carries Exchange's own id. Recued's copy keeps the asked-for UID, in the
+   *  event and its index, across every later write of the row (a sync, a
+   *  repair), so a join by the invite's UID still finds the event Recued made
+   *  (2026-11-26). Once kept, a row keeps it; omit it on later writes. */
+  kept_ical_uid?: string;
 }
 
 /** D-124 — what differs between two versions of an event, by field, each
@@ -361,6 +381,16 @@ export interface CalendarCollectionTable {
     blob_hashes_freed: string[];
   };
 
+  /** D-403 — the owner's purge of a calendar's copies: drop every event that ended before `cutoff`,
+   *  except a row that stands for its whole series ({@link CALENDAR_SERIES_ROW_SQL}). Each
+   *  occurrence of a series is its own row and goes by when it ended. Returns what
+   *  `pruneOlderThan` does, for the same retention steps. */
+  pruneEndedBefore(cutoff: number): {
+    pruned_count: number;
+    bytes_freed: number;
+    blob_hashes_freed: string[];
+  };
+
   /** Drop both the data + FTS tables. Used only by tests + uninstall. */
   dropSchema(): void;
 
@@ -417,6 +447,8 @@ interface Row {
   resource_version: string;
   record_payload: string;
   prior_payload: string | null;
+  /** `CalendarUpsertInput.kept_ical_uid`, once a create set it. */
+  kept_ical_uid: string | null;
 }
 
 const rowHotFields = (row: Row): CalendarRecordHotFields => {
@@ -628,6 +660,16 @@ export const createCalendarTable = (
       }
     }).immediate();
   }
+  // 2026-11-26 — the UID a create asked for and the calendar did not keep.
+  // Nothing to fill in: only a create after this sets it.
+  if (!columns.some(column => column.name === 'kept_ical_uid')) {
+    db.transaction(() => {
+      const currentColumns = db.prepare('PRAGMA table_info(' + tableName + ')').all() as { name: string }[];
+      if (!currentColumns.some(column => column.name === 'kept_ical_uid')) {
+        db.exec('ALTER TABLE ' + tableName + ' ADD COLUMN kept_ical_uid TEXT');
+      }
+    }).immediate();
+  }
   const deleteStmt = db.prepare(
     `DELETE FROM ${tableName} WHERE record_id = ?`,
   );
@@ -637,13 +679,13 @@ export const createCalendarTable = (
       calendar_id, summary, start_at, end_at, status,
       organizer, ical_uid, location, is_all_day, is_recurring,
       body_inline, blob_hash, etag, resource_version,
-      record_payload, prior_payload
+      record_payload, prior_payload, kept_ical_uid
     ) VALUES (
       @record_id, @source_id, @received_at, @modified_at, @size_bytes,
       @calendar_id, @summary, @start_at, @end_at, @status,
       @organizer, @ical_uid, @location, @is_all_day, @is_recurring,
       @body_inline, @blob_hash, @etag, @resource_version,
-      @record_payload, @prior_payload
+      @record_payload, @prior_payload, @kept_ical_uid
     )
     ON CONFLICT(record_id) DO UPDATE SET
       modified_at    = excluded.modified_at,
@@ -663,7 +705,8 @@ export const createCalendarTable = (
       etag           = excluded.etag,
       resource_version = excluded.resource_version,
       record_payload = excluded.record_payload,
-      prior_payload  = excluded.prior_payload
+      prior_payload  = excluded.prior_payload,
+      kept_ical_uid  = excluded.kept_ical_uid
   `);
 
   const totalBytesStmt = db.prepare(
@@ -727,10 +770,14 @@ export const createCalendarTable = (
   const upsert = (input: CalendarUpsertInput): CalendarRowSnapshot | null => {
     validateUpsert(input);
     const now = input.now ?? Date.now();
-    const event = input.event;
-    const record_id = recordIdFor(slug, event.source_id);
+    const record_id = recordIdFor(slug, input.event.source_id);
 
     const priorRow = getByIdStmt.get(record_id) as Row | undefined;
+    // ⛔ A UID the create asked for and the calendar did not keep wins over the
+    // calendar's own on every write of the row, in the event and its index alike.
+    const kept_ical_uid = input.kept_ical_uid ?? priorRow?.kept_ical_uid ?? null;
+    const event = kept_ical_uid === null || input.event.ical_uid === kept_ical_uid
+      ? input.event : { ...input.event, ical_uid: kept_ical_uid };
     const prior = priorRow ? rowToSnapshot(priorRow) : null;
     if (input.expected_version !== undefined && prior?.resource_version !== input.expected_version) {
       resourceConflict('The local calendar event changed after review.');
@@ -782,6 +829,7 @@ export const createCalendarTable = (
         ? prior.resource_version : randomUUID(),
       record_payload,
       prior_payload,
+      kept_ical_uid,
     });
 
     mailLinks.replace(record_id, event.description ?? '');
@@ -1127,6 +1175,31 @@ export const createCalendarTable = (
     return { pruned_count: rows.length, bytes_freed, blob_hashes_freed };
   };
 
+  const pruneEndedBefore = (cutoff: number): {
+    pruned_count: number;
+    bytes_freed: number;
+    blob_hashes_freed: string[];
+  } => {
+    const rows = db
+      .prepare(`SELECT record_id, size_bytes, blob_hash FROM ${tableName}
+        WHERE end_at < ? AND NOT (${CALENDAR_SERIES_ROW_SQL})`)
+      .all(cutoff) as Array<Pick<Row, 'record_id' | 'size_bytes' | 'blob_hash'>>;
+    if (rows.length === 0) return { pruned_count: 0, bytes_freed: 0, blob_hashes_freed: [] };
+    let bytes_freed = 0;
+    const blob_hashes_freed: string[] = [];
+    db.transaction(() => {
+      for (const row of rows) {
+        bytes_freed += row.size_bytes;
+        if (row.blob_hash) blob_hashes_freed.push(row.blob_hash);
+        // The mail-link index drops its rows by trigger.
+        deleteStmt.run(row.record_id);
+        ftsDeleteRecord(db, ftsName, row.record_id);
+      }
+    })();
+    reportDelta(-bytes_freed);
+    return { pruned_count: rows.length, bytes_freed, blob_hashes_freed };
+  };
+
   const dropSchema = (): void => {
     mailLinks.drop();
     dropFtsTable(db, ftsName);
@@ -1154,6 +1227,7 @@ export const createCalendarTable = (
     listExchangeOutsideIds,
     overlapCount,
     pruneOlderThan,
+    pruneEndedBefore,
     dropSchema,
     tableName,
     ftsName,

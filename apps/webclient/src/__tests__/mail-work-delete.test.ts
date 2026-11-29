@@ -11,14 +11,18 @@ class Control {
 const fixtures: Array<ReturnType<typeof createMailWorkFixture>> = [];
 const routes: Array<ReturnType<typeof bootstrapMailWorkRoute>> = [];
 afterEach(() => { for (const route of routes.splice(0)) route.dispose(); for (const fixture of fixtures.splice(0)) fixture.close(); vi.unstubAllGlobals(); });
-const question = 'Delete this followed work? Its notes and AI review are removed. The Chat stays; delete it in Chat if you want.';
+// The conversation's own Chat (the default): following the email again continues it, with any notes it was given.
+const question = 'Delete this followed work? Its notes and AI review are removed here. The Chat stays, with any notes it was given, and following this email again continues it. Delete it in Chat if you want.';
+// A separate investigation's Chat is its own: following the email again opens the conversation's.
+const separateQuestion = 'Delete this followed work? Its notes and AI review are removed here. The Chat stays, with any notes it was given. Delete it in Chat if you want.';
 
-const open = async () => {
+const open = async ({ separate = false }: { separate?: boolean } = {}) => {
   vi.stubGlobal('Element', Control);
   const confirm = vi.fn(() => true);
   vi.stubGlobal('confirm', confirm);
   const fixture = createMailWorkFixture(); fixtures.push(fixture);
-  const created = await fixture.service.create({ request_id: crypto.randomUUID(), email: { slug: 'work', record_id: 'seed' } });
+  const created = await fixture.service.create({ request_id: crypto.randomUUID(), email: { slug: 'work', record_id: 'seed' },
+    ...(separate ? { title: 'A separate look', separate: true } : {}) });
   const noted = await fixture.service.update({ id: created.work.id, expected_revision: 1, owner_notes: 'Client accepted by phone.' });
   await fixture.rpc('chat.session.create', { creation_id: created.chat_session_id, title: created.work.title });
   const listeners = new Map<string, EventListener>();
@@ -61,6 +65,15 @@ describe('Delete on the work page', () => {
     expect((await f.fixture.service.list()).works).toEqual([]);
     expect(f.root.innerHTML).not.toContain('Client accepted by phone.');
     await expect(f.fixture.rpc('chat.session.get', { session_id: f.chatId })).resolves.toMatchObject({ id: f.chatId, archived: false });
+  });
+  it('says following the email again continues the Chat only when it is the conversation\'s own', async () => {
+    const linked = await open();
+    linked.click('delete');
+    expect(linked.root.innerHTML).toContain(question);
+    const separate = await open({ separate: true });
+    separate.click('delete');
+    expect(separate.root.innerHTML).toContain(separateQuestion);
+    expect(separate.root.innerHTML).not.toContain('following this email again');
   });
   // The question sits at the end of a long page, so its answer is shown there.
   const besideQuestion = (html: string, text: string) => html.indexOf(text) > html.indexOf(question) && html.includes(question);

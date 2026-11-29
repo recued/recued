@@ -66,6 +66,7 @@ export const UPLOAD_MAX_PENDING_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
  *    - archive   → `scope_key` = the owner / instance id (M4b.1 no-SSH migrate;
  *                  finalize STAGES to `exports/` instead of ingesting a row). */
 export type UploadScopeKind = 'reception' | 'webclient' | 'archive';
+type FileUpdate = import('@recued/contracts').FileVersionUpdateTarget;
 
 interface UploadSessionRow {
   upload_id: string;
@@ -80,6 +81,7 @@ interface UploadSessionRow {
   source_ip_hash: string | null;
   created_at: number;
   expires_at: number;
+  file_update: string | null;
 }
 
 export interface UploadSession {
@@ -95,6 +97,7 @@ export interface UploadSession {
   readonly source_ip_hash: string | null;
   readonly created_at: number;
   readonly expires_at: number;
+  readonly file_update?: FileUpdate;
 }
 
 export interface UploadSessionCreateInput {
@@ -109,6 +112,7 @@ export interface UploadSessionCreateInput {
   readonly source_ip_hash?: string | null;
   readonly now: number;
   readonly ttl_ms?: number;
+  readonly file_update?: FileUpdate;
 }
 
 /** Result of an offset advance — `conflict` means the caller's
@@ -162,13 +166,18 @@ export const ensureUploadSessionSchema = (db: Database.Database): void => {
       scratch_path     TEXT NOT NULL,
       source_ip_hash   TEXT,
       created_at       INTEGER NOT NULL,
-      expires_at       INTEGER NOT NULL
+      expires_at       INTEGER NOT NULL,
+      file_update      TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_upload_session_scope
       ON upload_session (scope_kind, scope_key);
     CREATE INDEX IF NOT EXISTS idx_upload_session_expiry
       ON upload_session (expires_at);
   `);
+  db.transaction(() => {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('upload_session') WHERE name='file_update'").get())
+      db.exec('ALTER TABLE upload_session ADD COLUMN file_update TEXT');
+  }).immediate();
 };
 
 const rowToSession = (row: UploadSessionRow): UploadSession => ({
@@ -184,6 +193,7 @@ const rowToSession = (row: UploadSessionRow): UploadSession => ({
   source_ip_hash: row.source_ip_hash,
   created_at: row.created_at,
   expires_at: row.expires_at,
+  ...(row.file_update ? { file_update: JSON.parse(row.file_update) as FileUpdate } : {}),
 });
 
 export const createUploadSessionStore = (
@@ -195,11 +205,11 @@ export const createUploadSessionStore = (
     INSERT INTO upload_session (
       upload_id, scope_kind, scope_key, filename, declared_size, fingerprint,
       mime_reported, offset_bytes, scratch_path, source_ip_hash,
-      created_at, expires_at
+      created_at, expires_at, file_update
     ) VALUES (
       @upload_id, @scope_kind, @scope_key, @filename, @declared_size, @fingerprint,
       @mime_reported, 0, @scratch_path, @source_ip_hash,
-      @created_at, @expires_at
+      @created_at, @expires_at, @file_update
     )
   `);
   const getStmt = db.prepare(
@@ -248,6 +258,7 @@ export const createUploadSessionStore = (
         source_ip_hash: input.source_ip_hash ?? null,
         created_at: input.now,
         expires_at: input.now + ttl,
+        file_update: input.file_update ? JSON.stringify(input.file_update) : null,
       });
       const row = getStmt.get({ upload_id: input.upload_id }) as
         | UploadSessionRow

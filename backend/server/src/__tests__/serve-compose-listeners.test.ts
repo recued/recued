@@ -14,6 +14,7 @@ import type { ResolvedLanAddress } from '../network/resolve-lan-address.js';
 import type { MailUpsertContext } from '../collections/mail/mail-collection.js';
 import { mailHeaderMap, type CanonicalMessage } from '../collections/mail/provider.js';
 import { createSQLiteCollection } from '../sqlite-collection.js';
+import { createDiskRoomMonitor } from '../storage/disk-room.js';
 
 const listenerMocks = vi.hoisted(() => {
   const coordinator = {
@@ -143,7 +144,7 @@ import {
 } from '../serve/compose-listeners.js';
 import { composeInboundAnswerDispatcher } from '../composition/bin/wire-inbound-answer-dispatcher.js';
 import { browserSecrets } from '../bridges/browser-secrets.js';
-import { D165_CONTRACT_SCHEMA, type RecipeDefinition } from '@recued/contracts';
+import { D165_CONTRACT_SCHEMA, RECUED_BUILTIN_SOURCE_ID, type RecipeDefinition } from '@recued/contracts';
 import { createContractStore } from '../storage/contract-store.js';
 import { createContractDefinitionStore } from '../storage/contract-definition-store.js';
 import { createContractGrantEntryStore } from '../storage/contract-grant-entry-store.js';
@@ -175,6 +176,9 @@ import { createDishStore } from '../dish-store.js';
 import { createDish, type DishHandlerDeps } from '../dish-handler.js';
 import { createSchedule, type ScheduleHandlerDeps } from '../schedule-handler.js';
 import { createScheduleStore } from '../schedule-store.js';
+import { createWorkEntityStore, ensureWorkEntitySchema } from '../storage/work-entity-store.js';
+import { createWorkEntityDispatchers } from '../work-entity-ingredients.js';
+import { createWorkEntityResolver } from '../work-entity-resolver.js';
 import { createMailChatDoorStore } from '../storage/mail-chat-door-store.js';
 import { createMailChatConversations } from '../mail-chat-door/conversations.js';
 import { bundledPacksShippingRecipe } from '../bundled-pack-source.js';
@@ -279,6 +283,8 @@ const makeOptions = (
   webhooksEnabled: true,
   storage: {
     db: storageDb,
+    // D-403 — a disk with room, so nothing here is held; its timer is started and stopped with the listeners.
+    diskRoom: createDiskRoomMonitor({ path: '/data', freeBytes: () => 50 * 1024 ** 3 }),
     pairing: { tag: 'pairing' },
     serverInstanceId: 'server-instance-1',
     pairedInstances: { tag: 'paired-instances' },
@@ -303,7 +309,8 @@ const makeOptions = (
     eventBus: undefined,
     // D-348 — the rule store whose changes composition fans onto the bus for Live control.
     // Recording, as above: composition registers its listener once.
-    chainRuleStore: { onChange: vi.fn(() => () => undefined) },
+    // D-409 slice 3 — an automation's "Turn off" also ends the rule the learner made for its runs.
+    chainRuleStore: { onChange: vi.fn(() => () => undefined), endForTurnOff: vi.fn(() => undefined) },
   },
   app: {
     authDeps: undefined,
@@ -570,6 +577,41 @@ describe('composeListeners', () => {
     await closed.server.close();
     ending.transition('running');
     expect(sweep).not.toHaveBeenCalled();
+  });
+
+  it('rolls due task repeats after boot and stops admitting them when listeners close', async () => {
+    const now = Date.parse('2026-11-26T19:00:00Z');
+    ensureWorkEntitySchema(storageDb);
+    const store = createWorkEntityStore(storageDb);
+    const source = RECUED_BUILTIN_SOURCE_ID('task');
+    store.registerSource({ id: source, top_tier_kind: 'task', source_kind: 'builtin',
+      source_label: 'Recued', write_capable: true, registered_at: now });
+    const seed = (id: string) => store.writeTask({ id, title: id, source_id: source, due_at: Date.parse('2026-11-25T19:00:00Z'),
+      repeat: { frequency: 'weekly', mode: 'on_schedule', time_zone: 'UTC' } }, now);
+    const workEntityDispatchers = createWorkEntityDispatchers({ store, resolver: createWorkEntityResolver(store), now: () => now });
+    const base = makeOptions();
+    const compose = (machine: LifecycleStateMachine) => composeListeners(makeOptions({
+      collection: { ...base.collection, workEntityDispatchers },
+      lifecycle: { machine, handlerSlice: undefined, supervisor: { mode: 'none' } } as unknown as Lifecycle,
+    }));
+
+    const first = seed('Weekly pickup');
+    const starting = createLifecycleStateMachine('booting');
+    const started = await compose(starting);
+    try {
+      expect(store.taskRepeats.read(first.id)?.head_task_id).toBe(first.id);
+      starting.transition('running');
+      const next = store.taskRepeats.read(first.id)!.head_task_id;
+      expect(next).not.toBe(first.id);
+      expect(store.readTask(next)).toMatchObject({ due_at: Date.parse('2026-12-02T19:00:00Z'), done: false });
+    } finally { await started.server.close(); }
+
+    const second = seed('Weekly review');
+    const ending = createLifecycleStateMachine('booting');
+    const closed = await compose(ending);
+    await closed.server.close();
+    ending.transition('running');
+    expect(store.taskRepeats.read(second.id)?.head_task_id).toBe(second.id);
   });
 
   it('reconciles installed packs before composing any intake surface, then validates the result', async () => {
@@ -4368,3 +4410,47 @@ describe('composeListeners — the port-mapping supervisor is wired to teardown'
   });
 });
 
+// D-409 ruling 13 (the owner: "Turn off both") — the server's own granter reaches the contract definitions, so an
+// automation's "Turn off" ends its "Allow this session" too. The rpc's tests hand it a store; this checks the
+// composition hands it the one the gate reads.
+describe('composeListeners — an automation\'s "Turn off" reaches its "Allow this session"', () => {
+  it('the granter it composes ends a schedule\'s session grant when its "Always allow" is turned off', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const now = Date.now();
+    const row = {
+      id: 'tp1', trigger: { kind: 'schedule', schedule_id: 'sch_1' }, recipe_id: 'file-bill', recipe_sha256: 'a'.repeat(64),
+      writes: ['save-bill'], max_per_run: 1, uses: 0, created_at: now - 10, revoked_at: now,
+    };
+    const triggerPreapprovalStore = { onChange: vi.fn(() => () => undefined), revoke: vi.fn(() => row) };
+    const real = createContractDefinitionStore(createContractStore(storageDb, { now: () => now }));
+    const sessionGrant = {
+      contract_id: 'g-schedule', display_name: 'g-schedule', grant_kind: 'session', channel_session_id: 'schedule:file-bill',
+      bound_recipe: { recipe_id: 'file-bill', recipe_hash: 'h' }, scope: {}, minted_at: now - 1_000, minted_by: 'owner',
+      expiry_at: now + 86_400_000,
+    };
+    const revokeSessionGrant = vi.fn(() => sessionGrant);
+    const contractDefinitionStore = { ...real, list: () => [...real.list(), sessionGrant], revokeSessionGrant };
+    const base = makeOptions() as unknown as {
+      storage: Record<string, unknown>;
+      execution: { executeDeps: Record<string, unknown> } & Record<string, unknown>;
+    };
+    // The answer names the recipe it was for: a store that knows none says its id.
+    const executeDeps: Record<string, unknown> = {
+      ...base.execution.executeDeps,
+      recipeStore: { ...(base.execution.executeDeps.recipeStore as Record<string, unknown>), get: () => null },
+    };
+    try {
+      await composeListeners(makeOptions({
+        storage: { ...base.storage, triggerPreapprovalStore },
+        execution: { ...base.execution, contractDefinitionStore, executeDeps },
+      }));
+      const granter = executeDeps.triggerPreapprovalGranter as { revoke(args: unknown, method: string): Promise<unknown> };
+      expect(granter).toBeDefined();
+      await granter.revoke({ id: 'tp1' }, 'collection.contract.revokeTriggerPreapproval');
+      expect(triggerPreapprovalStore.revoke).toHaveBeenCalledWith('tp1', expect.any(Number));
+      expect(revokeSessionGrant).toHaveBeenCalledWith('g-schedule');
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+});

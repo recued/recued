@@ -615,6 +615,7 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       // Paired-client schedule controls; model tools use governed schedule.* handlers.
       'chat.schedule.',
       'chat.schedules.',
+      'chat.session.branch',
       'chat.turn.',
       'chat.turns.',
       // D-182 §7.2 — cli reachability grid rpc (owner-only; authors a
@@ -726,6 +727,7 @@ describe('D-138 P1 — MCP catalog ratchet (Reviewer #12)', () => {
       'recipe.',
       // D-179 — install config edits are owner autonomous-execution policy.
       'recipe_config.',
+      'record_chat.',
       'records.',
       // D-324 — the owner's reminders list.
       'reminder.',

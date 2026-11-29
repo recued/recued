@@ -342,7 +342,8 @@ describe('inspect — one document, and only a well-formed answer', () => {
       asked.push(args[1]);
       return { document_id: 'DOC7', result: { outputs: read } };
     });
-    expect(asked).toEqual([limits]);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatchObject(limits);
   });
 
   it.each([{ max_chars: 0 }, { max_chars: 1.5 }, { max_chars: '40000' }, { max_value_chars: -1 }, { max_chars: null }])(
@@ -1520,10 +1521,11 @@ describe('a tab moved, closed or pointed at, by its page handle', () => {
     }));
     const hover = (answer: Record<string, unknown>) => pointing(answer).execute({ action: 'hover', cancel: { signalled: false },
       command: buildCommand('hover', { page: '7:DOC7', selector: 'nav li.products' }, ['hovered', 'page', 'url', 'title']) });
-    expect(await hover({ hovered: true })).toEqual({ status: 'ok',
+    expect(await hover({ outputs: { hovered: true } })).toEqual({ status: 'ok',
       outputs: { hovered: true, page: '7:DOC7', url: read.url, title: 'Deals' } });
-    expect(seen.map(([name]) => name)).toEqual(['describePageElement', 'hoverPageElement']);
-    expect(seen[1]![1]).toEqual(['nav li.products', read.url, null]);
+    expect(seen.map(([name]) => name)).toEqual(['describePageElement', 'clickPageElement']);
+    expect(seen[1]![1].slice(0, 3)).toEqual(['nav li.products', read.url, null]);
+    expect(seen[1]![1][13]).toBe(true);
     expect(await hover({ missing: true })).toMatchObject({ status: 'error', error: { code: 'selector_not_found' } });
     expect(await hover({ blocked: true })).toMatchObject({ status: 'error', error: { code: 'tab_navigation_blocked' } });
   });

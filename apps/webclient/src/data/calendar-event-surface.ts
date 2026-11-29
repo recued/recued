@@ -114,6 +114,8 @@ export const createCalendarEventSurface = (deps: {
   const recoveryMarkup = (current = false) => renderCalendarEditRecoveries({ ...recoveryEntries(current), actionAttr: deps.actionAttr,
     focusAttr: FOCUS, current: ref, comparison: current ? comparison : null, busy: busy !== null, discard: recoveryDiscard, notice: recoveryNotice });
   let pendingResponse: CalendarInvitationResponse | null = null;
+  /** The decline in flight is one without a reply (`send_reply: false`). */
+  let pendingQuiet = false;
   let removed = false;
   // D-407 slice 5 (§4.1, Q4, Q5) — the Occasion tick: opened before an occasion is made, which occasion (`''` a new
   // one), its privacy, and what the last change said.
@@ -397,7 +399,7 @@ export const createCalendarEventSurface = (deps: {
           responseNeedsCheck = false;
           notice = value.invitation ? `Your calendar currently shows ${responseLabel(value.invitation.response)}. No response was sent again.` : 'This event no longer has a response available.';
           if (value.invitation?.response !== pendingResponse) notice += ' The earlier request may still complete.';
-          pendingResponse = null;
+          pendingResponse = null; pendingQuiet = false;
           deps.onSaved(value);
         }
         if (!error && owner === 'response-refresh' && value.provider_verified) notice = 'Response refreshed from your calendar.';
@@ -415,7 +417,7 @@ export const createCalendarEventSurface = (deps: {
   };
   const reset = () => {
     occasionOpen = false; occasionChoice = ''; occasionPrivate = true; occasionBusy = false; occasionNotice = ''; occasionError = '';
-    captureDraft(); checkpoint.suspend(); comparison = null; recoveredUncertain = false; recoveryNotice = ''; recoveryDiscard = null; generation++; clearCopy(); workOpening = null; expectedRead = null; verifyRead = undefined; ref = null; recordId = ''; snapshot = null; draft = null; overlaps.reset(); timeFinder.reset(); busy = null; deleteReview = false; deleteNeedsCheck = false; saveNeedsCheck = false; responseNeedsCheck = false; pendingResponse = null; removed = false; error = ''; notice = ''; unsupported = false; pendingLeave = null; pendingFocus = null; editorFocus = { key: 'summary' }; };
+    captureDraft(); checkpoint.suspend(); comparison = null; recoveredUncertain = false; recoveryNotice = ''; recoveryDiscard = null; generation++; clearCopy(); workOpening = null; expectedRead = null; verifyRead = undefined; ref = null; recordId = ''; snapshot = null; draft = null; overlaps.reset(); timeFinder.reset(); busy = null; deleteReview = false; deleteNeedsCheck = false; saveNeedsCheck = false; responseNeedsCheck = false; pendingResponse = null; pendingQuiet = false; removed = false; error = ''; notice = ''; unsupported = false; pendingLeave = null; pendingFocus = null; editorFocus = { key: 'summary' }; };
   const finishDeletion = () => {
     removed = true; deleteReview = false; deleteNeedsCheck = false; busy = null; error = '';
     notice = 'Event is no longer in this calendar.';
@@ -499,14 +501,20 @@ export const createCalendarEventSurface = (deps: {
     } }
     finally { if (!disposed && seq === generation) { busy = null; repaint(); } }
   };
-  const respond = async (response: CalendarInvitationResponse): Promise<void> => {
-    if (!ref || !snapshot?.invitation?.can_respond || snapshot.provider_verified !== true || !snapshot.incarnation || !deps.callers.respond
+  /** `quiet`: decline without a reply, only where the invitation offers it. */
+  const respond = async (response: CalendarInvitationResponse, quiet = false): Promise<void> => {
+    // A decline without a reply tells the organizer nothing, so it is offered on its own
+    // (`can_decline_without_reply`), whatever `can_respond` says.
+    if (!ref || !snapshot?.invitation
+      || !(quiet ? response === 'declined' && snapshot.invitation.can_decline_without_reply === true : snapshot.invitation.can_respond)
+      || snapshot.provider_verified !== true || !snapshot.incarnation || !deps.callers.respond
       || busy || draft || removed || responseNeedsCheck || snapshot.invitation.response === response) return;
     const before = snapshot;
-    const request = { ...ref, expected_version: before.resource_version, expected_incarnation: before.incarnation!, response };
+    const request = { ...ref, expected_version: before.resource_version, expected_incarnation: before.incarnation!, response,
+      ...(quiet ? { send_reply: false as const } : {}) };
     const seq = ++generation; const expectedRecord = recordId;
     clearCopy();
-    busy = 'respond'; pendingResponse = response; error = ''; notice = ''; repaint(`respond-${response}`);
+    busy = 'respond'; pendingResponse = response; pendingQuiet = quiet; error = ''; notice = ''; repaint(quiet ? 'respond-quiet' : `respond-${response}`);
     try {
       const result = await deps.callers.respond(request);
       if (disposed || seq !== generation) return;
@@ -514,15 +522,18 @@ export const createCalendarEventSurface = (deps: {
         if (response !== 'declined' || result.source_id !== request.source_id) throw new Error('The response could not be confirmed.');
         removed = true;
         snapshot = { ...before, invitation: { ...before.invitation!, response: 'declined', can_respond: false } };
-        notice = 'Decline submitted for the organizer. Your calendar removed this event.';
+        notice = quiet ? 'Removed without replying. The organizer was not told.'
+          : 'Decline submitted for the organizer. Your calendar removed this event.';
         deps.onRemoved?.(expectedRecord);
       } else {
         const value = result.snapshot;
         if (!identityMatches(request, expectedRecord, value) || value.incarnation !== request.expected_incarnation
           || value.provider_verified !== true || value.invitation?.response !== response) throw new Error('The response could not be confirmed.');
-        snapshot = value; notice = 'Response submitted to your calendar for the organizer.'; deps.onSaved(value);
+        snapshot = value;
+        notice = quiet ? 'Declined without replying. The organizer was not told.' : 'Response submitted to your calendar for the organizer.';
+        deps.onSaved(value);
       }
-      pendingResponse = null; responseNeedsCheck = false;
+      pendingResponse = null; pendingQuiet = false; responseNeedsCheck = false;
       pendingFocus = { key: 'heading', onlyIfOwned: true };
     } catch (err) {
       if (!disposed && seq === generation) {
@@ -535,7 +546,7 @@ export const createCalendarEventSurface = (deps: {
   const beforeLeave = (effect: () => void, keepEffect = effect): boolean => {
     if (busy === 'delete') { repaint('delete-confirm'); return false; }
     if (!draft && busy !== 'save' && busy !== 'respond') return true;
-    if (busy) { repaint(busy === 'respond' ? `respond-${pendingResponse}` : busy === 'save' ? 'save' : 'check'); return false; }
+    if (busy) { repaint(busy === 'respond' ? (pendingQuiet ? 'respond-quiet' : `respond-${pendingResponse}`) : busy === 'save' ? 'save' : 'check'); return false; }
     if (!dirty()) { draft = null; overlaps.reset(); timeFinder.reset(); return true; }
     if (!pendingLeave) { timeFinder.reset(); pendingLeave = { discard: effect, keep: keepEffect }; }
     repaint('keep'); return false;
@@ -661,13 +672,20 @@ ${e(draft.description)}</textarea></label>
       const errorHtml = error && !deleteNeedsCheck && !pendingLeave ? `<div class="calendar-event-error" role="alert"><p>${e(error)}</p>${responseNeedsCheck ? button('response-check', busy === 'read' ? 'Checking…' : 'Check response') : draft ? `<div class="calendar-event-actions">${button('check', busy === 'read' ? 'Checking…' : 'Check saved event')}${button('reload', 'Reload saved values')}</div>` : snapshot.refresh_error ? button('response-refresh', busy ? 'Refreshing…' : 'Retry refresh') : button('retry', busy ? 'Retrying…' : 'Retry event details')}</div>` : '';
       const occasionHtml = !draft && !removed && !deleteReview && !deleteNeedsCheck && snapshot.occasion ? occasionMarkup(snapshot.occasion) : '';
       const invitation = snapshot.invitation;
+      const quietOffered = !removed && snapshot.provider_verified === true && deps.callers.respond !== undefined
+        && invitation?.can_decline_without_reply === true && invitation.response !== 'declined';
+      const quietButton = () => button('respond-quiet', busy === 'respond' && pendingQuiet ? 'Removing…' : 'Remove without replying')
+        .replace('type="button"', `type="button"${responseNeedsCheck ? ' disabled' : ''}`);
+      const quietHint = '<p class="calendar-event-hint">Remove without replying takes it off your calendar, and the organizer is not told: for an invite you do not want to answer, such as spam.</p>';
       const invitationHtml = !draft && invitation ? `<section class="calendar-event-invitation" aria-label="Invitation response">
         <div class="calendar-event-title-row"><h3>Invitation</h3>${!removed && !responseNeedsCheck && !snapshot.refresh_error && deps.callers.get ? button('response-refresh', busy === 'read' ? 'Refreshing…' : 'Refresh response') : ''}</div><dl class="calendar-event-meta">${meta('Organizer', invitation.organizer.display_name ? `${invitation.organizer.display_name} <${invitation.organizer.email}>` : invitation.organizer.email)}${meta('Responding as', invitation.attendee_email)}${meta(snapshot.provider_verified ? 'Your response' : 'Last synced response', responseLabel(invitation.response))}</dl>
         ${!removed && snapshot.provider_verified === true && invitation.can_respond && deps.callers.respond ? `<p class="calendar-event-hint">Your calendar sends your response to the organizer.${invitation.scope === 'series' ? ' This response applies to the whole series.' : invitation.scope === 'occurrence' ? ' This response applies to this occurrence.' : ''}</p><div class="calendar-event-actions">${(['accepted', 'tentative', 'declined'] as const).map(response => {
           const label = response === 'accepted' ? 'Accept' : response === 'tentative' ? 'Maybe' : 'Decline';
-          return button(`respond-${response}`, busy === 'respond' && pendingResponse === response ? 'Sending…' : label)
+          return button(`respond-${response}`, busy === 'respond' && pendingResponse === response && !pendingQuiet ? 'Sending…' : label)
             .replace('type="button"', `type="button" aria-pressed="${invitation.response === response}"${responseNeedsCheck || invitation.response === response ? ' disabled' : ''}`);
-        }).join('')}</div>` : !removed && invitation.unavailable_reason && !snapshot.refresh_error ? `<p class="calendar-event-hint">${e(invitation.unavailable_reason)}</p>` : ''}
+        }).join('')}${quietOffered ? quietButton() : ''}</div>${quietOffered ? quietHint : ''}`
+          : quietOffered ? `${invitation.unavailable_reason ? `<p class="calendar-event-hint">${e(invitation.unavailable_reason)}</p>` : ''}<div class="calendar-event-actions">${quietButton()}</div>${quietHint}`
+          : !removed && invitation.unavailable_reason && !snapshot.refresh_error ? `<p class="calendar-event-hint">${e(invitation.unavailable_reason)}</p>` : ''}
         ${responseNeedsCheck || snapshot.refresh_error ? errorHtml : ''}
       </section>` : '';
       const attendeesHtml = !draft && event.attendees?.length ? `<section class="calendar-event-guests" aria-label="Event guests"><h3>Guests · ${e(String(event.attendee_count ?? event.attendees.length))}</h3>
@@ -747,6 +765,7 @@ ${e(draft.description)}</textarea></label>
       if (key === 'response-check') void read(false, 'response-check');
       if (key === 'response-refresh' && !removed) void read(false, 'response-refresh');
       if (key === 'respond-accepted' || key === 'respond-tentative' || key === 'respond-declined') void respond(key.slice('respond-'.length) as CalendarInvitationResponse);
+      if (key === 'respond-quiet') void respond('declined', true);
       if (key === 'edit' && snapshot && editable(snapshot)) {
         if (recoveryEntries(true).entries.length) { recoveryNotice = 'Resume or discard your kept event edits before starting another edit.'; repaint('recovery-notice'); return true; }
         if (saveNeedsCheck) void read(false, 'heading');

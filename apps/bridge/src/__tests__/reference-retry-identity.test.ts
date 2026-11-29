@@ -94,7 +94,7 @@ describe('reference retry identity', () => {
     { action: 'submit', script: 'submitPageForm' },
     { action: 'press', script: 'pressPageKey', args: { key: 'Enter' } },
     { action: 'hover', script: 'describePageElement' },
-    { action: 'hover', script: 'hoverPageElement' },
+    { action: 'hover', script: 'clickPageElement' },
     { action: 'download_file', script: 'pageFileAddress' },
     { action: 'upload_file', script: 'describePageElement', args: { filename: 'a.txt', mime_type: 'text/plain', data: 'YQ==' } },
     { action: 'upload_file', script: 'attachPageFile', args: { filename: 'a.txt', mime_type: 'text/plain', data: 'YQ==' } },

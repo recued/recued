@@ -238,6 +238,20 @@ describe('handleGetStatus', () => {
     expect(status.pressure_details.per_surface[0].pct).toBeGreaterThan(0);
   });
 
+  // D-403 — a mailbox with no quota of its own is measured against what the disk allows.
+  it('marks a disk-limited surface, with what the disk allows as its quota and the disk\'s state', () => {
+    let room: { headroom: number | null; level: 'ok' | 'low' | 'full' } = { headroom: 3 * 1024 ** 3, level: 'low' };
+    const mail = createStorageGate({ quota: 1, reservePct: 0, surface: 'collection:mail:work', room: () => room });
+    mail.setUsed(1024 ** 3);
+    const deps = mkDeps({ gates: [mail] });
+    expect(handleGetStatus(deps).pressure_details.per_surface[0]).toEqual({
+      surface: 'collection:mail:work', state: 'pressure_managed', used_bytes: 1024 ** 3,
+      quota_bytes: 4 * 1024 ** 3, pct: 25, limit: 'disk',
+    });
+    room = { headroom: null, level: 'ok' };
+    expect(handleGetStatus(deps).pressure_details.per_surface[0]).toMatchObject({ quota_bytes: 0, pct: 0, limit: 'disk', state: 'running' });
+  });
+
   it('sorts per_surface by surface name', () => {
     const cache = createStorageGate({ quota: 100 * 1024 * 1024, reservePct: 5, surface: 'cache' });
     const vault = createStorageGate({ quota: 50 * 1024 * 1024, reservePct: 5, surface: 'vault' });

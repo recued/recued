@@ -348,7 +348,7 @@ describe('D-341 slice B1 — the owner grants, lists and ends one', () => {
       // In the owner's words: the first sentence of what its operation says it does.
       write_labels: ['Save up to 100 daily readings in one transaction, all or none'],
       description: 'Save readings, when its webhook runs it, may do this without asking: save up to 100 daily readings in'
-        + ' one transaction, all or none. Once a run, until you end it.',
+        + ' one transaction, all or none. Once a run, until you turn it off.',
     });
     // Ruling 10 — no end date, no use cap.
     expect(preapproval).not.toHaveProperty('expires_at');
@@ -394,7 +394,7 @@ describe('D-341 slice B1 — the owner grants, lists and ends one', () => {
     recipeStore.register(recipeOf([{ id: 'summary', op: 'core.ai.summarize', args: { data: 'x' } }, installed('save', 'daily_metric.batch')]));
     const { preapproval } = await grant({ trigger: SCHEDULE, recipe_id: 'save-readings', writes: [OP] });
     expect(preapproval).toMatchObject({ state: 'live', ai_steps: ['summary'] });
-    expect(preapproval.description).toContain('all or none. Its AI decides what it writes. Once a run, until you end it.');
+    expect(preapproval.description).toContain('all or none. Its AI decides what it writes. Once a run, until you turn it off.');
     // The list says so too.
     expect((await rpc['collection.contract.listTriggerPreapprovals']()).preapprovals[0]).toMatchObject({ ai_steps: ['summary'] });
     // And one still written with authored ops is granted as before, with no AI.
@@ -465,7 +465,7 @@ describe('D-341 slice B4 — a reception form\'s pre-approval', () => {
     expect(preapproval).toMatchObject({
       trigger: FORM, door_contract_id: 'door-r1', writes: [OP], state: 'live',
       description: 'Save readings, when its form runs it, may do this without asking: save up to 100 daily readings in one'
-        + ' transaction, all or none. Once a run, until you end it.',
+        + ' transaction, all or none. Once a run, until you turn it off.',
     });
   });
 
@@ -983,7 +983,7 @@ describe('D-341 slice B2 — "Always allow for this schedule" from its ask', () 
     expect(held.awaiting_approval, JSON.stringify(held.errors)).toBe(true);
     const [ask] = await f.open();
     expect(ask!.options.map((option) => option.label)).toEqual(['Approve', 'Always allow for this auto-run', 'Deny']);
-    expect(ask!.message.text).toContain('stops asking about what "Save readings" writes when it runs on its own, until you end it on the auto-run\'s page');
+    expect(ask!.message.text).toContain('stops asking about what "Save readings" writes when it runs on its own, until you turn it off on the auto-run\'s page');
     await f.block.submitAnswer({ ask_id: ask!.ask_id, option: 'allow_trigger', via: 'ui' });
     expect(f.notes()).toEqual(['n1']);
     const [row] = f.triggerPreapprovals.list();
@@ -1056,7 +1056,7 @@ describe('D-341 slice B6 — a recipe a scheduled prompt starts, pre-approved re
     const [ask] = await f.open();
     expect(ask!.options.map((option) => option.label)).toEqual(['Approve', 'Always allow for this scheduled prompt', 'Deny']);
     expect(ask!.message.text).toContain('“Always allow for this scheduled prompt” stops asking about this write when it runs'
-      + ' "Save readings" on its schedule, once a run, until you end it on the scheduled prompt\'s page or under Contracts. Its AI'
+      + ' "Save readings" on its schedule, once a run, until you turn it off on the scheduled prompt\'s page or under Contracts. Its AI'
       + ' decides what it writes. A change to its prompt or to the recipe asks you again.');
     const sha = triggerPreapprovalRecipeSha256(f.recipe);
     expect([...f.rows.values()][0]!.preflight_context?.trigger_preapproval).toEqual({
@@ -1117,7 +1117,7 @@ describe('D-341 slice B6 — a recipe a scheduled prompt starts, pre-approved re
     expect(granted).toMatchObject({ state: 'live', recipe_name: 'Save readings', prompt_sha256: V1,
       description: 'Save readings, when your scheduled prompt Morning notes runs it, may do this without asking: '
         + `${granted.write_labels[0]![0]!.toLowerCase()}${granted.write_labels[0]!.slice(1)}. Its AI decides what it writes.`
-        + ' Once a run, until you end it.' });
+        + ' Once a run, until you turn it off.' });
     const { recipes } = await f.granter.choices({ trigger: PROMPT }, 'test');
     expect(recipes.map((recipe) => [recipe.recipe_id, recipe.preapprovals.map((row) => row.id)])).toEqual([
       ['ps_1', []], ['add-note', [granted.id]],

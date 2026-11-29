@@ -59,12 +59,17 @@ import type { ActivityAction, AuditLogStore } from '@recued/storage';
 import { TriggerPreapprovalError, type TriggerPreapprovalStore, type TriggerPreapprovalGrantInput,
   type TriggerPreapprovalGrantDecision } from './storage/trigger-preapproval-store.js';
 import {
+  ownerAutomationTrigger,
   recipeAiSteps,
+  recipeReachOf,
   recipeStepOpLabels,
   recipeStepOps,
   recipeStepWrites,
   type TriggerPreapprovalOpDeps,
 } from './trigger-preapproval-ops.js';
+import { endAutomationChainRule, endAutomationGrants } from './stop-allowing.js';
+import type { ChainRuleStore } from './storage/chain-rule-store.js';
+import type { ContractDefinitionStore } from './storage/contract-definition-store.js';
 
 /** How a trigger starts a recipe now: for a webhook, the door its runs of the recipe go through
  *  (absent while none is minted). */
@@ -154,6 +159,12 @@ export interface TriggerPreapprovalRpcDeps {
     version(schedule_id: string): Promise<{ readonly title: string; readonly prompt_sha256: string } | null>;
   };
   readonly auditLog?: AuditLogStore;
+  /** D-409 ruling 13 — the grants and rules a revoke also ends: what else lets the automation's runs go without
+   *  asking (`endAutomationGrants`). Absent, a revoke ends the pre-approval alone. */
+  readonly definitions?: Pick<ContractDefinitionStore, 'list' | 'revokeSessionGrant' | 'revoke'>;
+  /** D-409 slice 3 — the rule the learner made for the automation's runs, which a revoke also ends
+   *  (`endAutomationChainRule`). Absent, it is left. */
+  readonly chainRules?: Pick<ChainRuleStore, 'endForTurnOff'>;
   readonly now?: () => number;
 }
 
@@ -255,13 +266,17 @@ export const createTriggerPreapprovalGranter = (deps: TriggerPreapprovalRpcDeps)
       const recipeState = stateOfVersion(row, recipe);
       const promptState = prompt === undefined ? 'live' : prompt === null ? 'detached'
         : prompt.prompt_sha256 === row.prompt_sha256 ? 'live' : 'outdated';
+      // D-409 slice 4 — whom the writes it covers reach.
+      const reach = recipe !== null
+        ? recipeReachOf(recipeStepWrites(recipe, opDepsNow()).filter((write) => row.writes.includes(write.op))) : [];
       return {
         ...row,
         state: recipeState !== 'live' ? recipeState : promptState,
         recipe_name,
         write_labels,
         ai_steps: PROMPT_AI_STEPS,
-        description: describePromptRecipePreapproval(row, recipe_name, prompt?.title ?? 'a scheduled prompt', write_labels),
+        ...(reach.length > 0 ? { reach } : {}),
+        description: describePromptRecipePreapproval(row, recipe_name, prompt?.title ?? 'a scheduled prompt', write_labels, reach),
       };
     }
     if (row.trigger.kind === 'prompt_schedule') {
@@ -283,17 +298,22 @@ export const createTriggerPreapprovalGranter = (deps: TriggerPreapprovalRpcDeps)
     const recipe_name = recipe?.metadata.name ?? row.recipe_id;
     // D-402 ruling 5 — a row covering the whole recipe names its version's writes, those a pre-approval
     // can stand in for.
+    const stepWrites = recipe !== null
+      ? recipeStepWrites(recipe, opDeps, { automation: ownerAutomationTrigger(row.trigger.kind) }) : [];
     const write_labels = coversWholeRecipe(row)
-      ? (recipe !== null ? recipeStepWrites(recipe, opDeps).filter((write) => write.offerable).map((write) => write.label) : [])
+      ? stepWrites.filter((write) => write.offerable).map((write) => write.label)
       : row.writes.map((op) => labels.get(op) ?? op);
     const ai_steps = recipe !== null ? recipeAiSteps(recipe, opDeps) : [];
+    // D-409 slice 4 — whom the writes it covers reach.
+    const reach = recipeReachOf(stepWrites.filter((write) => (coversWholeRecipe(row) ? write.offerable : row.writes.includes(write.op))));
     return {
       ...row,
       state: stateOf(row, recipe),
       recipe_name,
       write_labels,
       ai_steps,
-      description: describeTriggerPreapproval(row, recipe_name, write_labels, ai_steps),
+      ...(reach.length > 0 ? { reach } : {}),
+      description: describeTriggerPreapproval(row, recipe_name, write_labels, ai_steps, reach),
     };
   };
   /** B3 — a scheduled prompt's grant: its own prompt, the version of its text now, and writes its AI
@@ -521,7 +541,7 @@ export const createTriggerPreapprovalGranter = (deps: TriggerPreapprovalRpcDeps)
           recipe_id,
           recipe_name: recipe.metadata.name,
           ai_steps: recipeAiSteps(recipe, opDeps),
-          writes: recipeStepWrites(recipe, opDeps),
+          writes: recipeStepWrites(recipe, opDeps, { automation: ownerAutomationTrigger(trigger.kind) }),
           preapprovals: await Promise.all(rows.filter((row) => row.recipe_id === recipe_id).map((row) => view(row))),
           // D-402 ruling 5 — what this page grants: every write of the version.
           grants_whole_recipe: true,
@@ -543,7 +563,19 @@ export const createTriggerPreapprovalGranter = (deps: TriggerPreapprovalRpcDeps)
         }
         throw error;
       }
-      audit('trigger_preapproval_revoked', row.id, { trigger: row.trigger, recipe_id: row.recipe_id, uses: row.uses }, at);
+      // D-409 ruling 13 (the owner: "Turn off both") — and what else lets its automation's runs of the recipe go
+      // without asking ("Allow this session", a learned rule), so it asks first. The automation keeps running.
+      const ended = {
+        ...endAutomationGrants(
+          { ...(deps.definitions !== undefined ? { definitions: deps.definitions } : {}), now: () => at },
+          { trigger: row.trigger, recipe_id: row.recipe_id },
+        ),
+        chain_rules: endAutomationChainRule(
+          { ...(deps.chainRules !== undefined ? { chainRules: deps.chainRules } : {}), now: () => at },
+          { trigger: row.trigger, recipe_id: row.recipe_id },
+        ),
+      };
+      audit('trigger_preapproval_revoked', row.id, { trigger: row.trigger, recipe_id: row.recipe_id, uses: row.uses, ended }, at);
       return view(row);
     },
   };

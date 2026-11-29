@@ -93,6 +93,7 @@ import {
 } from '@recued/contracts';
 
 import { sourceCitation, sourceCitationHint, sourceReadVersion } from './chat-source-citations.js';
+import { PEOPLE_HINT } from './chat-people-hint.js';
 import { assetSearchableText, workEntitySearchableText } from './work-entity-searchable-text.js';
 import { getByDotPath } from './source-mirror/fetch.js';
 import { runGatedCatalogOperation } from './source-mirror/fetch.js';
@@ -515,7 +516,9 @@ const admitEscalation = (
 export interface WorkEntityToolItem extends Partial<Pick<Asset, 'name' | 'class_id' | 'status' | 'holder_contact' | 'belongs_to'
   | 'document_number' | 'serial_number' | 'exact_address' | 'audience' | 'sphere' | 'sphere_override'
   | 'dates' | 'readings' | 'observations' | 'values' | 'attributes' | 'settings' | 'rules' | 'retirement' | 'field_sources'>> {
-  __entity?: 'asset';
+  /** `commitment`, `task`, `note` or `project` only on a row that names a person (`peopleFor`), whose tags the
+   *  privacy egress reads. */
+  __entity?: 'asset' | 'commitment' | 'task' | 'note' | 'project';
   /** D-339 slice 6 (§5.3) — an asset whose values a model reads only when the owner allows it (a
    *  Body): the names of its readings and states, in place of `readings` and `observations`. */
   values_on_request?: { readings: string[]; states: string[]; how: string };
@@ -537,6 +540,15 @@ export interface WorkEntityToolItem extends Partial<Pick<Asset, 'name' | 'class_
   due_at?: number;
   priority?: string;
   completed_at?: number;
+  /** The contact a task is assigned to, its id (a contact id, or the email the Tasks screen saves) and its name,
+   *  by the rule a holder's is (`assigneeFor`), and aliased as the same name is everywhere. */
+  assigned_contact_id?: string;
+  assigned_contact_name?: string;
+  // note and project
+  /** A note's or a project's related contacts, each by the rule a holder is named by (`relatedContactsFor`). A
+   *  search row names the first few; `related_contacts_more` counts the rest, which `work.read` names. */
+  related_contacts?: Array<{ contact_id: string; name?: string }>;
+  related_contacts_more?: number;
   // project
   target_completion_at?: number;
   // commitment
@@ -556,6 +568,9 @@ export interface WorkEntityToolItem extends Partial<Pick<Asset, 'name' | 'class_
   monetary_amount?: string;
   monetary_currency?: string;
   counterparty_contact_id?: string;
+  /** A commitment's counterparty's name beside `counterparty_contact_id`, by the rule a holder's is
+   *  (`counterpartyFor`), and aliased as the same name is everywhere. */
+  counterparty_name?: string;
   /** The holder's name beside `holder_contact`, aliased as the same name is
    *  everywhere (`holderNameFor`). */
   holder_name?: string;
@@ -754,6 +769,12 @@ const projectItem = (
       if (entity.promised_for_at !== undefined) {
         item.promised_for_at = entity.promised_for_at;
       }
+      // Its amount, as a booking's below. Without it, asked "How much is this for?" about a commitment saved with
+      // 900.00 EUR, the model answered that it "does not specify an amount", 4 of 4 (2026-11-27).
+      if (entity.monetary_value !== undefined) {
+        item.monetary_amount = entity.monetary_value.amount;
+        item.monetary_currency = entity.monetary_value.currency;
+      }
       break;
     case 'booking':
       item.title = entity.title;
@@ -804,11 +825,94 @@ const holderNameFor = (
   deps: WorkEntityReadToolsDeps,
   scope: WorkEntityReadScope,
   id: string,
-): string | undefined => {
-  if (!scope || !mayNameHolders(deps, scope)) return undefined;
-  if (scope.limited && !scope.allows({ collection: 'contact', id })) return undefined;
-  return deps.personName?.(id);
+): string | undefined => contactInReach(deps, scope, id) ? deps.personName?.(id) : undefined;
+
+/** Whether this caller may be told of this contact: both contact grants, and the contact within the contract's
+ *  reach, the rule `situation.query` names an item's people by. */
+const contactInReach = (deps: WorkEntityReadToolsDeps, scope: WorkEntityReadScope, id: string): boolean =>
+  !!scope && mayNameHolders(deps, scope) && !(scope.limited && !scope.allows({ collection: 'contact', id }));
+
+/** A commitment's counterparty, the person it is owed to or by, so a model can say who and look them up
+ *  (`contact.read` by this id): the id and the name, by the rule a holder is named by (`contactInReach`), or
+ *  neither. The row is stamped `commitment` for the privacy egress, which aliases both
+ *  (`CANONICAL_PII_ENTITY_PRIVACY_TAGS`); an unstamped name would leave the server as it is, since a value no
+ *  earlier part of the session aliased rides through untagged. A booking's counterparty, usually a business, stays
+ *  a bare id. */
+const counterpartyFor = (
+  deps: WorkEntityReadToolsDeps,
+  scope: WorkEntityReadScope,
+  row: WorkEntity,
+): Pick<WorkEntityToolItem, '__entity' | 'counterparty_contact_id' | 'counterparty_name'> => {
+  if (row._kind !== 'commitment' || row.counterparty_contact_id === undefined) return {};
+  const id = row.counterparty_contact_id;
+  if (!contactInReach(deps, scope, id)) return {};
+  const name = deps.personName?.(id);
+  return { __entity: 'commitment', counterparty_contact_id: id, ...(name !== undefined ? { counterparty_name: name } : {}) };
 };
+
+/** A task's assignee, so a model asked "Who is this assigned to?" can say who and look them up (`contact.read` by
+ *  this id, a contact id or the email the Tasks screen's "assign" saves): the id and the name, by the rule a holder
+ *  is named by (`contactInReach`), or neither. Stamped `task` for the privacy egress, as a commitment is. */
+const assigneeFor = (
+  deps: WorkEntityReadToolsDeps,
+  scope: WorkEntityReadScope,
+  row: WorkEntity,
+): Pick<WorkEntityToolItem, '__entity' | 'assigned_contact_id' | 'assigned_contact_name'> => {
+  if (row._kind !== 'task' || row.assigned_contact_id === undefined) return {};
+  const id = row.assigned_contact_id;
+  if (!contactInReach(deps, scope, id)) return {};
+  const name = deps.personName?.(id);
+  return { __entity: 'task', assigned_contact_id: id, ...(name !== undefined ? { assigned_contact_name: name } : {}) };
+};
+
+/** How many related contacts a search row names. A meeting's minutes link every attendee to their note
+ *  (`record-meeting-minutes`), so a page of such notes would otherwise carry hundreds. */
+const SEARCH_ROW_RELATED_CONTACTS = 5;
+
+/** A note's or a project's related contacts, each as its id and name by the rule a holder is named by
+ *  (`contactInReach`). A contact outside it is left out and not counted, so the count never tells of one. Given a
+ *  `cap` (a search row), the first that many, with `related_contacts_more` counting the rest. Stamped with the
+ *  row's kind for the privacy egress. */
+const relatedContactsFor = (
+  deps: WorkEntityReadToolsDeps,
+  scope: WorkEntityReadScope,
+  row: WorkEntity,
+  cap: number | undefined,
+): Pick<WorkEntityToolItem, '__entity' | 'related_contacts' | 'related_contacts_more'> => {
+  if (row._kind !== 'note' && row._kind !== 'project') return {};
+  const ids = [...new Set(row.related_contact_ids)].filter((id) => contactInReach(deps, scope, id));
+  if (ids.length === 0) return {};
+  const shown = cap === undefined ? ids : ids.slice(0, cap);
+  return {
+    __entity: row._kind,
+    related_contacts: shown.map((id) => {
+      const name = deps.personName?.(id);
+      return { contact_id: id, ...(name !== undefined ? { name } : {}) };
+    }),
+    ...(shown.length < ids.length ? { related_contacts_more: ids.length - shown.length } : {}),
+  };
+};
+
+/** The people a work record names, so a model can say who it is with and read them: a commitment's counterparty, a
+ *  task's assignee, a note's or a project's related contacts. A booking's counterparty, usually a business, stays a
+ *  bare id (`projectItem`). `cap` limits a search row's related contacts. */
+const peopleFor = (
+  deps: WorkEntityReadToolsDeps,
+  scope: WorkEntityReadScope,
+  row: WorkEntity,
+  cap?: number,
+): Pick<WorkEntityToolItem, '__entity' | 'counterparty_contact_id' | 'counterparty_name' | 'assigned_contact_id'
+  | 'assigned_contact_name' | 'related_contacts' | 'related_contacts_more'> => ({
+  ...counterpartyFor(deps, scope, row),
+  ...assigneeFor(deps, scope, row),
+  ...relatedContactsFor(deps, scope, row, cap),
+});
+
+/** Whether a row names a person by `peopleFor`'s rule, and so carries `PEOPLE_HINT` (`chat-people-hint.ts`). A
+ *  booking's counterparty is a bare id with no name beside it (`projectItem`), so a booking never does. */
+const namesPeople = (item: WorkEntityToolItem): boolean => item.kind !== 'booking'
+  && (item.counterparty_contact_id !== undefined || item.assigned_contact_id !== undefined
+    || (item.related_contacts?.length ?? 0) > 0);
 
 /** A booking's slot on the turn's clock, beside the epoch-ms pair it is read
  *  from: `2026-11-14 08:00 – 2026-11-21 18:00 (UTC+00:00)`, as `calendar.search`
@@ -1804,7 +1908,8 @@ export const runWorkEntitySearchTool = async (
   const longTextClamp = listLongTextClamp(pageCandidates.length);
   let items = pageCandidates.map((candidate) => withSlotWhen(
     candidate.kind === 'local'
-      ? withHolderName(deps, scope, candidate.row, projectItem(candidate.row, { clampLongText: longTextClamp }))
+      ? { ...withHolderName(deps, scope, candidate.row, projectItem(candidate.row, { clampLongText: longTextClamp })),
+        ...peopleFor(deps, scope, candidate.row, SEARCH_ROW_RELATED_CONTACTS) }
       : clampItemLongText(candidate.item, longTextClamp),
     ctx.time_zone,
   ));
@@ -1942,6 +2047,7 @@ export const runWorkEntitySearchTool = async (
         return row === undefined ? item : qualifyItem(row, item);
       }),
       total,
+      ...(items.some(namesPeople) ? { people_hint: PEOPLE_HINT } : {}),
       // The guided empty for a query miss. Gated on a NON-EMPTY pool: when the
       // pool is 0 the bare zero is already true ("you have no notes"), and a
       // hint there would talk the model out of a correct answer.
@@ -2215,9 +2321,11 @@ export const runWorkEntityReadTool = async (
   if (item.holder_contact !== undefined) {
     const name = holderNameFor(deps, scope, item.holder_contact); if (name !== undefined) item.holder_name = name;
   }
+  Object.assign(item, peopleFor(deps, scope, row));
   const base = {
     entity: item,
     found: true as const,
+    ...(namesPeople(item) ? { people_hint: PEOPLE_HINT } : {}),
     source_freshness: freshness,
     plan,
     // On `base` so BOTH exits carry it — the local-plan return and every

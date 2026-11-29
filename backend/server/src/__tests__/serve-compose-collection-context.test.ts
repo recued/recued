@@ -15,6 +15,7 @@ import { composeCollectionContext } from '../serve/compose-collection-context.js
 import { composeStorageContext } from '../serve/compose-storage-context.js';
 import { createVaultStateBus } from '../vault-state-bus.js';
 import { createServerTimeZoneStore } from '../storage/server-timezone-store.js';
+import { osFreeBytes } from '../storage/disk-free.js';
 import { wallClockAt } from '@recued/contracts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -353,6 +354,78 @@ describe('composeCollectionContext', () => {
       expect(mailPause).toHaveBeenCalledTimes(1);
     } finally {
       close();
+    }
+  });
+
+  // D-403 — received files take what the disk allows (owner, 2026-11-27: "Received files can lift
+  // the limit"). Composed over the server's own disk monitor, as
+  // `start-post-storage-app-collection-execution-runtime` hands it over, so the gate and the upload
+  // read the disk the server reads.
+  it('received files have no quota of their own, and an upload must fit the room above the floor', async () => {
+    const dir = makeTmp();
+    const dbPath = join(dir, 'server.db');
+    // The lowest floor the server keeps: the database plus 512 MB.
+    const runtimeConfig = createRuntimeConfigStore({ 'storage.disk_floor_bytes': 0 });
+    const storageContext = await composeStorageContext({
+      dbPath,
+      bootTrace: createBootTrace({ entrypoint: 'serve-entry', profile: 'serve', command: 'serve', env: {} }),
+      runtimeConfig,
+      vaultQuotas: { perPublisherBytes: 1_234_000, totalBytes: 5_678_000 },
+    });
+    try {
+      const app = composeAppContext({
+        db: storageContext.db,
+        dbPath,
+        envLlmConfig: storageContext.envLlmConfig,
+        gateRegistry: storageContext.gateRegistry,
+        auditLog: storageContext.auditLog,
+        eventBus: storageContext.eventBus,
+        serverInstanceId: storageContext.serverInstanceId,
+        recipeStore: storageContext.recipeStore,
+        pairedInstances: storageContext.pairedInstances,
+        workEntityStore: storageContext.workEntityStoreRef,
+        chatLateBound: {
+          getCollectionRegistry: () => undefined,
+          getExecutorConfig: () => undefined,
+          getExecuteDeps: () => undefined,
+          getScheduleDeps: () => undefined,
+        },
+      });
+      const context = composeCollectionContext({
+        db: storageContext.db,
+        dbPath,
+        runtimeConfig,
+        manifests: storageContext.manifests,
+        baseVault: storageContext.baseVault,
+        auditLog: storageContext.auditLog,
+        cacheBlobs: app.cacheBlobs,
+        warehouseBus: app.warehouseBus,
+        contactStore: app.contactStoreRef,
+        mailFactStore: storageContext.mailFactStoreRef,
+        gateRegistry: storageContext.gateRegistry,
+        accountStore: storageContext.accountStore,
+        eventBus: storageContext.eventBus,
+        keys: app.keys,
+        connectionStore: app.connectionStoreRef,
+        workEntityStore: storageContext.workEntityStoreRef,
+        enrichmentCascade: app.enrichmentCascadeRef,
+        diskRoom: storageContext.diskRoom,
+      });
+      const gate = storageContext.gateRegistry!.get('collection:file:received')!;
+      expect(gate.info().limit).toBe('disk');
+      const create = (declared_size: number) => context.uploadService!.create({
+        scope_key: 'owner-device', filename: 'notes.pdf', declared_size, mime_reported: 'application/pdf',
+      });
+      // 600 MB: more than the 460 MB the fixed quota left one file, well within this disk's room.
+      expect((await create(600 * 1024 * 1024)).status).toBe('created');
+
+      // The owner raises the floor above what is free: the disk is at it, and nothing more is stored.
+      runtimeConfig.set('storage.disk_floor_bytes', osFreeBytes(dir) + 1024 ** 4);
+      expect(storageContext.diskRoom.read().level).toBe('full');
+      expect(gate.info().state).toBe('writes_blocked');
+      expect(await create(1_000_000)).toEqual({ status: 'rejected', reason: 'insufficient_disk' });
+    } finally {
+      storageContext.db.close();
     }
   });
 

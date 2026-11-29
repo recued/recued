@@ -13,6 +13,8 @@ import { createBridgeDomAdapter, isFindSelector, PAGE_CHANGED_NOTE, PAGE_CHANGES
 import { createPageReadStore, PAGE_OUTLINE_PART_CHARS, type PageReadStore } from '../bridges/page-outline.js';
 import { KERNEL_MANIFESTS } from '../kernel-manifests.js';
 import { BROWSER_PAGE_OBSERVATION_CHARS, type BrowserPageObservation } from '../bridges/browser-page-observation.js';
+import { browserFailureObservation } from '../bridges/browser-post-action.js';
+import { completedBrowserReads } from '../bridges/browser-completed-reads.js';
 import { withPreapprovalIo, type PreapprovalIoContext } from '../preapproval-io-context.js';
 
 const PAGE = '7:DOC1';
@@ -203,11 +205,11 @@ describe('D-335 slice O — block and find answer from what was kept, without th
     const { inspect, requests } = harness();
     const first = await inspect({ page: PAGE, find: 'babbage' });
     expect(first.result).toEqual({ ...retainedData, page: PAGE, url: URL_, title: 'Ada Lovelace - Wikipedia', find: 'babbage', matches: 1,
-      read_state: { source: 'kept_snapshot', scope: { kind: 'search', form: 'outline', find: 'babbage' }, loading: 'unknown', complete: true, truncated: false },
+      read_state: { source: 'bridge_read', scope: { kind: 'search', form: 'outline', find: 'babbage' }, loading: 'unknown', complete: true, truncated: false },
       lines: 'line 3: See [link: Babbage](e5).   (under "Ada Lovelace")', truncated: false, complete: true });
     expect(requests.map((r) => [r.action, r.args])).toEqual([['inspect', { page: PAGE, ...PAGE_OUTLINE_READ }]]);
     const again = await inspect({ page: PAGE, find: 'Analytical' });
-    expect(again.result).toMatchObject({ matches: 1 });
+    expect(again.result).toMatchObject({ matches: 1, read_state: { source: 'kept_snapshot' } });
     expect(requests).toHaveLength(1);
   });
 
@@ -284,6 +286,59 @@ describe('D-335 slice P — the whole page, answered in parts, read on from the 
     expect(found).toMatchObject({ matches: 1, lines: 'line 2999: Paragraph 2999 of the long page.' });
     expect(String((await inspect({ page: PAGE, from: 2999 })).result!.outline).startsWith('Paragraph 2999 of')).toBe(true);
     expect(requests.map((r) => r.args)).toEqual([{ page: PAGE, ...PAGE_OUTLINE_READ }]);
+  });
+
+  it('a section link and its shared call retrieve the heading and list beyond the opening outline, even after they move', async () => {
+    let now = 0;
+    const intro = '<nav><a ref="e1" href="#Release">Release instructions</a></nav>'
+      + '<h2>Release instructions</h2><p>The editorial introduction.</p>';
+    const filler = '<p>Background material for the first several pages of the outline.</p>'.repeat(300);
+    const section = '<h2 id="Release">Release instructions</h2><ul><li>Sign the checklist.</li>'
+      + '<li><a ref="e2" href="/archive">File the signed copy.</a></li></ul><h2>Appendix</h2><p>Other material.</p>';
+    let html = `<body>${intro}${filler}${section}</body>`;
+    const { inspect, run, requests } = harness(() => page(html), createPageReadStore({ now: () => now }));
+    const opening = (await inspect({ page: PAGE, form: 'outline' })).result!;
+    expect(opening).toMatchObject({ complete: false, section_read_links: {
+      tool: 'recued-core/act-on-web-page', args: { page: PAGE, steps: [{ do: 'read', find: '#id' }] },
+    } });
+    expect(opening.outline).toContain('[Release instructions](read:#Release)');
+    expect(opening.outline).not.toContain('File the signed copy.');
+    expect(browserFailureObservation(2, PAGE, opening).view?.outline).toContain('Release instructions [section, read(find: "#Release")]');
+
+    const find = /\[Release instructions\]\(read:(#[^)]+)\)/.exec(String(opening.outline))![1]!;
+    const found = (await inspect({ page: PAGE, find })).result!;
+    expect(found).toMatchObject({ matches: 1, complete: true, read_ranges: [{ from: 304, to: 306 }],
+      lines: 'line 304: ## Release instructions\n  line 305: - Sign the checklist.\n  line 306: - [link: File the signed copy.](e2)' });
+    expect(requests.map(request => request.action)).toEqual(['inspect']);
+
+    html = `<body>${intro}<p>New material.</p>${filler}${section}</body>`;
+    now = PAGE_READ_FRESH_MS + 1;
+    const template = opening.section_read_links as { args: { page: string; steps: Array<{ do: 'read'; find: string }> } };
+    const batch = await run('dom-act', { ...template.args, steps: template.args.steps.map(step => ({ ...step, find })) }) as { tabs: Array<{ reads: unknown[] }> };
+    expect(batch.tabs[0]!.reads[0]).toMatchObject({ matches: 1, complete: true, read_ranges: [{ from: 305, to: 307 }],
+      lines: `${PAGE_CHANGED_NOTE}\nline 305: ## Release instructions\n  line 306: - Sign the checklist.\n  line 307: - [link: File the signed copy.](e2)` });
+    expect(requests.map(request => request.action)).toEqual(['inspect', 'inspect']);
+  });
+
+  it('a read gives local section lines and its clipped previews give the heading id', async () => {
+    const filler = '<p>Background material for this section of the outline.</p>'.repeat(80);
+    const html = '<nav><a ref="e1" href="#Release">Release instructions</a></nav>'
+      + `<h2 id="Release">Release instructions</h2>${filler}<p>File the signed copy.</p>`;
+    const { inspect } = harness(page(html));
+    const data = (await inspect({ page: PAGE, form: 'outline' })).result!;
+    expect(data.outline).toContain('Release instructions [section, lines 2-83]');
+    expect(data.outline).toContain('File the signed copy.');
+    expect(data).not.toHaveProperty('section_read_links');
+    expect(JSON.stringify(data)).not.toContain('read(find:');
+
+    const preview = browserFailureObservation(2, PAGE, data).view!;
+    const completed = completedBrowserReads([{ step: 1, page: PAGE, data }], 2).completed_reads![0]!;
+    expect(preview.read_state).toMatchObject({ truncated: true, complete: false });
+    expect(completed.truncated).toBe(true);
+    for (const text of [preview.outline, completed.content]) {
+      expect(text).toContain('Release instructions [section, read(find: "#Release")]');
+      expect(text).not.toContain('File the signed copy.');
+    }
   });
 
   it('with nothing kept, from reads the whole page once first; a run reviewed before it starts needs an inspection first', async () => {
@@ -802,7 +857,9 @@ describe('D-335 slice AL — find by several texts, a heading\'s #id, or an elem
   });
 
   it('a heading\'s #id reads its section alone, where its text also matched another heading', async () => {
-    const { inspect } = harness(page(ARTICLE));
+    let now = 0;
+    let html = ARTICLE;
+    const { inspect } = harness(() => page(html), createPageReadStore({ now: () => now }));
     const byText = String((await inspect({ page: PAGE, form: 'text', find: 'Work' })).result!.text);
     expect(byText).toContain('She studied under De Morgan.');
     const { result } = await inspect({ page: PAGE, form: 'text', find: '#Work' });
@@ -811,6 +868,13 @@ describe('D-335 slice AL — find by several texts, a heading\'s #id, or an elem
     // A paragraph inside a section asked for is read once, with it.
     const both = String((await inspect({ page: PAGE, form: 'text', find: 'Menabrea | #Work' })).result!.text);
     expect(both.split('Note G.').length - 1).toBe(1);
+
+    // An id can change while the visible text stays identical.
+    html = ARTICLE.replace('id="Work"', 'id="Collaborations"');
+    now = PAGE_READ_FRESH_MS + 1;
+    expect((await inspect({ page: PAGE, find: '#Collaborations' })).result).toMatchObject({ matches: 1,
+      lines: expect.stringContaining('Her work with Babbage began in 1833.') });
+    expect((await inspect({ page: PAGE, find: '#Work' })).result).toMatchObject({ matches: 0 });
   });
 
   it('another CSS selector reads that element through the Bridge, whole, as text', async () => {

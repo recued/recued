@@ -22,10 +22,11 @@ export const BROWSER_TRIAL_WAIT_MS = 5 * 60_000;
 export const BROWSER_TRIAL_MAX_TEXT_CHARS = 4_000;
 
 /** What a change does, as its ask names it. */
-import { BRIDGE_UPLOAD_MAX_FILES } from './bridge.js';
+import { BRIDGE_UPLOAD_MAX_FILES, readBrowserClickPoint, readBrowserClickModifiers,
+  type BrowserClickPoint, type BrowserClickModifier } from './bridge.js';
 
 export type BrowserTrialAction =
-  | 'type' | 'pick' | 'click' | 'drag' | 'press' | 'seek' | 'submit' | 'upload' | 'back' | 'reload' | 'close';
+  | 'type' | 'pick' | 'click' | 'drag' | 'press' | 'wheel' | 'seek' | 'submit' | 'upload' | 'back' | 'reload' | 'close';
 
 /** What a trial's ask asks about, as the card shows it. Never a secret: a password step's ask says
  *  which kind of secret it types, not the secret. */
@@ -50,6 +51,8 @@ export interface BrowserTrialPrompt {
   readonly destination?: string;
   /** The click step sends a double-click gesture. */
   readonly click_count?: 2;
+  readonly click_point?: BrowserClickPoint;
+  readonly click_modifiers?: readonly BrowserClickModifier[];
   /** Playback timestamp for a native media seek. */
   readonly at_seconds?: number;
   /** Seconds to observe the page for one generated file after the click. */
@@ -65,7 +68,7 @@ export interface BrowserTrialPrompt {
 
 // 2026-11-23 (the owner: "ditch that ask for try it") — opening a page, going to an address and a collect turning pages
 //   are reads, so a trial asks before none of them: they left this list, and its sentences.
-const ACTIONS: ReadonlySet<string> = new Set(['type', 'pick', 'click', 'drag', 'press', 'seek', 'submit', 'upload', 'back', 'reload',
+const ACTIONS: ReadonlySet<string> = new Set(['type', 'pick', 'click', 'drag', 'press', 'wheel', 'seek', 'submit', 'upload', 'back', 'reload',
   'close']);
 
 /** A trial prompt read back from an ask's handler payload, or undefined for anything else. */
@@ -76,6 +79,10 @@ export const readBrowserTrialPrompt = (payload: unknown): BrowserTrialPrompt | u
     || typeof p.step !== 'number' || typeof p.of !== 'number' || typeof p.expires_at !== 'number') return undefined;
   const at = p.at_seconds;
   if (p.action === 'seek' && (typeof at !== 'number' || !Number.isFinite(at) || at < 0)) return undefined;
+  const point = readBrowserClickPoint(p.click_point);
+  if (p.click_point !== undefined && (p.action !== 'click' || point === undefined)) return undefined;
+  const modifiers = readBrowserClickModifiers(p.click_modifiers);
+  if (p.click_modifiers !== undefined && (p.action !== 'click' || modifiers === undefined)) return undefined;
   const element = p.element !== null && typeof p.element === 'object' && !Array.isArray(p.element)
     && typeof (p.element as Record<string, unknown>).role === 'string' && typeof (p.element as Record<string, unknown>).label === 'string'
     ? { role: (p.element as { role: string }).role, label: (p.element as { label: string }).label } : undefined;
@@ -91,6 +98,8 @@ export const readBrowserTrialPrompt = (payload: unknown): BrowserTrialPrompt | u
     ...(p.action === 'type' && p.delivery === 'paste' ? { delivery: 'paste' as const } : {}),
     ...(typeof p.destination === 'string' ? { destination: p.destination } : {}),
     ...(p.action === 'click' && p.click_count === 2 ? { click_count: 2 as const } : {}),
+    ...(point !== undefined ? { click_point: point } : {}),
+    ...(modifiers !== undefined ? { click_modifiers: modifiers } : {}),
     ...(p.action === 'click' && typeof p.download_wait === 'number' && Number.isFinite(p.download_wait) && p.download_wait > 0
       ? { download_wait: p.download_wait } : {}),
     ...(p.submits === true ? { submits: true as const } : {}) };
@@ -109,11 +118,15 @@ export const browserTrialSentence = (prompt: BrowserTrialPrompt): string => {
     case 'pick': return `Type “${prompt.text ?? ''}” into ${element} and pick its suggestion${sends}${where}.`;
     case 'click': {
       const verb = prompt.click_count === 2 ? 'Double-click' : 'Click';
-      return prompt.download_wait === undefined ? `${verb} ${element}${where}.`
-        : `${verb} ${element}${where} and wait up to ${prompt.download_wait} seconds to save its generated download.`;
+      const point = prompt.click_point;
+      const at = point === undefined ? '' : ` at (${point.x}, ${point.y}) CSS pixels from its top-left`;
+      const held = prompt.click_modifiers ? ` while holding ${prompt.click_modifiers.join(' + ')}` : '';
+      return prompt.download_wait === undefined ? `${verb} ${element}${at}${where}${held}.`
+        : `${verb} ${element}${at}${where}${held} and wait up to ${prompt.download_wait} seconds to save its generated download.`;
     }
     case 'drag': return `Drag ${element} onto ${prompt.destination ?? 'the drop target'}${where}.`;
     case 'press': return `Press ${prompt.text ?? 'a key'} in ${element}${where}.`;
+    case 'wheel': return `Use the mouse wheel ${prompt.text ?? 'once'} over ${element}${where}.`;
     case 'seek': return `Seek ${element} to ${prompt.at_seconds} seconds${where}.`;
     case 'submit': return `Send the form through ${element}${where}.`;
     case 'upload': {

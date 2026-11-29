@@ -1,5 +1,5 @@
 import { BROWSER_INTERACTION_TARGETS_CHARS, BRIDGE_INSPECT_CEILING_CHARS, type BrowserInteractionTarget, type BrowserInteractionTargets, type BrowserInteractionContext } from '@recued/contracts';
-import { capturedAriaLabel, parseInspectHtml, type OutlineElement, type OutlineNode } from './page-outline.js';
+import { capturedAriaLabel, capturedButtonCaption, parseInspectHtml, type OutlineElement, type OutlineNode } from './page-outline.js';
 import { browserControlScope } from './browser-control-scope.js';
 import { browserRecordContexts } from './browser-record-context.js';
 
@@ -82,7 +82,7 @@ export const browserInteractionTargets = (html: string, input: { whole: boolean;
     const nativeType = (type ?? 'text').toLowerCase();
     const upload = node.tag === 'input' && nativeType === 'file';
     const draggable = attr(node, 'draggable')?.toLowerCase() === 'true';
-    const disclosure = node.tag === 'summary' ? attr(node, 'data-recued-summary-expanded') : undefined;
+    const disclosure = node.tag === 'summary' || node.tag === 'details' ? attr(node, 'data-recued-summary-expanded') : undefined;
     const nativeSummary = disclosure === 'true' || disclosure === 'false';
     const field = !upload && (node.tag === 'textarea' || node.tag === 'select' || node.tag === 'input'
       && !['hidden', 'button', 'submit', 'reset', 'image', 'file'].includes(nativeType)
@@ -114,7 +114,7 @@ export const browserInteractionTargets = (html: string, input: { whole: boolean;
     if (actions.includes('upload')) result.captured_upload_fields = (result.captured_upload_fields ?? 0) + 1;
     if (actions.includes('drag')) result.captured_drag_sources = (result.captured_drag_sources ?? 0) + 1;
     if (!ref || !/^e[1-9]\d{0,8}$/.test(ref)) { result.items_complete = false; continue; }
-    let label = capturedAriaLabel(node);
+    let label = nativeSummary && node.tag === 'details' ? 'Details' : capturedAriaLabel(node);
     if (!label && attr(node, 'aria-labelledby')) {
       const parts = attr(node, 'aria-labelledby')!.split(/\s+/).map(id => scope.ids.get(id));
       if (parts.every(part => part)) label = parts.map(part => text(part!)).join(' ');
@@ -125,7 +125,7 @@ export const browserInteractionTargets = (html: string, input: { whole: boolean;
     }
     label ||= (node.tag === 'area' ? attr(node, 'alt') : undefined)
       || attr(node, 'placeholder') || attr(node, 'title') || (field || upload ? attr(node, 'name') || attr(node, 'id')
-      : node.tag === 'input' ? attr(node, 'value') : text(node)) || attr(node, 'data-recued-svg-label') || '';
+      : node.tag === 'input' ? attr(node, 'value') || capturedButtonCaption(node) : text(node)) || attr(node, 'data-recued-svg-label') || '';
     const item: BrowserInteractionTarget = { ref, tag: node.tag, label: label.slice(0, 160),
       ...(label.length > 160 ? { label_truncated: true } : {}), actions,
       ...(type !== undefined && ['input', 'button'].includes(node.tag) && type.length <= 64 ? { type } : {}),

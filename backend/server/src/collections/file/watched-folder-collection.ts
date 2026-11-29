@@ -62,6 +62,9 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.yml': 'application/yaml',
   '.toml': 'application/toml',
   '.csv': 'text/csv',
+  // An invite or an exported calendar. Without it a recipe waiting for
+  // `text/calendar` never heard of one dropped in a folder (2026-11-22).
+  '.ics': 'text/calendar',
   '.html': 'text/html',
   '.htm': 'text/html',
   '.xml': 'application/xml',

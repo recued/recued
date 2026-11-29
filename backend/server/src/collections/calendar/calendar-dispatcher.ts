@@ -467,9 +467,18 @@ export const handleCalendarCreate = async (
   if (!payload.event.source_id || payload.event.calendar_id !== input.calendar_id) {
     throw new RpcError('upstream_error', 'The calendar returned an event outside the selected calendar. Check that calendar before creating another event.', 502);
   }
-  await collection.applyVerifiedUpsert(payload, undefined,
+  // ⛔ A UID asked for and not kept: Graph's `iCalUId` is read-only, so an
+  // Outlook event made from an invite carries Exchange's own id, and the
+  // Calendar Invites recipe never found it again by the invite's UID: every
+  // update or cancellation added another event. Recued's copy keeps the UID
+  // asked for, across every later sync (2026-11-26).
+  const asked = typeof event.ical_uid === 'string' && event.ical_uid !== '' ? event.ical_uid : undefined;
+  const stored = asked === undefined || payload.event.ical_uid === asked
+    ? payload
+    : { ...payload, event: { ...payload.event, ical_uid: asked }, kept_ical_uid: asked };
+  await collection.applyVerifiedUpsert(stored, undefined,
     input.beforeSend ? () => { input.beforeSend!(); return true; } : undefined);
-  return { source_id: payload.event.source_id, ical_uid: payload.event.ical_uid };
+  return { source_id: stored.event.source_id, ical_uid: stored.event.ical_uid };
 };
 
 /** Patch an event. For `scope='this_and_future'` on gcal/graph the

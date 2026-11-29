@@ -118,8 +118,13 @@ test('persists in-flight creation before dispatch, blocks competing actions, and
     await expect(form(page).getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled();
     await page.getByRole('tab', { name: 'Tasks', exact: true }).click(); await expect(form(page)).toBeVisible();
     expect(f.creates).toHaveLength(1);
-    await page.reload(); f.releaseCreate(); await page.waitForFunction(() => window.__app?.ready === true);
-    await recovery(page).getByRole('button', { name: 'Resume draft', exact: true }).click();
+    await page.reload({ waitUntil: 'commit' });
+    f.releaseCreate();
+    await page.waitForFunction(() => window.__app?.ready === true);
+    const resume = recovery(page).getByRole('button', { name: 'Resume draft', exact: true });
+    await resume.focus();
+    await expect(resume).toBeFocused();
+    await page.keyboard.press('Enter');
     await form(page).getByRole('button', { name: 'Check save', exact: true }).click(); await expect(form(page)).toHaveCount(0);
     expect(f.creates).toHaveLength(2); expect(f.creates[1]).toEqual(f.creates[0]); expect(f.pendingCount()).toBe(1);
   } finally { f.dispose(); }
@@ -195,7 +200,8 @@ test('confirms removal of an unconfirmed recovery copy without cancelling its ex
     await form(page).getByRole('button', { name: 'Set reminder', exact: true }).click();
     await expect(form(page).getByRole('button', { name: 'Check save', exact: true })).toBeVisible();
     await form(page).getByRole('button', { name: 'Keep draft for later', exact: true }).click();
-    const id = f.createdId()!; await recovery(page).getByRole('button', { name: 'Discard draft', exact: true }).click();
+    const id = f.createdId()!;
+    await recovery(page).getByRole('button', { name: 'Discard draft', exact: true }).press('Enter');
     const confirm = recovery(page).getByRole('group', { name: 'Discard reminder recovery?', exact: true });
     await expect(confirm.getByRole('button', { name: 'Keep draft', exact: true })).toBeFocused();
     await confirm.getByRole('button', { name: 'Discard recovery copy', exact: true }).click();

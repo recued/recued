@@ -630,6 +630,100 @@ describe('D-335 slice X — one batch across tabs, reading as it goes', () => {
     expect(entry.changes).toBeUndefined();
   });
 
+  it('an untargeted End uses current focus and refreshes a following section read', async () => {
+    const LOG = { page: '16:LOG', url: 'https://example.com/log', title: 'Berth log' };
+    let pressed = false;
+    const { result, error } = await batch({ page: LOG.page, steps: [
+      { do: 'read' },
+      { do: 'press', key: 'End' },
+      { do: 'read', find: 'Scroll status', form: 'text' },
+    ] }, request => {
+      if (request.action === 'press') {
+        expect(request.args).toMatchObject({ page: LOG.page, selector: ':focus', key: 'End' });
+        pressed = true;
+        return ok({ ...LOG, pressed: 'End' });
+      }
+      const status = pressed ? 'End of berth log' : 'Earlier log entries';
+      return ok({ ...LOG, html: '<main><button>Current berth</button><h2>Scroll status</h2><p>' + status + '</p></main>',
+        loading: false, truncated: false });
+    });
+    expect(error).toBeUndefined();
+    const tab = (result!.tabs as Array<Record<string, unknown>>)[0]!;
+    const status = (tab.reads as Array<Record<string, unknown>>).at(-1)!;
+    expect(status).toMatchObject({ step: 3, read_state: { source: 'bridge_read', scope: { kind: 'section' } } });
+    expect(status.text).toContain('End of berth log');
+    expect(status.text).not.toContain('Earlier log entries');
+  });
+
+  const hoverPreview = (scope: { selector: string } | { find: string }) => {
+    const PREVIEW = { page: '16:PREVIEW', url: 'https://example.com/carrier', title: 'Carrier preview' };
+    let hovered = false;
+    return batch({ page: PREVIEW.page, steps: [
+      { do: 'read' },
+      { do: 'hover', selector: '#preview' },
+      { do: 'read', form: 'text', ...scope },
+    ] }, request => {
+      if (request.action === 'hover') {
+        hovered = true;
+        return ok({ ...PREVIEW, hovered: true });
+      }
+      if (request.args.selector === '#missing') return failed('selector_not_found', 'No element on the page matches the selector.');
+      return ok({ ...PREVIEW,
+        html: '<main><button id="preview">Preview</button><h2>Preview status</h2><p>'
+          + (hovered ? 'Aurora Freight' : 'No preview loaded') + '</p></main>',
+        loading: false, truncated: false });
+    });
+  };
+
+  it('a section read refreshes after a hover reveals content', async () => {
+    const { result, error, requests } = await hoverPreview({ find: 'Preview status' });
+    expect(error).toBeUndefined();
+    expect(requests.map(request => request.action)).toEqual(['inspect', 'hover', 'inspect']);
+    const tab = (result!.tabs as Array<Record<string, unknown>>)[0]!;
+    const preview = (tab.reads as Array<Record<string, unknown>>).at(-1)!;
+    expect(preview).toMatchObject({ step: 3, read_state: { source: 'bridge_read', scope: { kind: 'section' } } });
+    expect(preview.text).toContain('Aurora Freight');
+    expect(preview.text).not.toContain('No preview loaded');
+  });
+
+  it('a missing selector after hover keeps the refusal and returns fresh page evidence', async () => {
+    const { error, requests } = await hoverPreview({ selector: '#missing' });
+    expect(code(error)).toBe('DOM_SELECTOR_NOT_FOUND');
+    expect(requests.filter(request => request.action === 'hover')).toHaveLength(1);
+    const failure = readBrowserFailure(error);
+    expect(failure?.details.batch_progress).toMatchObject({ failed_step: 3, completed_steps: [1, 2], effects: [] });
+    expect(failure?.details.failure_observation?.view?.outline).toContain('Aurora Freight');
+  });
+
+  it.each([
+    { scenario: 'scrolling and then waiting', scroll: true },
+    { scenario: 'waiting without a preceding action', scroll: false },
+  ])('a section read refreshes after $scenario for rendered text', async ({ scroll }) => {
+    const REGISTER = { page: '16:REGISTER', url: 'https://example.com/register', title: 'Shipment register' };
+    let ready = false;
+    const { result, error, requests } = await batch({ page: REGISTER.page, steps: [
+      { do: 'read' },
+      ...(scroll ? [{ do: 'scroll', selector: '#register', to: 'bottom' }] : []),
+      { do: 'wait', text: 'Receipt ready', until: 'shown' },
+      { do: 'read', find: 'Shipment status', form: 'text' },
+    ] }, request => {
+      if (request.action === 'scroll') return ok({ ...REGISTER, screen: 4, screens: 4 });
+      if (request.action === 'wait_for_element') {
+        expect(request.args).toMatchObject({ selector: 'body', text: 'Receipt ready', until: 'shown' });
+        ready = true;
+        return ok({ ...REGISTER, found: true });
+      }
+      return ok({ ...REGISTER, loading: false, truncated: false,
+        html: '<main><h2>Shipment status</h2><p>' + (ready ? 'Shipment cleared' : 'Pending') + '</p></main>' });
+    });
+    expect(error).toBeUndefined();
+    expect(requests.map(request => request.action)).toEqual(['inspect', ...(scroll ? ['scroll'] : []), 'wait_for_element', 'inspect']);
+    const tab = (result!.tabs as Array<Record<string, unknown>>)[0]!;
+    const status = (tab.reads as Array<Record<string, unknown>>).at(-1)!;
+    expect(status).toMatchObject({ step: scroll ? 4 : 3, read_state: { source: 'bridge_read', scope: { kind: 'section' } } });
+    expect(status.text).toContain('Shipment cleared');
+  });
+
   it('a batch\'s reads hold at most 60,000 characters: one past that is named, not sent', async () => {
     const big = (tab: { page: string; url: string; title: string }) =>
       ok({ ...tab, html: `<main>${Array.from({ length: 900 }, (_, i) => `<p>${tab.title} line ${i} ${'x'.repeat(60)}</p>`).join('')}</main>`,

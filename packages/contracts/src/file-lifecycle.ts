@@ -128,6 +128,20 @@ export interface FileUsage {
   state: string;
 }
 
+/** D-403 — something besides a conversation that uses this file (`storage/file-usage.ts`): a dish's
+ *  setting, a draft's attachment, a send not done yet, a link from an email, a contact or your work, a
+ *  fact read from an email, a Records row, a recipe's template, a download link, a run waiting for your
+ *  approval. */
+export interface FileHeldBy {
+  kind: 'dish' | 'mail_draft' | 'mail_send' | 'mail_fact' | 'linked' | 'asset' | 'suggestion' | 'record' | 'recipe'
+    | 'download_link' | 'paused_run';
+  /** In the owner's words: `Dish "Weekly invoice"`, `Mail draft "Quote for May"`. */
+  label: string;
+  /** Work in flight that deleting the file would fail: the delete waits until it is done. A check that
+   *  could not run blocks too, so "nothing else uses it" is never a guess. */
+  blocks?: true;
+}
+
 export interface FileLifecyclePreview {
   record_id: string;
   filename: string;
@@ -148,14 +162,75 @@ export interface FileLifecyclePreview {
   in_use: boolean;
   usages: FileUsage[];
   usages_truncated: boolean;
+  /** D-403 — what else uses the whole file, besides conversations. Shown before a delete; the delete is
+   *  refused while one `blocks`, and `in_use` is then true. Absent from older servers and for a delete
+   *  of older versions only. */
+  held_by?: FileHeldBy[];
   cloud_capture?: FileCloudCapture;
+  /** Omitted by servers that only support the whole-file lifecycle. */
+  version_history?: FileLibraryVersionHistory;
+  delete_scope?: FileOlderVersionScope;
+  delete_version_keys?: string[];
+  version_count?: number;
+}
+
+export type FileOlderVersionScope = { kind: 'older' } | { kind: 'version'; version_id: string };
+
+export interface FileUsageRequest {
+  record_id: string;
+  delete_scope?: FileOlderVersionScope;
 }
 
 export interface FileLifecycleMutation {
   record_id: string;
   action: 'archive' | 'restore' | 'delete';
   revision: string;
+  delete_scope?: FileOlderVersionScope;
 }
+
+export interface FileLibraryVersion extends FileAttachmentSelection {
+  /** Groups immutable attachment captures of the same library version. */
+  version_key: string;
+  saved_at: number;
+  can_restore: boolean;
+}
+
+export interface FileLibraryVersionHistory {
+  /** Binds an upload or restore to the reviewed current library record. */
+  revision: string;
+  current_version_key: string;
+  current: FileAttachmentSelection;
+  current_content_hash: string;
+  older: FileLibraryVersion[];
+}
+
+export interface FileVersionUpdateTarget {
+  record_id: string;
+  revision: string;
+  mode: 'add_version' | 'replace_current';
+}
+
+export interface FileRestoreVersionRequest {
+  record_id: string;
+  version_id: string;
+  revision: string;
+}
+
+export const isFileOlderVersionScope = (value: unknown): value is FileOlderVersionScope => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (obj.kind === 'older') return Object.keys(obj).length === 1;
+  return obj.kind === 'version' && Object.keys(obj).length === 2
+    && typeof obj.version_id === 'string' && /^file:[0-9a-f]{32}$/.test(obj.version_id);
+};
+
+export const isFileVersionUpdateTarget = (value: unknown): value is FileVersionUpdateTarget => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return Object.keys(obj).length === 3 && typeof obj.record_id === 'string' && /^file:[0-9a-f]{32}$/.test(obj.record_id)
+    && typeof obj.revision === 'string' && /^[0-9a-f]{64}$/.test(obj.revision)
+    && (obj.mode === 'add_version' || obj.mode === 'replace_current');
+};
 
 /** Rename saved-library metadata. Accepted attachments retain their captured names. */
 export interface FileRenameRequest {

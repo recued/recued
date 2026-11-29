@@ -1609,3 +1609,245 @@ describe('D-201 Slice 10AN — the messages refused for their signature since th
     expect(lastDelivery()).toBe(at + WEBHOOK_LAST_DELIVERY_AHEAD_TOLERANCE_MS);
   });
 });
+
+// D-403 slice 5 (2026-11-28, "do slice 5") — the owner's Storage purge of webhook deliveries by when they
+// were received, across every webhook: only what the store's own prune could take now.
+describe('D-403 slice 5 — webhook deliveries received before a date', () => {
+  it('takes a delivery past its protection whose events are done; keeps one still protected or pinned by a waiting run', async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const T = 2_000_000_000_000;
+    // Two deliveries at T, both handed off to their recipes; the second's payload is pinned by a run waiting
+    // for the owner. One more arrives later.
+    const done = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'done', eventKey: 'e-done' }));
+    const pinned = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'pinned', eventKey: 'e-pinned' }));
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} });
+    harness.db.prepare('INSERT INTO webhook_payload_pins (pin_id, event_id, run_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run('pin-1', pinned.fresh_events[0]!.event_id, 'run-waiting', T, T);
+    await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'late', eventKey: 'e-late', receivedAt: T + 150 }));
+    // Within its replay protection, nothing goes, whatever the date.
+    harness.setNow(T + 150);
+    expect(harness.deliveryStore.countReceivedBefore(T + 1)).toMatchObject({ deliveries: 0, kept: 2 });
+    // Past it: the one handed off goes; the pinned one stays; the late one is not from before the date.
+    harness.setNow(T + 250);
+    const counted = harness.deliveryStore.countReceivedBefore(T + 1);
+    expect(counted).toMatchObject({ deliveries: 1, kept: 1, oldest: T, newest: T });
+    expect(counted.bytes).toBeGreaterThan(0);
+    expect(harness.deliveryStore.pruneReceivedBefore(T + 1)).toMatchObject({ deliveries_deleted: 1, events_deleted: 1 });
+    expect(tableCount(harness.db, 'webhook_accepted_deliveries')).toBe(2);
+    const left = harness.deliveryStore.listEvents(harness.ingressId).map((event) => event.event_id);
+    expect(left).not.toContain(done.fresh_events[0]!.event_id);
+    expect(left).toContain(pinned.fresh_events[0]!.event_id);
+    // Every delivery by when it came, through its own index (D-403 §4.2: no scan of a large table).
+    const plan = (harness.db.prepare('EXPLAIN QUERY PLAN SELECT count(*) FROM webhook_accepted_deliveries WHERE received_at < ?').all(T) as Array<{ detail: string }>)
+      .map((row) => row.detail).join(' ');
+    expect(plan).toMatch(/idx_webhook_deliveries_received/u);
+  });
+
+  it('⛔ a delivery that brought no new event is kept for its own replay protection', async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const T = 2_000_000_000_000;
+    await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'first', eventKey: 'e-1' }));
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} });
+    // The sender sends the same event again under another delivery, later: nothing new to run, but a retry
+    // of this delivery must still be recognised.
+    harness.setNow(T + 150);
+    const again = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'second', eventKey: 'e-1', receivedAt: T + 150 }));
+    expect(again.fresh_events).toEqual([]);
+    harness.setNow(T + 250);
+    // The first is past its protection; the second, with no event of its own, is not.
+    expect(harness.deliveryStore.countReceivedBefore(T + 200)).toMatchObject({ deliveries: 1, kept: 1 });
+    expect(harness.deliveryStore.pruneReceivedBefore(T + 200)).toMatchObject({ deliveries_deleted: 1 });
+    expect(tableCount(harness.db, 'webhook_accepted_deliveries')).toBe(1);
+    harness.setNow(T + 400);
+    expect(harness.deliveryStore.countReceivedBefore(T + 200)).toMatchObject({ deliveries: 1, kept: 0 });
+  });
+
+  it("⛔ an event's own state keeps its delivery, not only its outbox row", async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const T = 2_000_000_000_000;
+    const accepted = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'one', eventKey: 'e-one' }));
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} });
+    // An event dead-lettered after its hand-off, its outbox row done: it waits for the owner.
+    harness.db.prepare("UPDATE webhook_accepted_events SET dispatch_state = 'dead_letter', resolved_at = NULL WHERE event_id = ?")
+      .run(accepted.fresh_events[0]!.event_id);
+    harness.setNow(T + 10_000);
+    expect(harness.deliveryStore.countReceivedBefore(T + 1)).toMatchObject({ deliveries: 0, kept: 1 });
+    expect(harness.deliveryStore.pruneReceivedBefore(T + 1)).toMatchObject({ deliveries_deleted: 0 });
+  });
+
+  it('⛔ an event still pending keeps its delivery, past its window or not', async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const T = 2_000_000_000_000;
+    await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'pending', eventKey: 'e-pending' }));
+    harness.setNow(T + 10_000);
+    expect(harness.deliveryStore.countReceivedBefore(T + 1)).toMatchObject({ deliveries: 0, kept: 1 });
+    expect(harness.deliveryStore.pruneReceivedBefore(T + 1)).toMatchObject({ deliveries_deleted: 0 });
+    expect(tableCount(harness.db, 'webhook_accepted_deliveries')).toBe(1);
+  });
+});
+
+// D-201 retention on its own (2026-11-28, the owner: "hook up the webhook store's auto cleanup"): the
+// hourly pass runs `pruneBatch`, the store's own retention a batch at a time.
+describe('D-201 — the retention pass, a batch at a time', () => {
+  const T = 2_000_000_000_000;
+  /** Every event, outbox row and payload as a set of ids, and any payload or event left without its parent. */
+  const state = (db: Database.Database) => ({
+    deliveries: (db.prepare('SELECT delivery_dedup_key AS k FROM webhook_accepted_deliveries ORDER BY 1').all() as Array<{ k: string }>).map((r) => r.k),
+    events: (db.prepare('SELECT event_dedup_key AS k FROM webhook_accepted_events ORDER BY 1').all() as Array<{ k: string }>).map((r) => r.k),
+    payloads: tableCount(db, 'webhook_decoded_payloads'),
+    outbox: tableCount(db, 'webhook_event_outbox'),
+    orphanPayloads: (db.prepare(`SELECT count(*) AS n FROM webhook_decoded_payloads p
+      WHERE NOT EXISTS (SELECT 1 FROM webhook_accepted_events e WHERE e.event_id = p.event_id)`).get() as { n: number }).n,
+  });
+  /** Five deliveries handed off, one still pending, one pinned by a run waiting for the owner, one dead
+   *  letter still open, and one too recent: what the pass may take and what it must keep. */
+  const world = async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    for (const n of [1, 2, 3, 4, 5]) await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: `done-${n}`, eventKey: `e-done-${n}` }));
+    const pinned = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'pinned', eventKey: 'e-pinned' }));
+    const open = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'open', eventKey: 'e-open' }));
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} }, { batch_size: 50 });
+    harness.db.prepare('INSERT INTO webhook_payload_pins (pin_id, event_id, run_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run('pin-1', pinned.fresh_events[0]!.event_id, 'run-waiting', T, T);
+    harness.db.prepare("UPDATE webhook_accepted_events SET dispatch_state = 'dead_letter', resolved_at = NULL WHERE event_id = ?")
+      .run(open.fresh_events[0]!.event_id);
+    await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'pending', eventKey: 'e-pending' }));
+    await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'recent', eventKey: 'e-recent', receivedAt: T + 240 }));
+    harness.setNow(T + 250);
+    return harness;
+  };
+
+  it('takes what the whole pass takes, a batch at a time, never leaving a payload without its event', async () => {
+    const whole = await world();
+    whole.deliveryStore.prune(T + 250);
+    const batched = await world();
+    const steps: Array<{ more: boolean; deleted: number }> = [];
+    for (let i = 0; i < 100; i += 1) {
+      const step = batched.deliveryStore.pruneBatch(T + 250, 2);
+      // Never more than the batch from one table.
+      expect(Math.max(step.payloads_deleted, step.outbox_rows_deleted, step.events_deleted, step.deliveries_deleted)).toBeLessThanOrEqual(2);
+      expect(state(batched.db).orphanPayloads).toBe(0);
+      steps.push({ more: step.more, deleted: step.payloads_deleted + step.outbox_rows_deleted + step.events_deleted + step.deliveries_deleted });
+      if (!step.more) break;
+    }
+    // It took several batches, said so each time, and ended where the whole pass ends.
+    expect(steps.length).toBeGreaterThan(2);
+    expect(steps.slice(0, -1).every((step) => step.more)).toBe(true);
+    expect(state(batched.db)).toEqual(state(whole.db));
+    // What stays: the pinned, the open dead letter, the pending and the recent one.
+    expect(state(whole.db).deliveries).toEqual(['open', 'pending', 'pinned', 'recent']);
+  });
+
+  it('⛔ a batch never takes a delivery still protected or an event still needed', async () => {
+    const harness = await world();
+    for (let i = 0; i < 100 && harness.deliveryStore.pruneBatch(T + 250, 1).more; i += 1) { /* drain */ }
+    expect(state(harness.db).deliveries).toEqual(['open', 'pending', 'pinned', 'recent']);
+    expect(state(harness.db).events).toEqual(['e-open', 'e-pending', 'e-pinned', 'e-recent']);
+  });
+
+  it('⛔ an event goes only once its payload has, when the batch ran out before reaching it', async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const ids: string[] = [];
+    for (const [key, at] of [['w', T], ['x', T + 1], ['y', T + 2]] as const) {
+      ids.push((await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: key, eventKey: `e-${key}`, receivedAt: at }))).fresh_events[0]!.event_id);
+    }
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} }, { batch_size: 50 });
+    // W's and X's outbox rows are kept longer (handed off later); Y's has expired. A batch of one: the
+    // first payload deletes take W's and X's payloads, and Y's event is the one with no outbox row left.
+    harness.db.prepare('UPDATE webhook_event_outbox SET expires_at = ? WHERE event_id IN (?, ?)').run(T + 100_000, ids[0], ids[1]);
+    harness.setNow(T + 250);
+    harness.deliveryStore.pruneBatch(T + 250, 1);
+    expect(state(harness.db).orphanPayloads).toBe(0);
+    for (let i = 0; i < 20 && harness.deliveryStore.pruneBatch(T + 250, 1).more; i += 1) {
+      expect(state(harness.db).orphanPayloads).toBe(0);
+    }
+    expect(state(harness.db).events).toEqual(['e-w', 'e-x']);
+  });
+
+  it('⛔ a payload stays for its own window, even once its event is handed off', async () => {
+    // The owner can open a delivery's payload in Settings for 7 days; a handed-off event does not end that.
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const eventId = (await harness.deliveryStore.accept(acceptedInput(harness))).fresh_events[0]!.event_id;
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} });
+    harness.setNow(T + 50);
+    harness.deliveryStore.prune(T + 50);
+    for (let i = 0; i < 5 && harness.deliveryStore.pruneBatch(T + 50, 1).more; i += 1) { /* drain */ }
+    await expect(harness.deliveryStore.readEventPayload(eventId)).resolves.toEqual({ safe: true });
+    // Past its window it goes, and the event with the delivery once theirs has passed too.
+    harness.setNow(T + 150);
+    harness.deliveryStore.pruneBatch(T + 150, 10);
+    await expect(harness.deliveryStore.readEventPayload(eventId)).resolves.toBeNull();
+    expect(state(harness.db).events).toEqual(['event-1']);
+  });
+
+  it('refuses a batch size out of range', async () => {
+    const harness = await makeHarness();
+    expect(() => harness.deliveryStore.pruneBatch(T, 0)).toThrow(/limit/u);
+    expect(() => harness.deliveryStore.pruneBatch(T, 100_001)).toThrow(/limit/u);
+  });
+});
+
+describe('D-201 — a delivery the owner keeps', () => {
+  const T = 2_000_000_000_000;
+  it('⛔ no delete path takes it: the pass, a batch, the per-webhook prune, Storage\'s purge by date', async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const kept = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'kept', eventKey: 'e-kept' }));
+    await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'gone', eventKey: 'e-gone' }));
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} });
+    expect(harness.deliveryStore.keepDelivery({ ingress_id: harness.ingressId, delivery_id: kept.delivery.delivery_id, keep: true, by: 'owner' }))
+      .toEqual({ delivery_id: kept.delivery.delivery_id, kept_at: T });
+    harness.setNow(T + 10_000);
+    // Storage's purge counts it as staying, and takes only the other.
+    expect(harness.deliveryStore.countReceivedBefore(T + 1)).toMatchObject({ deliveries: 1, kept: 1 });
+    harness.deliveryStore.pruneReceivedBefore(T + 1);
+    harness.deliveryStore.prune();
+    for (let i = 0; i < 10 && harness.deliveryStore.pruneBatch(T + 10_000, 1).more; i += 1) { /* drain */ }
+    harness.deliveryStore.pruneIngress({ ingress_id: harness.ingressId });
+    expect(harness.db.prepare('SELECT delivery_dedup_key AS k FROM webhook_accepted_deliveries').all()).toEqual([{ k: 'kept' }]);
+    // Its event and what was sent stay with it.
+    expect(harness.deliveryStore.listEvents(harness.ingressId).map((event) => event.event_id)).toEqual([kept.fresh_events[0]!.event_id]);
+    await expect(harness.deliveryStore.readEventPayload(kept.fresh_events[0]!.event_id)).resolves.toEqual({ safe: true });
+    expect(harness.deliveryStore.deliveryHolds([kept.delivery.delivery_id, 'whd_none'])).toEqual(new Map([[kept.delivery.delivery_id, T]]));
+  });
+
+  it('⛔ keeps a message that brought no event of its own, and one whose body had already gone', async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const first = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'first', eventKey: 'e-1' }));
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} });
+    // The same event sent again under another delivery: a message with no event of its own.
+    const again = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'again', eventKey: 'e-1', receivedAt: T + 1 }));
+    expect(again.fresh_events).toEqual([]);
+    // Past the body's window: the first message's body goes; then the owner keeps both.
+    harness.setNow(T + 150);
+    harness.deliveryStore.prune();
+    await expect(harness.deliveryStore.readEventPayload(first.fresh_events[0]!.event_id)).resolves.toBeNull();
+    for (const delivery of [first.delivery.delivery_id, again.delivery.delivery_id]) {
+      harness.deliveryStore.keepDelivery({ ingress_id: harness.ingressId, delivery_id: delivery, keep: true, by: 'owner' });
+    }
+    // Far past every window, both stay, with the first one's event.
+    harness.setNow(T + 10_000);
+    harness.deliveryStore.prune();
+    for (let i = 0; i < 10 && harness.deliveryStore.pruneBatch(T + 10_000, 1).more; i += 1) { /* drain */ }
+    expect((harness.db.prepare('SELECT delivery_dedup_key AS k FROM webhook_accepted_deliveries ORDER BY 1').all() as Array<{ k: string }>)
+      .map((row) => row.k)).toEqual(['again', 'first']);
+    expect(harness.deliveryStore.listEvents(harness.ingressId).map((event) => event.event_id)).toEqual([first.fresh_events[0]!.event_id]);
+  });
+
+  it('released, the next pass takes it; a delivery of another webhook or none is not found', async () => {
+    const harness = await makeHarness({ payloadRetentionMs: 100, dedupRetentionMs: 200 });
+    const kept = await harness.deliveryStore.accept(acceptedInput(harness, { deliveryKey: 'kept', eventKey: 'e-kept' }));
+    await dispatchWebhookOutboxOnce(harness.deliveryStore, { dispatch: async () => {} });
+    const id = kept.delivery.delivery_id;
+    harness.deliveryStore.keepDelivery({ ingress_id: harness.ingressId, delivery_id: id, keep: true, by: 'owner' });
+    harness.setNow(T + 10_000);
+    harness.deliveryStore.prune();
+    expect(tableCount(harness.db, 'webhook_accepted_deliveries')).toBe(1);
+    expect(harness.deliveryStore.keepDelivery({ ingress_id: harness.ingressId, delivery_id: id, keep: false, by: 'owner' }))
+      .toEqual({ delivery_id: id, kept_at: null });
+    harness.deliveryStore.prune();
+    expect(tableCount(harness.db, 'webhook_accepted_deliveries')).toBe(0);
+    expect(() => harness.deliveryStore.keepDelivery({ ingress_id: harness.ingressId, delivery_id: id, keep: true, by: 'owner' }))
+      .toThrow(/not found/u);
+  });
+});
+

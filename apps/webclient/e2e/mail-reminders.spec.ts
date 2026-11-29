@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { reminderDetailLink } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installMailTaskFixture } from './helpers/mail-task-fixture.js';
@@ -15,11 +16,11 @@ const boot = async (page: Page, prepare?: (f: Fixture) => void, now?: number) =>
   const f = await installMailTaskFixture(page, { reminders: true, ...(now === undefined ? {} : { now }) }); prepare?.(f);
   await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/mail/record/work/mail-1`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await expect(email(page).getByRole('button', { name: 'Remind me', exact: true })).toBeVisible();
+  await openMailActions(page); await expect(email(page).getByRole('button', { name: 'Remind me', exact: true })).toBeVisible();
   return f;
 };
 const open = async (page: Page) => {
-  await email(page).getByRole('button', { name: 'Remind me', exact: true }).click();
+  await openMailActions(page); await email(page).getByRole('button', { name: 'Remind me', exact: true }).click();
   await expect(form(page).getByRole('textbox', { name: 'Reminder', exact: true })).toBeFocused();
 };
 
@@ -122,7 +123,7 @@ test('pages only this email lifetime and keeps a draft and native time field thr
     await words.fill('Keep this draft through attachment completion');
     const at = form(page).locator('input[type="datetime-local"]');
     await at.evaluate(node => { Object.assign(window, { __mailReminderTime: node }); });
-    await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
+    await openMailActions(page); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
     await expect(words).toBeFocused(); await expect(page.locator('.work-entity-dialog')).toHaveCount(0);
     f.releaseReads();
     await page.waitForFunction(() => (window as unknown as { __mailTaskSettled: string[] }).__mailTaskSettled.includes('collection.mail.message.attachments:mail-1'));
@@ -208,7 +209,7 @@ test('uses the chosen repeated-hour instant and refuses an unsupported email fil
   const f = await boot(page, f => f.filterSupported(false), now);
   try {
     await expect(linked(page).getByRole('alert')).toContainText('Update your Recued server');
-    await email(page).getByRole('button', { name: 'Remind me', exact: true }).click();
+    await openMailActions(page); await email(page).getByRole('button', { name: 'Remind me', exact: true }).click();
     await expect(section(page).getByRole('alert').first()).toContainText('Update');
     await expect(form(page)).toHaveCount(0); expect(f.reminders()).toEqual([]);
     f.filterSupported(true); await open(page);
@@ -237,7 +238,7 @@ test('email reminders appear in Today and universal search and a late read canno
     await page.getByRole('combobox', { name: 'Result type', exact: true }).selectOption('reminder');
     await expect(page.getByRole('link', { name: /Quote follow-up due now/ })).toBeVisible();
     await page.evaluate(() => window.__app.setHash('#data/mail/record/work/mail-1'));
-    await expect(email(page).getByRole('button', { name: 'Remind me', exact: true })).toBeVisible();
+    await openMailActions(page); await expect(email(page).getByRole('button', { name: 'Remind me', exact: true })).toBeVisible();
     f.hold('reminder.get', id);
     await linked(page).locator(`[data-record-reminder-row="${id}"]`).getByRole('button', { name: 'Reschedule', exact: true }).click();
     await expect.poll(() => f.waitingRead()).toBe(true);

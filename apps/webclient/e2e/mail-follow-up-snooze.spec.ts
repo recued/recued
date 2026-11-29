@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { mailFollowUpHref } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installMailFollowUpFixture } from './helpers/mail-follow-up-fixture.js';
@@ -13,7 +14,7 @@ const boot = async (page: Page) => {
   const f = await installMailFollowUpFixture(page);
   await page.goto(`${HARNESS_URL}?journey=verification&review_clock=browser&server_profiles=multiple#data/mail/record/work/sent-1`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
+  await openMailActions(page); await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
   await dialog(page).getByRole('button', { name: 'In 1 hour', exact: true }).click();
   await dialog(page).getByRole('button', { name: 'Start reply watch', exact: true }).click();
   await expect(dialog(page).getByRole('status')).toHaveText('Waiting for a reply');
@@ -36,7 +37,7 @@ test('changes a waiting watch in the server timezone, supports cancel, and retai
     f.due(original.check_at); await f.service.sweep(); expect(f.draftCount()).toBe(0);
     await dialog(page).getByRole('button', { name: 'Close', exact: true }).click(); await page.reload();
     await page.waitForFunction(() => window.__app?.ready === true);
-    await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
+    await openMailActions(page); await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
     await dialog(page).getByRole('button', { name: 'Change check time', exact: true }).click();
     await expect(input(page)).toHaveValue('2026-11-25T10:30');
   } finally { f.dispose(); }

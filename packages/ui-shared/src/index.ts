@@ -371,6 +371,7 @@ export {
 export {
   renderMailComposeDialog,
   renderAiAssistSidebar,
+  mailComposeDraftLabel,
   renderMailComposeAttachmentPicker,
   humanFileSize,
   MAIL_COMPOSE_STYLES,

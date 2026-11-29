@@ -66,6 +66,8 @@ export const RECEPTION_INBOX_ERROR_COPY: Readonly<Record<ReceptionInboxRpcErrorC
   attachment_flagged:
     'The virus check flagged this file. Look at it, then say yes if you still want it.',
   decision_not_recorded: 'Your rejection was not recorded. Open the request again and try once more.',
+  not_configured: 'This server cannot keep a turned-away request.',
+  request_kept: 'You keep this request. Stop keeping it before you remove it.',
   bad_request: 'Recued could not read that. Load the page again and try once more.',
 };
 
@@ -138,6 +140,8 @@ export interface ReceptionInboxRowModel {
   booking_history: InboxItem['booking_history'] | null;
   proposed_action: string;
   status: ReceptionInboxStatus;
+  /** 2026-11-28 — a turned-away request the owner keeps ("Keep this request"): when. Null when not kept. */
+  kept_at: number | null;
   attachment: ReceptionInboxAttachmentModel | null;
   /** D-177 N.14 — the "allow for this form" offer as projected by the
    *  server off the hold's real ask (null when the ask carries none). */
@@ -328,6 +332,7 @@ export const buildReceptionInboxRowModel = (
   booking_history: item.booking_history ?? null,
   proposed_action: item.proposed_action,
   status: item.status,
+  kept_at: item.kept_at ?? null,
   attachment: buildReceptionInboxAttachmentModel(item.attachment),
   allow_offer: item.allow_offer ?? null,
   always_allow: item.always_allow === true,

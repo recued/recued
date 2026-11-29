@@ -152,4 +152,26 @@ describe('pressureSurfaceRows', () => {
     expect(formatPressureBytes(Number.NaN)).toBe('—');
     expect(formatPressureBytes(-1)).toBe('—');
   });
+
+  // D-403 — the owner's mail and calendar copies have no quota of their own (2026-11-27).
+  it('a surface the disk limits says what the disk allows it, and its state in the disk\'s words', () => {
+    const disk = (state: PressureDetails['per_surface'][number]['state'], quota_bytes: number) => ({
+      ...detail('collection:mail:work', 2 * GB, quota_bytes, state), limit: 'disk' as const,
+    });
+    const [ok] = pressureSurfaceRows({ worst_state: 'running', per_surface: [disk('running', 50 * GB)] });
+    expect(ok).toMatchObject({ size: '2.00 GB of 50.00 GB the disk allows', pctLabel: '4%', stateLabel: 'OK', attention: false });
+    const [low] = pressureSurfaceRows({ worst_state: 'pressure_managed', per_surface: [disk('pressure_managed', 3 * GB)] });
+    expect(low).toMatchObject({ stateLabel: 'Disk nearly full', attention: true });
+    const [full] = pressureSurfaceRows({ worst_state: 'writes_blocked', per_surface: [disk('writes_blocked', 2 * GB)] });
+    expect(full).toMatchObject({ size: "2.00 GB; no room left above the disk's floor", stateLabel: 'Held: disk full', pctLabel: '100%', attention: true });
+    // An empty copy at a full disk has a ceiling of 0: still full, never "no limit".
+    const [emptyFull] = pressureSurfaceRows({ worst_state: 'writes_blocked', per_surface: [{ ...detail('collection:calendar:home', 0, 0, 'writes_blocked'), limit: 'disk' as const }] });
+    expect(emptyFull).toMatchObject({ size: "0 B; no room left above the disk's floor", stateLabel: 'Held: disk full' });
+    // An unmeasured disk: no ceiling to divide by, and no invented one.
+    const [unmeasured] = pressureSurfaceRows({ worst_state: 'running', per_surface: [disk('running', 0)] });
+    expect(unmeasured).toMatchObject({ size: '2.00 GB, no limit of its own', pctLabel: '0%' });
+    // A quota surface reads as before.
+    const [quota] = pressureSurfaceRows({ worst_state: 'writes_blocked', per_surface: [detail('cache', 190 * MB, 200 * MB, 'writes_blocked')] });
+    expect(quota).toMatchObject({ size: '190.0 MB / 200.0 MB', stateLabel: 'Writes blocked' });
+  });
 });

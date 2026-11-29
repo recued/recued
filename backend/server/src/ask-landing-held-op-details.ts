@@ -54,6 +54,8 @@ export interface AskLandingHeldOpDetails {
  *  wall — but a silent cut would misreport what the operation carries, so
  *  the mark is not optional. */
 const MAX_VALUE_CHARS = 400;
+/** D-409 slice 2 — an AI-written text the card shows whole (a send's body), up to this many characters. */
+const WHOLE_VALUE_CHARS = 20_000;
 
 /** Rendered for an arg the held op does not carry. Distinguishable from a
  *  present-but-empty string, which reads `(empty)` — "the pack declared
@@ -199,6 +201,7 @@ const formatValue = (
   type: MetaFieldType,
   value: unknown,
   timeZone: string,
+  whole = false,
 ): string => {
   // A boolean arg is binary in this form context, and absent means
   // unchecked: the webclient inbox renders `field.value === true` into a
@@ -222,7 +225,10 @@ const formatValue = (
     return truncate(formatDateTimeValue(value, timeZone) ?? String(value));
   }
 
-  if (typeof value === 'string') return truncate(value);
+  if (typeof value === 'string') {
+    if (!whole || value.length <= MAX_VALUE_CHARS) return truncate(value);
+    return value.length <= WHOLE_VALUE_CHARS ? value : `${value.slice(0, WHOLE_VALUE_CHARS)}…`;
+  }
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   if (isPlainList(value)) return formatList(value);
 
@@ -328,6 +334,9 @@ export const buildAskLandingDetails = (
      *  row, instead of a row each (the approval card). Ignored with `editable`:
      *  there a row is the field's control, and folding it would take that away. */
     readonly foldBlank?: boolean;
+    /** D-409 slice 2 — the keys an AI step wrote, as the hold recorded them: their text is shown whole, and their
+     *  row says so (`ai_written`). */
+    readonly ai_written?: ReadonlySet<string>;
   },
 ): AskLandingHeldOpDetails => {
   const details: AskLandingDetail[] = [];
@@ -355,7 +364,8 @@ export const buildAskLandingDetails = (
       // `resolveArgEditSchema` always resolves one, so there is no display
       // default to fall back to — a `?? 'string'` here would be dead code
       // hiding a contract change behind a cast.
-      value: formatValue(field.type, raw, opts.timeZone),
+      value: formatValue(field.type, raw, opts.timeZone, opts.ai_written?.has(field.key) === true),
+      ...(opts.ai_written?.has(field.key) === true ? { ai_written: true as const } : {}),
     });
   }
   // ⛔ FOLDED, NEVER DROPPED. Each name survives, so the block still accounts

@@ -308,9 +308,9 @@ export interface RecordsStore {
   listNamespaces(): RecordsNamespaceSummary[];
   listKinds(owner: RecordsPackRef): Array<{ kind: string; rows: number; payload_bytes: number }>;
   /** D-403 — every pack's kinds with rows: their rows and bytes, the oldest `updated_at`, and the rows
-   *  created at or after `since`. One grouped read of the row table. */
+   *  created at or after `since` with their bytes. One grouped read of the row table. */
   ownerKindAges(since: number): Array<{ owner: RecordsPackRef; kind: string; rows: number; payload_bytes: number;
-    oldest_updated_at: number | null; added_since: number }>;
+    oldest_updated_at: number | null; added_since: number; added_bytes_since: number }>;
   /** D-403 — a kind's rows last saved before `before`: how many, their bytes, the oldest and newest. */
   ownerCountOlderThan(owner: RecordsPackRef, kind: string, before: number): { rows: number; payload_bytes: number;
     oldest: number | null; newest: number | null };
@@ -320,6 +320,19 @@ export interface RecordsStore {
    *  counted in `blocked`; `skip` passes over that many oldest rows, which are the ones held so far. */
   ownerDeleteOlderThan(owner: RecordsPackRef, kind: string, before: number, limit?: number, skip?: number):
     { deleted: number; blocked: number; payload_bytes: number };
+  /** D-403 — a kind's rows by one of its own dates (`field`: a required `date` or `datetime` field of its
+   *  schema) before `cutoff` (a `YYYY-MM-DD` day for a date, an epoch ms for a datetime), not by when each
+   *  row was saved: a backfill saves months of readings on one day. How many, their bytes, the oldest
+   *  and newest of that date. Read through the slot's own index. */
+  ownerCountDatedBefore(owner: RecordsPackRef, kind: string, field: string, cutoff: string | number): { rows: number;
+    payload_bytes: number; oldest: string | number | null; newest: string | number | null };
+  /** D-403 — delete up to `limit` of those rows, oldest of that date first, as `ownerDeleteOlderThan` does.
+   *  ⛔ A row saved at or after `savedBefore` stays: one written while the purge runs is not one the owner
+   *  was shown. The next batch starts `after` the last row this one read (a backfill landing between
+   *  batches cannot shift a skip count), and `last` is that row. */
+  ownerDeleteDatedBefore(owner: RecordsPackRef, kind: string, field: string, cutoff: string | number, savedBefore: number,
+    limit?: number, after?: { value: string | number; pk: string }):
+    { deleted: number; blocked: number; payload_bytes: number; last?: { value: string | number; pk: string } };
   ownerSearch(input: RecordsOwnerSearchInput): RecordsSearchResult;
   ownerGet(owner: RecordsPackRef, entity: string, id: string): RecordsFriendlyRecord | null;
   ownerInspect(owner: RecordsPackRef, entity: string, id: string): {
@@ -1871,6 +1884,17 @@ export const createRecordsStore = (
     const entity = schema.entities[kind];
     if (!entity) fail('records_invalid', `entity '${kind}' is not installed`);
     return entity!;
+  };
+  /** D-403 — the slot of one of a kind's own dates: a field every row has, a `date` or a `datetime`, with a
+   *  cutoff of its type (`YYYY-MM-DD`, compared as the text it is stored as; an epoch ms). */
+  const ownDateSlot = (schema: RecordsSchemaSnapshot, kind: string, field: string, cutoff: string | number): string => {
+    const found = entityFor(schema, kind).fields.find((candidate) => candidate.key === field);
+    if (!found || !found.required || (found.kind !== 'date' && found.kind !== 'datetime') || !SLOT_SET.has(found.slot)) {
+      fail('records_invalid', `'${field}' is not a date every '${kind}' row has`);
+    }
+    const fits = found!.kind === 'date' ? typeof cutoff === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(cutoff) : Number.isSafeInteger(cutoff);
+    if (!fits) fail('records_invalid', `the cutoff must be ${found!.kind === 'date' ? 'a YYYY-MM-DD day' : 'an epoch ms'} for '${field}'`);
+    return found!.slot;
   };
 
   // Its own statement, not one shared by SQL text: `safeIntegers(true)` is a mode
@@ -5969,12 +5993,14 @@ export const createRecordsStore = (
     },
     ownerKindAges(since) {
       const rows = db.prepare(`SELECT publisher,pack_slug,kind,count(*) AS rows,coalesce(sum(payload_bytes),0) AS payload_bytes,
-          min(updated_at) AS oldest_updated_at,coalesce(sum(created_at>=?),0) AS added_since
+          min(updated_at) AS oldest_updated_at,coalesce(sum(created_at>=?),0) AS added_since,
+          coalesce(sum(CASE WHEN created_at>=? THEN payload_bytes ELSE 0 END),0) AS added_bytes_since
         FROM ${ROW_TABLE} GROUP BY publisher,pack_slug,kind ORDER BY publisher,pack_slug,kind`)
-        .all(since) as Array<{ publisher: string; pack_slug: string; kind: string; rows: number; payload_bytes: number;
-          oldest_updated_at: number | null; added_since: number }>;
+        .all(since, since) as Array<{ publisher: string; pack_slug: string; kind: string; rows: number; payload_bytes: number;
+          oldest_updated_at: number | null; added_since: number; added_bytes_since: number }>;
       return rows.map((row) => ({ owner: { publisher: row.publisher, pack_slug: row.pack_slug }, kind: row.kind, rows: row.rows,
-        payload_bytes: row.payload_bytes, oldest_updated_at: row.oldest_updated_at, added_since: row.added_since }));
+        payload_bytes: row.payload_bytes, oldest_updated_at: row.oldest_updated_at, added_since: row.added_since,
+        added_bytes_since: row.added_bytes_since }));
     },
     ownerCountOlderThan(owner, kind, before) {
       assertPackRef(owner);
@@ -6018,6 +6044,51 @@ export const createRecordsStore = (
         }
       }
       return { deleted, blocked, payload_bytes: payloadBytes };
+    },
+    ownerCountDatedBefore(owner, kind, field, cutoff) {
+      assertPackRef(owner);
+      const ns = requireValue(namespaceRow(owner), 'records_not_found', 'Records namespace was not found');
+      const slot = ownDateSlot(JSON.parse(ns.schema_json) as RecordsSchemaSnapshot, kind, field, cutoff);
+      return db.prepare(`SELECT count(*) AS rows,coalesce(sum(payload_bytes),0) AS payload_bytes,min(${slot}) AS oldest,max(${slot}) AS newest
+        FROM ${ROW_TABLE} WHERE publisher=? AND pack_slug=? AND kind=? AND ${slot}<?`)
+        .get(owner.publisher, owner.pack_slug, kind, cutoff) as { rows: number; payload_bytes: number;
+          oldest: string | number | null; newest: string | number | null };
+    },
+    ownerDeleteDatedBefore(owner, kind, field, cutoff, savedBefore, limit = 500, after) {
+      assertOwnerMutationNotFenced(owner);
+      if (!Number.isSafeInteger(savedBefore)) fail('records_invalid', 'the saved-before bound must be an epoch ms');
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 5_000) fail('records_invalid', 'purge batch size is invalid');
+      const ns = requireValue(namespaceRow(owner), 'records_not_found', 'Records namespace was not found');
+      if (ns.state !== 'ready') fail('records_not_ready', 'a purge requires a ready namespace');
+      const schema = JSON.parse(ns.schema_json) as RecordsSchemaSnapshot;
+      const slot = ownDateSlot(schema, kind, field, cutoff);
+      if (after && (typeof after.pk !== 'string' || typeof after.value !== typeof cutoff)) fail('records_invalid', 'purge position is invalid');
+      const binding = ownerBinding(ns, kind, 'delete');
+      const rows = db.prepare(`SELECT pk,version,revision,payload_bytes,${slot} AS dated FROM ${ROW_TABLE}
+        WHERE publisher=? AND pack_slug=? AND kind=? AND ${slot}<? AND updated_at<?
+        ${after ? `AND (${slot}>? OR (${slot}=? AND pk>?))` : ''} ORDER BY ${slot},pk LIMIT ?`)
+        .all(owner.publisher, owner.pack_slug, kind, cutoff, savedBefore, ...(after ? [after.value, after.value, after.pk] : []), limit) as
+        Array<{ pk: string; version: number; revision: number; payload_bytes: number; dated: string | number }>;
+      let deleted = 0;
+      let blocked = 0;
+      let payloadBytes = 0;
+      for (const row of rows) {
+        try {
+          deleteRecord({
+            binding,
+            args: { id: row.pk, expected_version: row.version, expected_revision: row.revision },
+            principal: 'user_self',
+            cause: 'owner_bulk_delete',
+          }, schema, true);
+          deleted += 1;
+          payloadBytes += row.payload_bytes;
+        } catch (error) {
+          if (error instanceof RecordsContractError && error.code === 'records_relationship_restrict') blocked += 1;
+          else throw error;
+        }
+      }
+      const last = rows[rows.length - 1];
+      return { deleted, blocked, payload_bytes: payloadBytes, ...(last ? { last: { value: last.dated, pk: last.pk } } : {}) };
     },
     exportNamespace,
     exportNamespaceCsv,

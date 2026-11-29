@@ -64,6 +64,65 @@ test('reviews a chosen time and owner quiet-hours delay before moving, then reta
   } finally { f.dispose(); }
 });
 
+test('keeps desktop bulk review actions in reach while keyboard users inspect the full batch', async ({ page, browserName }) => {
+  await page.clock.setFixedTime(new Date(NOW));
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const f = await installReminderWorkspaceFixture(page, true);
+  const ids = Array.from({ length: 12 }, (_, index) =>
+    f.seed({ text: `Call client ${index + 1}`, at: NOW + 3_600_000 + index * 60_000 }));
+  const outsideFilter = f.seed({ text: 'Confirm the invoice' });
+  try {
+    await boot(page);
+    const surface = host(page), actions = bulk(page);
+    const query = surface.getByRole('searchbox', { name: 'Search reminders', exact: true });
+    await query.fill('Call client');
+    await surface.getByRole('button', { name: 'Apply filters', exact: true }).click();
+    await actions.getByRole('button', { name: 'Select loaded personal reminders', exact: true }).press('Enter');
+    const tomorrow = actions.getByRole('button', { name: 'Move to tomorrow', exact: true });
+    const review = actions.getByRole('heading', { name: 'Review reminder move', exact: true });
+    const move = actions.getByRole('button', { name: 'Move 12 reminders', exact: true });
+    const back = actions.getByRole('button', { name: 'Back to selection', exact: true });
+    const results = actions.getByRole('region', { name: 'Selected reminder results', exact: true });
+    const last = results.getByRole('listitem').last();
+    await tomorrow.press('Enter');
+    await expect(review).toBeFocused();
+    await expect(move).toBeInViewport({ ratio: 1 });
+    await expect(back).toBeInViewport({ ratio: 1 });
+    await expect(last).not.toBeInViewport();
+
+    // WebKit's macOS tab preference uses Option-Tab to include all controls.
+    const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    await page.keyboard.press(tab);
+    await page.keyboard.press(tab);
+    await page.keyboard.press(tab);
+    await expect(results).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(last).toBeInViewport({ ratio: 1 });
+    await expect(actions.getByText(/^Chosen time:/)).toBeInViewport({ ratio: 1 });
+    await expect(move).toBeInViewport({ ratio: 1 });
+    await expect(back).toBeInViewport({ ratio: 1 });
+
+    await page.keyboard.press(tab);
+    await expect(move).toBeFocused();
+    await page.keyboard.press(tab);
+    await expect(back).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(tomorrow).toBeFocused();
+    await expect(review).toHaveCount(0);
+    await expect(query).toHaveValue('Call client');
+    await expect(surface.getByRole('checkbox', { checked: true })).toHaveCount(ids.length);
+    expect(f.triageWrites).toEqual([]);
+
+    await tomorrow.press('Enter');
+    await expect(review).toBeFocused();
+    await move.press('Enter');
+    await expect(actions.getByRole('status')).toHaveText('12 applied. 0 remaining selected.');
+    expect(f.triageWrites.map(request => request.items.map(item => item.reminder_id).sort())).toEqual([ids.slice().sort()]);
+    await expect(query).toHaveValue('Call client');
+    expect(f.get(outsideFilter)?.at).toBe(NOW + 3_600_000);
+  } finally { f.dispose(); }
+});
+
 test('moves to tomorrow on the declared clock and retries only failures at the original reviewed instant', async ({ page }) => {
   await page.clock.setFixedTime(new Date(NOW));
   const f = await installReminderWorkspaceFixture(page, true), a = f.seed({ text: 'Success' }), b = f.seed({ text: 'Try again' });

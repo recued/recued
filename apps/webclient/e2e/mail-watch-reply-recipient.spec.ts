@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions, openMailOptions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installMailFollowUpFixture } from './helpers/mail-follow-up-fixture.js';
 
@@ -22,6 +23,7 @@ const write = async (page: Page) => {
   await compose(page).locator('[data-form-array-item="cc"]').fill('copy@example.test');
   await compose(page).getByRole('textbox', { name: 'Subject', exact: true }).fill('Chosen participant');
   await compose(page).getByRole('textbox', { name: 'Body', exact: true }).fill('Please send the revised estimate.');
+  await openMailOptions(compose(page));
   await compose(page).getByRole('checkbox', { name: 'Watch for a reply', exact: true }).check();
   await waitingFor(page).selectOption('alex@example.test');
 };
@@ -29,7 +31,7 @@ const write = async (page: Page) => {
 test('chooses a person from Sent, shows other participant activity, retains the choice in a due draft and resolves only for that person', async ({ page }) => {
   const f = await boot(page, '#data/mail/record/work/sent-1');
   try {
-    await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
+    await openMailActions(page); await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
     await watches(page).getByRole('combobox', { name: 'Waiting for', exact: true }).selectOption('alex@example.test');
     await watches(page).getByRole('button', { name: 'In 1 hour', exact: true }).click();
     await watches(page).getByRole('button', { name: 'Start reply watch', exact: true }).click();
@@ -39,7 +41,7 @@ test('chooses a person from Sent, shows other participant activity, retains the 
     await watches(page).getByRole('button', { name: 'Check now', exact: true }).click();
     await expect(watches(page).getByRole('status')).toHaveText('Waiting for a reply'); await expect(watches(page)).toContainText('1 other participant reply');
     await page.reload(); await page.waitForFunction(() => window.__app?.ready === true);
-    await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
+    await openMailActions(page); await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
     await expect(watches(page)).toContainText('Waiting for: alex@example.test');
     f.due(); await page.clock.setFixedTime(new Date(f.now()));
     await watches(page).getByRole('button', { name: 'Check now', exact: true }).click();
@@ -58,7 +60,7 @@ test('chooses a person from Sent, shows other participant activity, retains the 
 test('keeps the original responder in an uncertain Sent watch save and retries the identical request', async ({ page }) => {
   const f = await boot(page, '#data/mail/record/work/sent-1');
   try {
-    await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
+    await openMailActions(page); await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
     const choice = watches(page).getByRole('combobox', { name: 'Waiting for', exact: true });
     await choice.selectOption('copy@example.test'); f.loseStartReply();
     await watches(page).getByRole('button', { name: 'Start reply watch', exact: true }).click();

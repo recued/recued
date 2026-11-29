@@ -6,6 +6,7 @@ export {
 } from './dialog.js';
 export {
   renderAiAssistSidebar,
+  mailComposeDraftLabel,
   type AiAssistSidebarProps,
 } from './ai-assist-sidebar.js';
 export {

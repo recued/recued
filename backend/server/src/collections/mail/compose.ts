@@ -205,6 +205,10 @@ export interface MailAdapterBundle {
    *  while the vault is locked: nothing comes in during the emergency stop (the owner's ruling
    *  of 2026-11-08). `resumeSync()` starts the loops on Resume. Absent ⇒ never paused. */
   isPaused?: () => boolean;
+  /** D-403 — the disk at its floor (`storage/disk-room.ts`). A live collection's poll loop is not
+   *  started while it holds, as for the pause: nothing new is stored, nothing is deleted, and
+   *  `resumeSync()` starts the loops once there is room. Absent ⇒ never held. */
+  isStorageHeld?: () => boolean;
 }
 
 export interface MailStack {
@@ -562,6 +566,16 @@ export const composeMailStack = (
         'info',
         `mail-stack: sync deferred for '${row.slug}' — server paused; `
           + 'reads still serve, and the poll loop starts automatically on Resume',
+      );
+      return;
+    }
+
+    if (bundle.isStorageHeld?.() === true) {
+      // D-403 — the disk is at its floor: the loop waits for room, as for the pause.
+      log(
+        'info',
+        `mail-stack: sync deferred for '${row.slug}' — the disk is at its floor; `
+          + 'reads still serve, and the poll loop starts automatically when there is room',
       );
       return;
     }

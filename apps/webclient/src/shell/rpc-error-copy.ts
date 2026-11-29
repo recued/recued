@@ -150,6 +150,19 @@ const codeOf = (err: unknown): string | null => {
 const rawMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
+/** ⛔ The dispatcher's own refusals name the method: "Unknown rpc method: mail.follow_up.start" from a server
+ *  without it, and `rpc method "…" is not wired up on this server` from one whose service is not connected
+ *  (`rpc-dispatcher.ts`). Each surface that met them on a server not yet updated showed that text to the owner
+ *  (found after the 26.11.26 release: the reply-watch, statement-credit, customer-watch and Focus block
+ *  surfaces). A handler's own `not_configured` message is written for the owner and stays as it is. */
+export const NEWER_SERVER_COPY = 'This needs a newer Recued server. Update your server, then try again.';
+export const NOT_AVAILABLE_COPY = 'Your Recued server cannot do this right now.';
+const DISPATCHER_NOT_WIRED = /^rpc method ".*" is not wired up on this server$/;
+const dispatcherCopy = (code: string, message: string): string | undefined =>
+  code === 'unknown_method' ? NEWER_SERVER_COPY
+    : code === 'not_configured' && DISPATCHER_NOT_WIRED.test(message) ? NOT_AVAILABLE_COPY
+      : undefined;
+
 /** Classify an rpc error into a presentation-ready shape. Accepts
  *  `unknown` so every `catch (err)` site can call it directly. */
 export const classifyRpcError = (err: unknown): ClassifiedRpcError => {
@@ -177,10 +190,11 @@ export const classifyRpcError = (err: unknown): ClassifiedRpcError => {
       };
     }
     // A real server error code (validation / not-found / not-configured / …)
-    // — its message is the server's own copy, safe to show inline.
+    // — its message is the server's own copy, safe to show inline, EXCEPT the
+    // two the dispatcher writes, which name the method (rule 1 above).
     return {
       kind: 'error',
-      copy: rawMessage(err),
+      copy: dispatcherCopy(code, rawMessage(err)) ?? rawMessage(err),
       code,
       connectionCaused: false,
       suppressible: false,

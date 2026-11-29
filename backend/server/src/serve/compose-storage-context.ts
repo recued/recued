@@ -52,7 +52,8 @@ import { createBrowserLoginStore, type BrowserLoginStore } from '../storage/brow
 
 import type { ServerAccountStore } from '../account-store.js';
 import { createServerAccountStore } from '../account-store.js';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { createDiskRoomMonitor, DISK_ROOM_DEFAULT_FLOOR_BYTES, type DiskRoomMonitor } from '../storage/disk-room.js';
 import { openApplicationDatabase } from '../open-application-database.js';
 import {
   createAuditRetention,
@@ -340,6 +341,10 @@ export interface StorageContext {
   /** D-269 step 3 — the one quiet-hours window. */
   quietHoursStore: import('../storage/quiet-hours-store.js').QuietHoursStore;
   gateRegistry: GateRegistry | undefined;
+  /** D-403 — the room the disk has left above the floor Recued keeps free. The mail and calendar
+   *  copies take what it allows; at the floor their sync holds and the owner is told. Its timer
+   *  is started and stopped with the listeners. */
+  diskRoom: DiskRoomMonitor;
   auditRetention: AuditRetention | undefined;
   pressureState: PressureStateStore | undefined;
   /** D-139 P6.B — MCP body-content visibility grant store. Created here
@@ -966,8 +971,24 @@ export const composeStorageContext = async (
     },
   });
 
+  // D-403 — the owner's copies take what the disk allows above the floor (the owner's setting, and
+  // never less than the database plus room to snapshot and compact it). Read on each disk check,
+  // so a changed setting applies within a minute.
+  const diskRoom = createDiskRoomMonitor({
+    path: dirname(dbPath),
+    databaseBytes: () => Number(db.pragma('page_count', { simple: true })) * Number(db.pragma('page_size', { simple: true })),
+    floorBytes: () => {
+      try { return runtimeConfig.get('storage.disk_floor_bytes') as number; }
+      catch {
+        const entry = RUNTIME_SCHEMA_MAP['storage.disk_floor_bytes'];
+        return typeof entry?.default === 'number' ? entry.default : DISK_ROOM_DEFAULT_FLOOR_BYTES;
+      }
+    },
+  });
+
   gateRegistry = createGateRegistry({
     config: runtimeConfig,
+    diskRoom: () => diskRoom.read(),
     initialUsage: computeInitialUsage({ db }),
     // ⛔ AUDIT PULLS ITS OWN TOTAL. `audit-compaction` deletes audit rows
     // through raw SQL and reports nothing to the gate, so the pushed counter
@@ -992,7 +1013,11 @@ export const composeStorageContext = async (
   ]);
   runtimeConfig.onChange((key) => {
     if (GATE_CONFIG_KEYS.has(key)) gateRegistry!.reconfigureFromConfig();
+    // A new floor moves the level now rather than at the next minute's check.
+    if (key === 'storage.disk_floor_bytes') diskRoom.check();
   });
+  // A gate that did not write still moves when the disk fills or frees up elsewhere.
+  diskRoom.onLevelChange(() => { gateRegistry?.refreshDiskGates(); });
 
   /** ⛔ THE FALLBACKS MUST COME FROM THE SCHEMA, NOT BE RETYPED HERE. These
    *  were literal copies of the schema defaults, correct on the day they were
@@ -1120,6 +1145,7 @@ export const composeStorageContext = async (
     notificationKindPolicyStore,
     quietHoursStore,
     gateRegistry,
+    diskRoom,
     auditRetention,
     pressureState,
     mcpBodyVisibilityStore,

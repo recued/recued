@@ -34,6 +34,8 @@ const METHODS = [
   'webhook.delivery.event.get',
   'webhook.delivery.rejected.list',
   'webhook.delivery.retention.prune',
+  // D-201 (2026-11-28) — the owner keeps one delivery past retention.
+  'webhook.delivery.keep',
   // D-201 Slice 10B — owner review of dead letters.
   'webhook.delivery.dead_letter.list',
   'webhook.delivery.dead_letter.requeue',

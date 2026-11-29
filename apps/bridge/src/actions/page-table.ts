@@ -61,10 +61,13 @@ export type PageTableAnswer =
  *    it, else the table it is in; with neither, the page's first shown table.
  *  - Columns: the text of the header rows (`<thead>`, or leading rows of header
  *    cells), joined with " / " where there are several; `column N` without.
+ *    ARIA column indices align cells with the same observed column across rows.
+ *    An entirely absent column leaves the result partial.
  *  - A cell spanning columns or rows fills each place it covers, so every row
  *    reads on its own; a hidden row is left out, and so is an empty one.
  *  - A field in a cell shows its value: a checkbox or radio button `true` or
  *    `false`, a list its chosen options.
+ *  - Struck text in body cells is marked with `~~`; column keys stay literal.
  *  - At most `max_rows` rows and `max_chars` characters, `truncated` when cut;
  *    one cell at most `max_value_chars`, then an ellipsis.
  *  Injected, so self-contained. */
@@ -80,9 +83,15 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
     ? !['presentation', 'none'].includes(roleOf(element))
     : ['table', 'grid', 'treegrid'].includes(roleOf(element)));
   const shown = (element: Element) => {
+    let checkOpacity = !element.checkVisibility({ checkOpacity: true });
     // ARIA exclusion is inherited, including through component hosts and slots.
     for (let at: Element | null = element; at;) {
       if (at.getAttribute('aria-hidden') === 'true') return false;
+      if (checkOpacity) {
+        const { display, opacity } = getComputedStyle(at);
+        if (display !== 'contents' && opacity === '0') return false;
+        if (at.matches(':modal, :popover-open, :fullscreen')) checkOpacity = false;
+      }
       at = at.assignedSlot ?? at.parentElement ?? (at.getRootNode() as ShadowRoot).host ?? null;
     }
     return element.checkVisibility({ checkVisibilityCSS: true })
@@ -117,7 +126,7 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
   const fieldText = (element: Element): string => {
     if (isProtected(element)) return '';
     if (element.localName === 'select') {
-      return [...(element as HTMLSelectElement).selectedOptions].map(option => option.text.trim()).join(', ');
+      return [...(element as HTMLSelectElement).selectedOptions].map(option => (option.label || option.text).trim()).join(', ');
     }
     const field = element as HTMLInputElement;
     if (element.localName === 'input' && (field.type === 'checkbox' || field.type === 'radio')) return String(field.checked);
@@ -168,116 +177,217 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
     return text && !style.display.startsWith('inline') && style.display !== 'contents' ? ' ' + text + ' ' : text;
   };
 
-  // The text a person sees in a node: a hidden element adds nothing, a field
-  // its value, a picture its alt text, and a box that is not inline a space.
-  const textOf = (node: Node): string => {
-    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? '';
-    if (node.nodeType !== Node.ELEMENT_NODE) return '';
-    const element = node as Element;
-    const tag = element.localName;
-    if (SKIPPED.has(tag) || !shown(element)) return '';
-    if (tag === 'br') return ' ';
-    if (tag === 'input' || tag === 'select' || tag === 'textarea') return ` ${fieldText(element)} `;
-    if (tag === 'img') return ` ${element.getAttribute('alt') ?? ''} `;
-    let text = generatedText(element, '::before');
-    for (const child of childrenOf(element)) text += textOf(child);
-    text += generatedText(element, '::after');
-    return getComputedStyle(element).display.startsWith('inline') ? text : ` ${text} `;
-  };
   const cut = (text: string) => text.length > limits.max_value_chars ? `${text.slice(0, limits.max_value_chars)}…` : text;
-  const cellText = (cell: Element) => cut(textOf(cell).replace(/\s+/g, ' ').trim());
+  const cellText = (cell: Element, annotate: boolean): string => {
+    let text = '';
+    let struckText = '';
+    const flushStrike = () => {
+      text += struckText.replace(/\S(?:[\s\S]*\S)?/u, '~~$&~~');
+      struckText = '';
+    };
+    const append = (part: string, struck = false) => {
+      if (!part) return;
+      if (struck) struckText += part;
+      else {
+        if (struckText) flushStrike();
+        text += part;
+      }
+    };
+    // Hidden content adds nothing. Field values and image labels are separate
+    // from the surrounding text, and non-inline boxes keep their spacing.
+    const read = (node: Node, struck = false): void => {
+      if (node.nodeType === Node.TEXT_NODE) return append(node.nodeValue ?? '', struck);
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const element = node as Element;
+      const tag = element.localName;
+      if (SKIPPED.has(tag) || !shown(element)) return;
+      if (tag === 'br') return append(' ');
+      if (tag === 'input' || tag === 'select' || tag === 'textarea') return append(` ${fieldText(element)} `);
+      if (tag === 'img') return append(` ${element.getAttribute('alt') ?? ''} `);
+      const style = getComputedStyle(element);
+      const inline = style.display.startsWith('inline');
+      const lineThrough = annotate && /\bline-through\b/.test(
+        style.getPropertyValue?.('-webkit-text-decorations-in-effect') || style.textDecorationLine);
+      if (!inline) append(' ');
+      append(generatedText(element, '::before'));
+      for (const child of childrenOf(element)) read(child, lineThrough);
+      append(generatedText(element, '::after'));
+      if (!inline) append(' ');
+    };
+    read(cell);
+    if (struckText) flushStrike();
+    return cut(text.replace(/\s+/g, ' ').trim());
+  };
 
   // The table's own rows and cells, never a nested table's.
-  const rowsOf = (): Element[] => (table.localName === 'table'
-    ? [...(table as HTMLTableElement).rows]
-    : [...table.querySelectorAll('[role="row"]')].filter(row => row.closest(TABLES) === table));
+  const nativeTable = table.localName === 'table';
+  const collapsedTracks: Array<{ start: number; end: number }> = [];
+  if (nativeTable) {
+    let start = 0;
+    for (const group of table.children) {
+      if (group.localName !== 'colgroup' || getComputedStyle(group).display !== 'table-column-group') continue;
+      const columns = [...group.children].filter(child => child.localName === 'col');
+      for (const track of columns.length ? columns : [group]) {
+        const style = getComputedStyle(track);
+        if (style.display !== (track === group ? 'table-column-group' : 'table-column')) continue;
+        const end = start + (track as HTMLTableColElement).span;
+        if (style.visibility === 'collapse') collapsedTracks.push({ start, end });
+        start = end;
+      }
+    }
+  }
+  // A native track index is physical. Authors can separately supply logical
+  // indices for virtualized rows. In that case keep their positions partial.
+  const logicalIndices = collapsedTracks.length > 0
+    && [...table.querySelectorAll('[aria-colindex]')].some(cell => cell.closest(TABLES) === table);
+  const collapsedColumn = (index: number) => !logicalIndices
+    && collapsedTracks.some(track => index >= track.start && index < track.end);
+  const rowsOf = (): Element[] => {
+    if (!nativeTable) return [...table.querySelectorAll('[role="row"]')].filter(row => row.closest(TABLES) === table);
+    if (!/^(?:inline-)?table$/.test(getComputedStyle(table).display)) return [...(table as HTMLTableElement).rows];
+    const blocks = [...table.children].filter(child => child.matches('thead, tbody, tfoot, tr'));
+    const displays = blocks.map(block => ({ block, display: getComputedStyle(block).display }));
+    const head = displays.find(({ display }) => display === 'table-header-group')?.block;
+    const foot = displays.find(({ display }) => display === 'table-footer-group')?.block;
+    // Author header rows supply column names. Order the data groups by their
+    // computed table roles, keeping the rows of each group together for spans.
+    const rank = (block: Element) => block.localName === 'thead' ? -2 : block === head ? -1 : block === foot ? 1 : 0;
+    return blocks.sort((a, b) => rank(a) - rank(b)).flatMap(block =>
+      block.localName === 'tr' ? [block] : [...(block as HTMLTableSectionElement).rows]);
+  };
   const cellsOf = (row: Element): Element[] => (row.localName === 'tr'
     ? [...(row as HTMLTableRowElement).cells]
     : [...row.querySelectorAll('[role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"]')]
       .filter(cell => cell.closest('[role="row"]') === row));
   const isHeaderCell = (cell: Element) => cell.localName === 'th' || roleOf(cell) === 'columnheader';
+  const columnNumber = (raw: string | null): number | undefined => {
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+  };
+  const declaredColumns = columnNumber(table.getAttribute('aria-colcount'));
   const span = (cell: Element, name: 'colspan' | 'rowspan', most: number) => {
-    const value = Number(cell.getAttribute(name) ?? cell.getAttribute(`aria-${name}`) ?? 1);
+    const raw = cell.getAttribute(name) ?? cell.getAttribute(`aria-${name}`);
+    if (name === 'rowspan' && raw !== null && /^\s*\+?0+\s*$/.test(raw)) return Infinity;
+    const value = Number(raw ?? 1);
     return Number.isInteger(value) && value >= 1 ? Math.min(value, most) : 1;
   };
 
-  // Lay rows out on a grid: a cell spanning rows carries into the rows below.
-  const carried: Array<{ text: string; rows: number } | undefined> = [];
+  // Zero spans last through the row group. A new group starts with empty slots.
+  const carried = new Map<number, { text: string; rows: number }>();
+  let group: Element | undefined;
+  let truncated = logicalIndices;
   const sortHeaders: BridgeTableSort[] = [];
-  const layout = (cells: Element[]): string[] => {
-    const out: string[] = [];
+  const layout = (row: Element, cells: Element[], visible: boolean, annotate: boolean): Map<number, string> => {
+    const section = nativeTable ? row.parentElement : row.parentElement?.closest('[role="rowgroup"]');
+    const rowGroup = section && (nativeTable || section.closest(TABLES) === table) ? section : table;
+    if (rowGroup !== group) {
+      carried.clear();
+      group = rowGroup;
+    }
+    const out = new Map<number, string>();
+    for (const [column, pending] of carried) {
+      out.set(column, pending.text);
+      if (--pending.rows === 0) carried.delete(column);
+    }
     let column = 0;
-    const fillCarried = () => {
-      while (carried[column] !== undefined && carried[column]!.rows > 0) {
-        out[column] = carried[column]!.text;
-        carried[column]!.rows--;
-        column++;
-      }
-    };
+    let rowStart = columnNumber(row.getAttribute('aria-colindex'));
     for (const cell of cells) {
-      fillCarried();
-      const text = cellText(cell);
+      if (collapsedTracks.length && getComputedStyle(cell).display !== 'table-cell') continue;
+      const across = span(cell, 'colspan', 100);
+      const position = columnNumber(cell.getAttribute('aria-colindex')) ?? rowStart;
+      rowStart = undefined;
+      if (position !== undefined) {
+        const start = position - 1;
+        const end = start + across;
+        if (start < column || !Number.isSafeInteger(end)) {
+          truncated = true;
+          continue;
+        }
+        let free = start;
+        while (free < end && !out.has(free)) free++;
+        if (free < end) {
+          truncated = true;
+          continue;
+        }
+        column = start;
+      } else {
+        while (out.has(column)) column++;
+      }
+      if (!Number.isSafeInteger(column + across)) {
+        truncated = true;
+        break;
+      }
+      const drawn = visible && (!collapsedTracks.length || cell.getBoundingClientRect().width > 0);
+      const text = drawn ? cellText(cell, annotate) : '';
       const direction = cell.getAttribute('aria-sort')?.trim().toLowerCase();
-      if (sortHeaders.length < 2 && (direction === 'ascending' || direction === 'descending' || direction === 'other')
+      if (drawn && sortHeaders.length < 2 && (direction === 'ascending' || direction === 'descending' || direction === 'other')
         && (isHeaderCell(cell) || roleOf(cell) === 'rowheader') && shown(cell)) {
-        const header = text || cut(cell.getAttribute('aria-label')?.trim() ?? '');
+        const header = (annotate ? cellText(cell, false) : text) || cut(cell.getAttribute('aria-label')?.trim() ?? '');
         sortHeaders.push({ header, direction });
       }
-      const across = span(cell, 'colspan', 100);
       const down = span(cell, 'rowspan', limits.max_rows);
       for (let i = 0; i < across; i++) {
-        out[column] = text;
-        carried[column] = down > 1 ? { text, rows: down - 1 } : undefined;
+        const value = collapsedColumn(column) ? '' : text;
+        out.set(column, value);
+        if (down > 1) carried.set(column, { text: value, rows: down - 1 });
+        else carried.delete(column);
         column++;
       }
     }
-    fillCarried();
-    return Array.from({ length: out.length }, (_, i) => out[i] ?? '');
+    return out;
   };
 
-  const rows = rowsOf().filter(shown);
-  const headerRows: string[][] = [];
-  let first = 0;
-  for (const row of rows) {
+  const headerRows: Array<Map<number, string>> = [];
+  const headerNodes: Element[] = [];
+  let readingHeaders = true;
+  let length = 0;
+  const body: Array<Map<number, string>> = [];
+  const bodyNodes: Element[] = [];
+  for (const row of rowsOf()) {
+    const visible = shown(row);
+    // Invisible native rows that still have a box consume span slots. Their
+    // text never enters the read. A display-none row has no layout to count.
+    if (!visible && (!nativeTable || !row.checkVisibility())) continue;
     const cells = cellsOf(row);
     const inHead = row.parentElement?.localName === 'thead';
-    if (cells.length === 0 || !(inHead || cells.every(isHeaderCell))) break;
-    headerRows.push(layout(cells));
-    first++;
-  }
-
-  let length = 0;
-  let truncated = false;
-  const body: string[][] = [];
-  const bodyNodes: Element[] = [];
-  for (const row of rows.slice(first)) {
-    const cells = layout(cellsOf(row));
-    if (cells.every(text => text === '')) continue;
-    const size = cells.reduce((sum, text) => sum + text.length, 0);
+    if (visible && (!cells.length || !(inHead || cells.every(isHeaderCell)))) readingHeaders = false;
+    const values = layout(row, cells, visible, !readingHeaders);
+    if (!visible) continue;
+    if (readingHeaders) {
+      headerRows.push(values);
+      if (walk) headerNodes.push(row);
+      continue;
+    }
+    let size = 0;
+    for (const text of values.values()) size += text.length;
+    if (!size) continue;
     if (body.length >= limits.max_rows || length + size > limits.max_chars) {
       truncated = true;
       break;
     }
-    body.push(cells);
+    body.push(values);
     if (walk) bodyNodes.push(row);
     length += size;
   }
 
-  const width = Math.max(0, ...headerRows.map(row => row.length), ...body.map(row => row.length));
-  const labels = Array.from({ length: width }, (_, i) => {
-    const names: string[] = [];
-    for (const row of headerRows) {
-      const name = row[i] ?? '';
-      if (name !== '' && !names.includes(name)) names.push(name);
-    }
-    return names.length > 0 ? names.join(' / ') : `column ${i + 1}`;
-  });
+  // Keep the observed positions. The declared grid can be much wider than the
+  // displayed window. A missing cell in a known column becomes a blank.
+  const observed = new Set<number>();
+  for (const row of [...headerRows, ...body]) for (const column of row.keys()) observed.add(column);
+  const positions = [...observed].sort((a, b) => a - b);
+  if ((positions.at(-1) ?? -1) + 1 > positions.length || declaredColumns !== undefined && declaredColumns !== positions.length) {
+    truncated = true;
+  }
+  const displayed = positions.filter(position => !collapsedColumn(position));
   // Headers (including joined names and generated ones) share the cells'
   // budget. Keep complete labels as a prefix, then whole rows within those
   // columns, so a cut never shifts a value under another column's name.
   let chars = 0;
   const columns: string[] = [];
-  for (const label of labels) {
+  for (const [index, position] of displayed.entries()) {
+    const names = [...new Set(headerRows.map(row => row.get(position)).filter(Boolean))];
+    const number = collapsedTracks.length && !logicalIndices ? index + 1 : position + 1;
+    const label = names.length > 0 ? names.join(' / ') : `column ${number}`;
     if (chars + label.length > limits.max_chars) {
       truncated = true;
       break;
@@ -287,8 +397,9 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
   }
   const keptRows: string[][] = [];
   if (columns.length > 0) {
+    const keptPositions = displayed.slice(0, columns.length);
     for (const row of body) {
-      const cells = Array.from({ length: columns.length }, (_, i) => row[i] ?? '');
+      const cells = keptPositions.map(position => row.get(position) ?? '');
       const size = cells.reduce((sum, value) => sum + value.length, 0);
       if (chars + size > limits.max_chars) {
         truncated = true;
@@ -305,7 +416,7 @@ export const readPageTable = (scope: PageInspectScope, limits: PageTableLimits, 
   if (!walk || truncated || !keptRows.length || !table.parentNode)
     return walk?.advance ? { stale: true } : { outputs };
 
-  const headerCount = rows.slice(0, first).every((row, i) => row.getAttribute('aria-rowindex') === String(i + 1)) ? first : 0;
+  const headerCount = headerNodes.every((row, i) => row.getAttribute('aria-rowindex') === String(i + 1)) ? headerNodes.length : 0;
   const indices = bodyNodes.map(row => Number(row.getAttribute('aria-rowindex')));
   const ariaTotal = Number(table.getAttribute('aria-rowcount')) - headerCount;
   let rowStart = indices[0]! - headerCount, total = ariaTotal;

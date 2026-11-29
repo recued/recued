@@ -72,10 +72,11 @@ for (const width of [280,1280]) {
   test(`an unavailable review holds the destructive action at ${width}px`,async ({ page }) => {
     const panel = await open(page,'unavailable');await expect(panel.getByRole('alert')).toContainText('unavailable');await expect(confirm(page)).toBeDisabled();expect((await state(page)).legacy_calls).toBe(0);
   });
-  test(`keyboard acknowledgement keeps focus and reaches the reviewed confirmation at ${width}px`,async ({ page }) => {
+  test(`keyboard acknowledgement keeps focus and reaches the reviewed confirmation at ${width}px`,async ({ page, browserName }) => {
     const panel = await open(page);await expect(panel.locator('[data-pack-removal-status]')).toBeFocused();
     const ack = panel.locator('[data-pack-removal-ack]');await ack.focus();await page.keyboard.press('Space');await expect(ack).toBeFocused();
-    await page.keyboard.press('Tab');await expect(confirm(page)).toBeFocused();await page.keyboard.press('Enter');
+    const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    await page.keyboard.press(tab);await expect(confirm(page)).toBeFocused();await page.keyboard.press('Enter');
     await expect(page.locator('[data-pack-removal-completed]')).toBeVisible();expect((await state(page)).writes).toBe(1);
   });
   test(`same-name installs require choosing an installed publisher at ${width}px`,async ({ page }) => {

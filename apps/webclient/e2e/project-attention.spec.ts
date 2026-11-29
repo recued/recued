@@ -108,17 +108,44 @@ test('complete attention totals and the copied update remain independent of proj
   } finally { f.dispose(); }
 });
 
-test('the full paged attention list opens exact records and returns with project filters, scroll and focus intact', async ({ page }) => {
-  const f = await boot(page);
+for (const viewport of ['phone', 'desktop'] as const) test(`the paged attention list returns to the same scope, filters and focus on ${viewport}`, async ({ page }) => {
+  const desktop = viewport === 'desktop';
+  if (desktop) await page.setViewportSize({ width: 1280, height: 620 });
+  const f = await boot(page, desktop ? fixture => fixture.updateProject('project-one', {
+    title: 'Launch planning', description: 'Coordinate handover and confirm the remaining work with the launch team.',
+    related_contact_ids: [fixture.person.contact_id!],
+  }) : undefined);
   try {
     const search = overview(page).getByRole('searchbox', { name: 'Search this project', exact: true }); await search.fill('Matching note'); await search.press('Enter');
     await overview(page).getByRole('group', { name: 'Tasks to show', exact: true }).getByRole('button', { name: 'Completed', exact: true }).click();
-    await overdue(page).click(); await expect(rows(page)).toHaveCount(10); await list(page).getByRole('button', { name: 'More attention items', exact: true }).click(); await expect(rows(page)).toHaveCount(14);
+    if (desktop) {
+      f.hold('work_entity.project.attention', 'project-one');
+      await overdue(page).press('Enter');
+      await expect(list(page).getByRole('heading', { name: 'Overdue tasks', exact: true })).toBeFocused();
+      await expect.poll(f.waiting).toBe(true);
+      f.release();
+    } else await overdue(page).click();
+    await expect(rows(page)).toHaveCount(10);
+    const close = list(page).getByRole('button', { name: 'Close attention list', exact: true });
+    if (desktop) {
+      await expect(rows(page).first()).toBeInViewport({ ratio: 1 });
+      await expect(close).toBeInViewport({ ratio: 1 });
+    }
+    await list(page).getByRole('button', { name: 'More attention items', exact: true }).click();
+    await expect(rows(page)).toHaveCount(14);
     const control = row(page, 'Overdue task 0'); await control.focus(); const position = await control.evaluate(node => node.getBoundingClientRect().top); await page.keyboard.press('Enter');
     await expect(page.locator('.work-entity-task-reader')).toHaveAttribute('data-task-id', 'overdue/0二?');
     await page.locator('.work-entity-task-reader').getByRole('button', { name: 'Back to project', exact: true }).click();
     await expect(search).toHaveValue('Matching note'); await expect(overview(page).getByRole('group', { name: 'Tasks to show', exact: true }).getByRole('button', { name: 'Completed', exact: true })).toHaveAttribute('aria-pressed', 'true');
-    await expect(rows(page)).toHaveCount(14); await expect(control).toBeFocused(); await expect.poll(() => control.evaluate(node => node.getBoundingClientRect().top)).toBeCloseTo(position, 0); expect(f.writes).toEqual([]);
+    await expect(overdue(page)).toHaveAttribute('aria-pressed', 'true');
+    await expect(rows(page)).toHaveCount(14); await expect(control).toBeFocused(); await expect.poll(() => control.evaluate(node => node.getBoundingClientRect().top)).toBeCloseTo(position, 0);
+    if (desktop) {
+      await close.press('Enter');
+      await expect(list(page)).toHaveCount(0);
+      await expect(overdue(page)).toBeFocused();
+      await expect(overdue(page)).toBeInViewport({ ratio: 1 });
+    }
+    expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });
 

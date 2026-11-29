@@ -465,6 +465,8 @@ export interface CommitGatewayDeps {
     slug: string,
     input: Record<string, unknown>,
     operationId?: string,
+    /** D-409 — the step being dispatched, so the host can ask about a write an AI step decided. */
+    stepId?: string,
   ) => AdmissionDecision | null;
   /** D-166 — record one contract use at the gateway's actual-proceed
    *  point. The host builds a closure that re-resolves the active,
@@ -1217,6 +1219,7 @@ export const wrapWithCommitGateway = (
         slug,
         authorityInput,
         surfaceDispatch ? stepMeta?.surface_operation_key : undefined,
+        stepMeta?.step_id,
       );
       if (decision !== null) {
         if (decision.verdict === 'deny') {

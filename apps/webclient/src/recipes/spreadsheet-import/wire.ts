@@ -56,6 +56,7 @@ import {
   SHEET_IMPORT_DROP_ATTR,
   SHEET_IMPORT_FILE_ATTR,
   SHEET_IMPORT_ID_PREFIX,
+  SHEET_IMPORT_PREVIEW_ID,
   SHEET_IMPORT_PROGRESS_ATTR,
   SHEET_IMPORT_REMEMBER_ATTR,
   SHEET_IMPORT_STYLES,
@@ -219,6 +220,7 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
 
   const overlay = doc.createElement('div');
   overlay.className = 'sheet-import-overlay-root';
+  let paintedPreview: ServerExecuteResponse | null = null;
 
   type FocusIdentity = { kind: 'action' | 'column' | 'id'; value: string };
   const captureFocus = (): FocusIdentity | null => {
@@ -239,9 +241,8 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
       : identity.kind === 'column' ? SHEET_IMPORT_COLUMN_ATTR : 'id';
     const all = Array.from(overlay.querySelectorAll(`[${attr}]`) ?? []) as HTMLElement[];
     const target = all.find((el) => el.getAttribute(attr) === identity.value)
-      // The button the owner pressed may be gone (Check became Import): land on
-      // the step's primary action rather than dropping focus to <body>.
-      ?? (identity.kind === 'action'
+      // Check can become Import, and an invalidated preview can disappear.
+      ?? (identity.kind === 'action' || (identity.kind === 'id' && identity.value === SHEET_IMPORT_PREVIEW_ID)
         ? overlay.querySelector('.sheet-import-button--primary') as HTMLElement | null
         : null);
     target?.focus?.({ preventScroll: true });
@@ -278,9 +279,18 @@ export const wireSheetImport = (opts: WireSheetImportOptions): SheetImportHandle
 
   const paint = (focus: FocusIdentity | null = captureFocus()): void => {
     if (destroyed) return;
+    const preview = state.step === 'check' && canImport(state) ? state.checkResult : null;
+    const scroll = preview !== null && preview === paintedPreview
+      ? overlay.querySelector?.<HTMLElement>('.sheet-import-body')?.scrollTop ?? 0
+      : 0;
     for (const picker of pickers) picker.destroy();
     pickers = [];
     overlay.innerHTML = renderSheetImport(state, ctx);
+    paintedPreview = preview;
+    if (scroll !== 0) {
+      const body = overlay.querySelector?.<HTMLElement>('.sheet-import-body');
+      if (body) body.scrollTop = scroll;
+    }
     mountPickers();
     restoreFocus(focus);
   };

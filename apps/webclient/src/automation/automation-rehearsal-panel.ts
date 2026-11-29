@@ -1,7 +1,14 @@
 import { parseRehearsalConfiguration, parseRehearsalDocument, type Conn, type ServerRpcRegistry, type RehearsalTarget,
   type RehearsalDocument, type RehearsalView, type RehearsalMutation, type RehearsalSave, type RehearsalActivate,
   type RehearsalComparison, type RehearsalReview, type RehearsalCase } from '@recued/contracts';
+import { focusNextInDialog } from '@recued/ui-shared';
 import { AUTOMATION_REHEARSAL_STYLES } from './automation-rehearsal-styles.js';
+
+const DESKTOP_REVIEW = '(min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine)';
+const REVIEW_ACTION = 'Review configuration activation';
+const REVIEW_HEADING = 'Review exact configuration';
+const ACTIVATE_ACTION = 'Activate reviewed configuration';
+const ACTIVATION_NOTE = 'Enabling automation can start ordinary runs after commit. This grants no execution permission and approves no held run.';
 
 /** Kept alive by the route; pending writes retain their identity across lost replies. */
 export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; target: RehearsalTarget; call: Conn<ServerRpcRegistry>;
@@ -17,6 +24,11 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
   let pendingDelete: { target: RehearsalTarget; expected_revision: number; request_id: string } | null = null, selectedVersion = '';
   let workFocus: string | undefined, builderDirty = false, builderEpoch = 0;
   let filterDraft: string | null = null;
+  let reviewDialog: { element: HTMLDialogElement; close: HTMLButtonElement; activate: HTMLButtonElement;
+    status: HTMLElement; alert: HTMLElement } | null = null;
+  const desktopMedia = doc.defaultView?.matchMedia?.(DESKTOP_REVIEW);
+  const supportsDialog = typeof doc.createElement('dialog').showModal === 'function';
+  const useDesktopReview = () => supportsDialog && desktopMedia?.matches === true;
   const now = new Date(Math.floor(Date.now() / 60_000) * 60_000).toISOString();
   const newBuilder = () => ({ name: '', expected: 'start', at: now, last: '', next: now, running: false, tripped: false,
     platform: 'task', slug: 'main', entity: 'task', kind: 'created', record: '{}', prev: '', changed: '', ready: true, chat: false, drain: false });
@@ -40,6 +52,31 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
   };
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K, parent: HTMLElement, content?: string) => {
     const item = doc.createElement(tag); if (content !== undefined) item.textContent = content; parent.append(item); return item;
+  };
+  const hasFreshProof = () => state?.qualification != null && state.qualification.expires_at > Date.now();
+  const canActivate = () => review !== null && !dirty
+    && (pendingActivation !== null || hasFreshProof() && review.expires_at > Date.now());
+  const findAction = (title: string): HTMLButtonElement | null =>
+    root.querySelector<HTMLButtonElement>(`button[data-rehearsal-focus="${title}"]`);
+  const dismissReview = () => {
+    const current = reviewDialog;
+    if (!current) return;
+    reviewDialog = null;
+    if (current.element.open) current.element.close();
+    current.element.remove();
+  };
+  const focusStatus = () => root.querySelector<HTMLElement>('[data-rehearsal-status]')?.focus();
+  const returnFromReview = () => {
+    if (busy) return;
+    dismissReview();
+    gates();
+    const opener = findAction(REVIEW_ACTION);
+    if (opener && !opener.disabled) opener.focus({ preventScroll: true });
+    else {
+      const testButton = findAction('Test saved configuration');
+      if (testButton && !testButton.disabled) testButton.focus();
+      else focusStatus();
+    }
   };
   /** These labels describe the working copy and current receipts; they do not
    *  grant permission or change any save, test, review or retry gate. */
@@ -73,8 +110,8 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     root.querySelectorAll<HTMLButtonElement>('button').forEach(button => { button.disabled = busy
       || button.dataset.savedOnly === 'true' && dirty
       || button.dataset.testOnly === 'true' && (!state?.draft || state.draft.base_digest !== state.live_digest)
-      || button.dataset.proofOnly === 'true' && (!state?.qualification || state.qualification.expires_at <= Date.now())
-      || button.dataset.reviewOnly === 'true' && (!review || review.expires_at <= Date.now() && !pendingActivation); });
+      || button.dataset.proofOnly === 'true' && !pendingActivation && !hasFreshProof()
+      || button.dataset.reviewOnly === 'true' && !canActivate(); });
     root.querySelectorAll<HTMLElement>('[data-rehearsal-proof]').forEach(item => { item.hidden = dirty; });
     const advanced = root.querySelector<HTMLTextAreaElement>('[aria-label="Rehearsal document (JSON)"]');
     if (advanced) advanced.readOnly = filterDraft !== null;
@@ -82,6 +119,20 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     root.setAttribute('aria-busy', String(busy));
     const status = root.querySelector<HTMLElement>('[data-rehearsal-status]'); if (status) status.textContent = dirty ? 'Working changes are not saved or tested.' : message;
     updateProgress();
+    if (reviewDialog) {
+      const { element, close, activate, status, alert } = reviewDialog;
+      close.disabled = busy;
+      activate.disabled = !canActivate();
+      activate.setAttribute('aria-disabled', String(busy || activate.disabled));
+      activate.setAttribute('aria-busy', String(busy));
+      const feedback = busy ? 'Activating reviewed configuration…'
+        : pendingActivation ? 'Retry activation to check the recorded request.'
+        : canActivate() ? '' : hasFreshProof() ? 'Review expired. Close and prepare a new review.'
+        : 'Scenario test expired. Close and test the saved configuration again.';
+      if (status.textContent !== feedback) status.textContent = feedback;
+      if (alert.textContent !== error) alert.textContent = error;
+      element.setAttribute('aria-busy', String(busy));
+    }
   };
   const changed = () => {
     epoch++; dirty = text !== savedText || filterDraft !== null; review = null; pendingActivation = null; error = '';
@@ -129,19 +180,50 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     const result = await options.call('automation.rehearsal.test', { target: options.target, expected_revision: state.revision, draft_revision: state.draft.revision });
     if (disposed) return; state = result; comparison = result.comparison; message = result.comparison.passed + ' passed · ' + result.comparison.failed + ' failed. Scenarios dispatched no live work.';
   });
-  const prepare = () => run(async () => {
-    if (dirty || !state?.draft || !state.qualification) return;
-    const result = await options.call('automation.rehearsal.prepare', { target: options.target, expected_revision: state.revision,
-      draft_revision: state.draft.revision, receipt_id: state.qualification.receipt_id }); if (disposed) return;
-    review = result; pendingActivation = null; message = 'Inspect the exact configuration before activating it.';
-  });
-  const activate = () => run(async () => {
-    if (dirty || !state || !review) return; const started = epoch;
-    pendingActivation ??= { target: options.target, expected_revision: state.revision, review_id: review.review_id, request_id: crypto.randomUUID() };
-    const result = await options.call('automation.rehearsal.activate', pendingActivation); if (disposed) return; accept(result, started);
-    message = 'Committed configuration revision ' + result.activated!.sequence + '. Ordinary execution checks still apply.';
-    error = result.refresh_warning ?? ''; options.onActivated?.();
-  });
+  const prepare = async () => {
+    if (pendingActivation && review) {
+      if (useDesktopReview()) openDesktopReview(review);
+      return;
+    }
+    const started = epoch;
+    let prepared: RehearsalReview | undefined;
+    await run(async () => {
+      if (dirty || !state?.draft || !state.qualification || !hasFreshProof()) return;
+      const result = await options.call('automation.rehearsal.prepare', { target: options.target, expected_revision: state.revision,
+        draft_revision: state.draft.revision, receipt_id: state.qualification.receipt_id });
+      if (disposed || started !== epoch) return;
+      prepared = review = result;
+      pendingActivation = null;
+      message = 'Inspect the exact configuration before activating it.';
+    });
+    const active = doc.activeElement;
+    if (prepared && review === prepared && useDesktopReview()
+      && (active === doc.body || active === findAction(REVIEW_ACTION))) openDesktopReview(prepared);
+  };
+  const activate = async () => {
+    if (!state || !review || !canActivate()) { gates(); return; }
+    const expected_revision = state.revision, review_id = review.review_id;
+    let committed = false;
+    await run(async () => {
+      const started = epoch;
+      pendingActivation ??= { target: options.target, expected_revision, review_id, request_id: crypto.randomUUID() };
+      const result = await options.call('automation.rehearsal.activate', pendingActivation);
+      if (disposed) return;
+      accept(result, started);
+      message = 'Committed configuration revision ' + result.activated!.sequence + '. Ordinary execution checks still apply.';
+      error = result.refresh_warning ?? '';
+      committed = true;
+      options.onActivated?.();
+    });
+    if (committed && reviewDialog) {
+      dismissReview();
+      // Give WebKit a frame to release the native modal's focus restriction.
+      doc.defaultView?.requestAnimationFrame(() => {
+        if (!disposed && !reviewDialog && root.isConnected
+          && (doc.activeElement === doc.body || root.contains(doc.activeElement))) focusStatus();
+      });
+    }
+  };
   const discard = () => !dirty && !builderDirty || !doc.defaultView?.confirm || doc.defaultView.confirm('Discard unsaved rehearsal and scenario changes?');
   const button = (host: HTMLElement, title: string, action: () => void, flags: string[] = []) => {
     const item = node('button', host, title); item.type = 'button'; item.className = 'automation-button'; item.dataset.rehearsalFocus = title;
@@ -175,6 +257,60 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     const section = node('section', host); section.className = 'rehearsal-card'; section.setAttribute('aria-label', label); node('h4', section, title); return section;
   };
   const actions = (host: HTMLElement) => { const group = node('div', host); group.className = 'rehearsal-actions'; return group; };
+  const renderScenarioResults = (section: HTMLElement, result: RehearsalComparison) => {
+    node('p', section, result.passed + ' passed · ' + result.failed + ' failed');
+    const results = node('ul', section); results.className = 'rehearsal-results';
+    for (const item of result.cases) {
+      const row = node('li', results); row.dataset.passed = String(item.passed);
+      node('p', row, item.name + ': ' + item.current.verdict + ' → ' + item.candidate.verdict + ' · expected ' + item.expected + ' · ' + (item.passed ? 'passed' : 'failed') + ' · ' + item.candidate.detail);
+    }
+    for (const line of result.coverage) node('p', section, line).className = 'rehearsal-hint';
+  };
+  const renderConfigurations = (section: HTMLElement, prepared: RehearsalReview) => {
+    const configurations = node('div', section); configurations.className = 'rehearsal-comparison-grid';
+    const before = node('div', configurations); node('h5', before, 'Current configuration'); pre(before, prepared.before);
+    const after = node('div', configurations); node('h5', after, 'Tested configuration'); pre(after, prepared.after);
+  };
+  const openDesktopReview = (prepared: RehearsalReview) => {
+    if (disposed || !root.isConnected || reviewDialog || dirty || options.host.closest('details:not([open])')) return;
+    const element = node('dialog', doc.body);
+    element.className = 'rehearsal-workspace rehearsal-review-dialog';
+    element.setAttribute('aria-modal', 'true');
+    const header = node('header', element);
+    const title = node('h2', header, REVIEW_HEADING);
+    title.id = `rehearsal-review-${crypto.randomUUID()}`;
+    title.tabIndex = -1;
+    element.setAttribute('aria-labelledby', title.id);
+    node('p', header, prepared.label + ' · Saved scenario version ' + prepared.draft_revision).className = 'rehearsal-hint';
+    const body = node('div', element);
+    body.className = 'rehearsal-review-body';
+    body.setAttribute('role', 'region'); body.setAttribute('aria-label', 'Review details'); body.tabIndex = 0;
+    const proof = state?.qualification?.comparison;
+    if (proof) renderScenarioResults(card(body, 'Scenario results'), proof);
+    const configuration = node('section', body); configuration.setAttribute('aria-label', 'Configuration comparison');
+    renderConfigurations(configuration, prepared);
+    const footer = node('footer', element);
+    node('p', footer, ACTIVATION_NOTE).className = 'rehearsal-hint';
+    const feedback = node('div', footer); feedback.className = 'rehearsal-feedback';
+    const status = node('p', feedback); status.setAttribute('role', 'status');
+    const alert = node('p', feedback); alert.setAttribute('role', 'alert');
+    const controls = actions(footer);
+    const close = button(controls, 'Close', returnFromReview);
+    const confirm = button(controls, ACTIVATE_ACTION, () => { void activate(); });
+    confirm.classList.add('automation-button--primary');
+    element.addEventListener('cancel', event => { event.preventDefault(); returnFromReview(); });
+    element.addEventListener('keydown', event => {
+      if (event.key === 'Tab' && !event.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        focusNextInDialog(element, doc.activeElement, event.shiftKey);
+      }
+    });
+    reviewDialog = { element, close, activate: confirm, status, alert };
+    gates();
+    element.showModal();
+    title.focus({ preventScroll: true });
+  };
   const deleteControls = (host: HTMLElement) => {
     const cleanup = card(host, 'Saved rehearsal data'); cleanup.classList.add('rehearsal-cleanup');
     node('p', cleanup, 'Remove saved scenarios and their history. Live automation stays in place.').className = 'rehearsal-hint';
@@ -301,20 +437,17 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     const result = comparison ?? state.qualification?.comparison;
     if (result) {
       const section = card(root, 'Scenario results'); section.dataset.rehearsalProof = '';
-      node('p', section, result.passed + ' passed · ' + result.failed + ' failed');
-      const results = node('ul', section); results.className = 'rehearsal-results';
-      for (const item of result.cases) { const row = node('li', results); row.dataset.passed = String(item.passed); node('p', row, item.name + ': ' + item.current.verdict + ' → ' + item.candidate.verdict + ' · expected ' + item.expected + ' · ' + (item.passed ? 'passed' : 'failed') + ' · ' + item.candidate.detail); }
-      for (const line of result.coverage) node('p', section, line).className = 'rehearsal-hint';
-      if (state.qualification) button(actions(section), 'Review configuration activation', () => { void prepare(); }, ['savedOnly', 'proofOnly']);
+      renderScenarioResults(section, result);
+      if (state.qualification) button(actions(section), REVIEW_ACTION, () => { void prepare(); }, ['savedOnly', 'proofOnly']);
     }
-    if (review) {
-      const section = card(root, 'Review exact configuration', 'Activation review'); section.dataset.rehearsalProof = '';
+    if (review && !useDesktopReview()) {
+      const section = card(root, REVIEW_HEADING, 'Activation review'); section.dataset.rehearsalProof = '';
+      const heading = section.querySelector('h4')!;
+      heading.tabIndex = -1; heading.dataset.rehearsalFocus = 'inline-review';
       node('p', section, 'Saved scenario version ' + review.draft_revision).className = 'rehearsal-hint';
-      const configurations = node('div', section); configurations.className = 'rehearsal-comparison-grid';
-      const before = node('div', configurations); node('h5', before, 'Current configuration'); pre(before, review.before);
-      const after = node('div', configurations); node('h5', after, 'Tested configuration'); pre(after, review.after);
-      node('p', section, 'Enabling automation can start ordinary runs after commit. This grants no execution permission and approves no held run.');
-      button(actions(section), 'Activate reviewed configuration', () => { void activate(); }, ['savedOnly', 'reviewOnly']).classList.add('automation-button--primary');
+      renderConfigurations(section, review);
+      node('p', section, ACTIVATION_NOTE);
+      button(actions(section), ACTIVATE_ACTION, () => { void activate(); }, ['savedOnly', 'reviewOnly']).classList.add('automation-button--primary');
     }
     if (state.history.length) { const history = node('details', root); history.className = 'rehearsal-card'; node('summary', history, 'Configuration activation history');
       const entries = node('div', history); entries.className = 'rehearsal-history-list';
@@ -325,7 +458,26 @@ export const mountAutomationRehearsalPanel = (options: { host: HTMLElement; targ
     for (const section of root.querySelectorAll<HTMLDetailsElement>('details')) if (open.has(section.querySelector('summary')?.textContent)) section.open = true;
     finish();
   };
+  const onReviewLayoutChange = () => {
+    if (disposed || !review) return;
+    const inline = root.querySelector<HTMLElement>('[aria-label="Activation review"]');
+    const wasReviewing = inline?.contains(doc.activeElement);
+    const wasOpen = reviewDialog !== null;
+    if (wasOpen && !useDesktopReview()) {
+      dismissReview();
+      render();
+      root.querySelector<HTMLElement>('[data-rehearsal-focus="inline-review"]')?.focus();
+    } else {
+      render();
+      if (wasReviewing && useDesktopReview()) openDesktopReview(review);
+    }
+  };
+  desktopMedia?.addEventListener?.('change', onReviewLayoutChange);
   const loaded = reload(), timer = setInterval(gates, 2_000);
-  return { whenLoaded: () => loaded, hasInFlightWork: () => busy, hasUnsavedChanges: () => dirty || builderDirty,
-    dispose() { disposed = true; clearInterval(timer); root.remove(); } };
+  return { whenLoaded: () => loaded, hasInFlightWork: () => busy, hasUnsavedChanges: () => dirty || builderDirty, dismissReview,
+    dispose() {
+      disposed = true;
+      desktopMedia?.removeEventListener?.('change', onReviewLayoutChange);
+      dismissReview(); clearInterval(timer); root.remove();
+    } };
 };

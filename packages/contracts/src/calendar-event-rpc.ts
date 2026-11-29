@@ -156,6 +156,13 @@ export interface CalendarEventSnapshot {
     can_respond: boolean;
     scope: 'event' | 'occurrence' | 'series';
     unavailable_reason?: string;
+    /** Present only where this server can decline this invitation without a
+     *  reply: Outlook, and Google for an invitation from outside Google. It
+     *  leaves the calendar and the organizer is not told
+     *  (`CalendarEventRespondRequest.send_reply`). It does not depend on
+     *  `can_respond`: a server may offer it on an invitation it cannot answer.
+     *  An older server sends none, and no such action is offered. */
+    can_decline_without_reply?: true;
   };
 }
 
@@ -164,6 +171,11 @@ export interface CalendarEventRespondRequest extends CalendarEventRef {
   expected_version: string;
   expected_incarnation: string;
   response: CalendarInvitationResponse;
+  /** `false`, with `declined` only, where the invitation offers
+   *  `can_decline_without_reply`: decline without telling the organizer, and
+   *  the invitation leaves the calendar. For an invite the owner does not want
+   *  to answer, such as spam, where a reply would confirm the address. */
+  send_reply?: false;
 }
 export type CalendarEventRespondResult =
   | { removed: false; snapshot: CalendarEventSnapshot }

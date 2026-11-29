@@ -65,9 +65,15 @@ import {
   isBrowserPassOptionId,
   readBrowserPassOffer,
   describeTriggerPreapprovalOffer,
+  readAiWrittenArgs,
+  TRIGGER_PREAPPROVAL_AI_NOTE,
   readTriggerPreapprovalOffer,
   TRIGGER_PREAPPROVAL_OPTION_ID,
   triggerPreapprovalOfferOption,
+  CHAIN_RULE_OPTION_ID,
+  chainRuleAskOption,
+  describeChainRuleAskOffer,
+  readChainRuleAskOffer,
   describeKindGrantOffer,
   describeKindGrantOfferPlainly,
   KIND_GRANT_OPTION_ID,
@@ -371,6 +377,12 @@ export interface PreflightAskContext {
   /** Saved recipe session-grant choices supporting exact checkpoint identity.
    * Legacy recipe choices retain their one-time action approval. */
   session_grant_decision_version?: 1;
+  /** D-409 ruling 16 — answer-time resume context ONLY: the owner chose "Always allow (30 days / 100 uses)". The
+   *  resumer makes the rule the checkpoint's offer names (`preflight_context.chain_rule_offer`), then resumes. Absent on
+   *  every other answer. */
+  chain_rule_answer?: true;
+  /** Present only for a saved ask that offered it. */
+  chain_rule_decision_version?: 1;
 }
 
 /** The narrow notification-block seam this leaf calls — the subset of
@@ -721,6 +733,8 @@ const heldBrowserSteps = (target: unknown, args: Record<string, unknown> | undef
           : step.to === 'previous' ? 'up a screen' : 'down a screen'}.`);
     } else if (step.do === 'hover') {
       lines.push(`${n} Points at ${element}.`);
+    } else if (step.do === 'wheel') {
+      lines.push(`${n} Uses the mouse wheel ${step.direction} ${step.pixels} CSS pixels over ${element}.`);
     } else if (step.do === 'seek') {
       acts = true;
       lines.push(`${n} Seeks ${element} to ${step.at_seconds} seconds.`);
@@ -1005,8 +1019,19 @@ const renderOpenGrantBlock = (
 /** D-336 (spec §52) — at most this many of a held call's rows go in its ask, the rest by count:
  *  its card shows them all. */
 const HELD_DETAILS_MAX_ROWS = 12;
-/** …each value this long at most. An email's body is its card's to show whole. */
+/** …each value this long at most: the card shows it whole. */
 const HELD_DETAIL_VALUE_CLIP = 200;
+/** D-409 ruling 9 (the owner, 2026-11-28: *"using 4096 will cover most cases and more convinient for users"*) — a
+ *  value an AI step wrote is shown in a message up to this many characters, and never so far that the whole message
+ *  passes `ASK_MESSAGE_TEXT_BUDGET`: Telegram's transport would cut its middle, and every line after the value. */
+const AI_TEXT_IN_MESSAGE_MAX = 4_096;
+/** What a clipped AI text says of the rest. */
+const AI_TEXT_REST = ' (the rest in Recued)';
+/** Room kept in a Telegram message for the link line a reminder of the ask adds (`ui_link_url`). */
+const MESSAGE_LINK_RESERVE = 160;
+/** D-409 ruling 9 — the longest an ask's message may be in Telegram, the channel it is sized to: the Telegram
+ *  transport's own budget (`TELEGRAM_TEXT_BUDGET`, `@recued/transport`; a backend test holds the two equal). */
+export const ASK_MESSAGE_TEXT_BUDGET = 4_096 - 96;
 
 /** A single held call's recorded rows (`preflight_context.held_details`) as its ask's lines.
  *  Read defensively: they are stored JSON, and display only.
@@ -1016,17 +1041,19 @@ const HELD_DETAIL_VALUE_CLIP = 200;
  *  technical bits (`projectGeneratedApprovalAsk`, `@recued/ui-shared`), and it shows these rows
  *  from the server already. Each value is one line, its whitespace collapsed, so no value can
  *  open a line of its own: a `Reason:` or `Started by:` line, or the question's paragraph. */
-const renderHeldDetailsBlock = (rows: unknown): string => {
+const renderHeldDetailsBlock = (rows: unknown, aiClip: number = HELD_DETAIL_VALUE_CLIP): string => {
   if (!Array.isArray(rows)) return '';
   const lines = rows.flatMap((row: unknown) => {
     if (row === null || typeof row !== 'object') return [];
-    const { label, value } = row as { label?: unknown; value?: unknown };
+    const { label, value, ai_written } = row as { label?: unknown; value?: unknown; ai_written?: unknown };
     if (typeof label !== 'string' || typeof value !== 'string') return [];
     const shownLabel = oneLine(askDetailLabel(label));
     const shownValue = oneLine(value);
     if (shownLabel === '' || shownValue === '') return [];
-    const clipped = shownValue.length > HELD_DETAIL_VALUE_CLIP
-      ? `${shownValue.slice(0, HELD_DETAIL_VALUE_CLIP - 1)}…`
+    // D-409 ruling 9 — a value an AI step wrote at up to `aiClip`, saying where the rest is when it is cut.
+    const clip = ai_written === true ? Math.max(HELD_DETAIL_VALUE_CLIP, aiClip) : HELD_DETAIL_VALUE_CLIP;
+    const clipped = shownValue.length > clip
+      ? `${shownValue.slice(0, clip - 1)}…${ai_written === true ? AI_TEXT_REST : ''}`
       : shownValue;
     return [`- ${shownLabel}: ${clipped}`];
   });
@@ -1037,6 +1064,15 @@ const renderHeldDetailsBlock = (rows: unknown): string => {
     ...(more > 0 ? [`- and ${more} more in Recued`] : []),
   ].join('\n')}`;
 };
+
+/** The longest value an AI step wrote among a hold's recorded rows, as a message shows it (0 for none). */
+const heldAiTextLength = (rows: unknown): number => (Array.isArray(rows)
+  ? Math.max(0, ...rows.map((row: unknown) => {
+    const { value, ai_written } = (row !== null && typeof row === 'object' ? row : {}) as
+      { value?: unknown; ai_written?: unknown };
+    return ai_written === true && typeof value === 'string' ? oneLine(value).length : 0;
+  }))
+  : 0);
 
 /** What "Allow this session" lets happen when the grant is EXACT, or a raw op's,
  *  which is exact too: the same call again, inputs and all. Only the open grant
@@ -1273,6 +1309,11 @@ export const buildPreflightAsk = (args: {
   const triggerOffer = freshReview || batch !== undefined || cover !== undefined || browserPass !== undefined
     ? undefined
     : readTriggerPreapprovalOffer(checkpoint.preflight_context?.trigger_preapproval);
+  // D-409 ruling 16 — a recipe's held call the learner now holds offers "Always allow (30 days / 100 uses)", beside a
+  // trigger's forever one: one call only, never a gathered round, a loop's cover, a review or a site answer.
+  const chainOffer = freshReview || batch !== undefined || cover !== undefined || browserPass !== undefined
+    ? undefined
+    : readChainRuleAskOffer(checkpoint.preflight_context?.chain_rule_offer);
   // D-177 N.15 — a held write the owner's own conversation made offers "Allow in this chat" in
   // place of "Allow this session", whose exact grant matches the very same call only. One call
   // only, and never on a review the owner gives each time. A send is no exception (§N.15.6: Q7's
@@ -1370,6 +1411,13 @@ export const buildPreflightAsk = (args: {
   const startedByLine =
     startedBy !== undefined ? `\n\nStarted by: ${startedBy}.` : '';
 
+  // D-409 slice 2 (spec §3) — a recipe's held write whose arguments an AI step's output reaches, named with D-341
+  // ruling 8's words. Flush-left on a paragraph of its own and before any `Reason:`, so the approval card claims it
+  // as it claims `Started by:`. Not a chat's own call (its opening says the AI wants it) nor an agent's raw op.
+  const aiWrites = tier1 === undefined && context.raw_op === undefined
+    && readAiWrittenArgs(checkpoint.preflight_context).length > 0;
+  const aiLine = aiWrites ? `\n\n${TRIGGER_PREAPPROVAL_AI_NOTE}` : '';
+
   // The policy decision's own words, when it had any. Kept on its own
   // labeled line rather than jammed into the sentence as a dash clause —
   // it is a distinct claim from a distinct authority, and a reader should
@@ -1428,19 +1476,24 @@ export const buildPreflightAsk = (args: {
     ? undefined
     // D-336 slice G — and a held save's notes in memory it meets ("Contradicts").
     : { title: tier1.title, ...tier1CallDetails(tier1.tool, tier1.args, valueLabels, checkpoint.preflight_context?.memory_conflicts) };
-  const itemsBlock =
-    tier1Shown !== undefined && gathered === undefined
-      ? `\n\n${renderBatchItemsBlock([{ summary: tier1Shown.title, args_preview: tier1Shown.args }], tier1Shown.labels)}`
-      : listed !== undefined
-      ? `\n\n${renderBatchItemsBlock(listed.items, valueLabels)}`
-      : cover?.items !== undefined
-        ? `\n\n${renderBatchItemsBlock(cover.items, valueLabels)}`
-        // D-336 (spec §52) — a single held call lists what it changes, as its card shows it,
-        // from the rows the server recorded when it held the call. It listed nothing, so an
-        // ask answered in Telegram, Slack or email named the action alone.
-        : count === 1
-          ? renderHeldDetailsBlock(checkpoint.preflight_context?.held_details)
-          : '';
+  const itemsBlockAt = (aiClip: number): string => {
+    if (tier1Shown !== undefined && gathered === undefined) {
+      return `\n\n${renderBatchItemsBlock([{ summary: tier1Shown.title, args_preview: tier1Shown.args }], tier1Shown.labels)}`;
+    }
+    // D-336 (spec §52) — a single held call lists what it changes, as its card shows it,
+    // from the rows the server recorded when it held the call. It listed nothing, so an
+    // ask answered in Telegram, Slack or email named the action alone.
+    const recorded = count === 1 ? renderHeldDetailsBlock(checkpoint.preflight_context?.held_details, aiClip) : '';
+    // D-409 (found live, slice 5) — a batch of one is this call: its recorded rows, as any single held call's, in the
+    // owner's words and with its AI's text at up to 4,096 (ruling 9). A run the owner started by hand is held as one,
+    // and listed its raw arguments instead (`sender_mail_instance`, `body_format`), the AI's reply cut short.
+    if (listed !== undefined) return recorded !== '' ? recorded : `\n\n${renderBatchItemsBlock(listed.items, valueLabels)}`;
+    if (cover?.items !== undefined) return `\n\n${renderBatchItemsBlock(cover.items, valueLabels)}`;
+    return recorded;
+  };
+  // D-409 ruling 9 — a value an AI step wrote goes in at up to 4,096 characters first; below, it takes what is left
+  // of a Telegram message once everything else is said.
+  let itemsBlock = itemsBlockAt(AI_TEXT_IN_MESSAGE_MAX);
 
   // D-177 P5b (N.11 rule 7) — an OPEN offer renders its confirm sentence:
   // every clause maps 1:1 onto an enforced bound (use budget → `max_uses`,
@@ -1473,8 +1526,10 @@ export const buildPreflightAsk = (args: {
   const triggerBlock = triggerOffer === undefined ? ''
     : `\n\n${describeTriggerPreapprovalOffer(triggerOffer,
       triggerOffer.trigger.kind === 'prompt_schedule' && triggerOffer.prompt_sha256 === undefined ? 'it'
-        : recipeTitle !== undefined ? `"${recipeTitle}"` : 'the recipe')}`;
+        : recipeTitle !== undefined ? `"${recipeTitle}"` : 'the recipe', { ai_said: aiWrites })}`;
   const kindBlock = kindOffer === undefined ? '' : `\n\n${describeKindGrantOffer(kindOffer)}`;
+  const chainBlock = chainOffer === undefined ? ''
+    : `\n\n${describeChainRuleAskOffer(chainOffer, recipeTitle !== undefined ? `"${recipeTitle}"` : 'the recipe')}`;
 
   // The question goes LAST, always — it is what the buttons answer, and a
   // reader who has to scroll back up past the evidence to find what they
@@ -1522,9 +1577,11 @@ export const buildPreflightAsk = (args: {
   // `text`, line by line, and keeps its own layout and its Technical details.
   const kindWords = kindOffer === undefined ? ''
     : `\n\n${describeKindGrantOfferPlainly(kindOffer, tier1KindsPhrase(kindOffer.name))}`;
-  const plainRest = `${startedByLine}${browserBlock}${egressBoundLine}${reasonLine}${resourceBlock}${clampWarning}`;
-  const plainAnswers = `${changeBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}\n\n${question}`;
-  const plain: { title: string; text: string } = tier1 !== undefined && tier1Shown !== undefined ? (() => {
+  const plainRestAfter = `${browserBlock}${egressBoundLine}${reasonLine}${resourceBlock}${clampWarning}`;
+  const plainRest = `${startedByLine}${aiLine}${plainRestAfter}`;
+  // D-409 ruling 16 — the learned rule's terms before "Allow this session"'s, which the card reads right before the question.
+  const plainAnswers = `${changeBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}\n\n${question}`;
+  const plainFor = (rowsBlock: string): { title: string; text: string } => tier1 !== undefined && tier1Shown !== undefined ? (() => {
     const many = count > 1 && gathered !== undefined;
     const titled = many ? tier1CallsTitle(tier1.title, count) : tier1.title;
     const items = (gathered !== undefined ? gathered.items.map((item) => item.args_preview) : [tier1Shown.args])
@@ -1534,7 +1591,7 @@ export const buildPreflightAsk = (args: {
       : (items[0] ?? []).map((part) => `\n  ${part}`).join('');
     // D-343 (the owner's day audit, 2026-11-15) — the title asks ("Approve: Change a task") and the
     // buttons answer, so a single call's message ends without asking a third time.
-    const answers = count > 1 ? plainAnswers : `${changeBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}`;
+    const answers = count > 1 ? plainAnswers : `${changeBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindWords}`;
     return {
       title: `Approve: ${titled}${tierTitleWords(context.risk_tier)}`,
       text: `${tier1.proposer} wants to ${lowerFirst(titled)}${list === '' ? '.' : `:${list}`}`
@@ -1550,7 +1607,7 @@ export const buildPreflightAsk = (args: {
       : context.raw_op !== undefined && rawName !== undefined
         ? `An AI agent wants to ${opName !== undefined ? lowerFirst(opName) : `use “${rawName}”`}` : undefined;
     const times = cover !== undefined ? ` for ${upTo}${String(count)} items` : count > 1 ? ` ${String(count)} times` : '';
-    const items = itemsBlock.replace(/^ {2}All (\d+) share: /mu, '  For all $1: ').replace(/^ {2}All (\d+) are the same call:/mu, '  All $1 are the same:');
+    const items = rowsBlock.replace(/^ {2}All (\d+) share: /mu, '  For all $1: ').replace(/^ {2}All (\d+) are the same call:/mu, '  All $1 are the same:');
     const plainTitle = recipeTitle === undefined && context.raw_op !== undefined && rawName !== undefined
       ? `Approve: ${opName ?? rawName}${scope}${tierTitleWords(context.risk_tier)}` : title;
     return {
@@ -1558,17 +1615,34 @@ export const buildPreflightAsk = (args: {
       text: who === undefined
         // No name to say it by: the sentence it has, without its technical line.
         ? `${opening}\n${plainHeldLine(clause, count > 1)}${plainRest}${items}${plainAnswers}`
+        // D-409 ruling 9 — its AI is named beside the values it wrote, in the first line: a channel that trims a
+        // long message cuts its middle, and the line goes only with the message.
         : `${who}${times}${onConnection}`
-          + (cover !== undefined ? `. One yes covers them all.${items.replace(/^\n\n/u, '\n')}`
-            : items === '' ? '.' : `:${items.replace(/^\n\n/u, '\n')}`)
-          + `\n\n${plainHeldLine(clause, count > 1)}${plainRest}${plainAnswers}`,
+          + (cover !== undefined
+            ? `. One yes covers them all.${aiWrites ? ` ${TRIGGER_PREAPPROVAL_AI_NOTE}` : ''}${items.replace(/^\n\n/u, '\n')}`
+            : items === ''
+              ? `.${aiWrites ? ` ${TRIGGER_PREAPPROVAL_AI_NOTE}` : ''}`
+              : `${aiWrites ? `. ${TRIGGER_PREAPPROVAL_AI_NOTE.replace(/\.$/u, '')}` : ''}:${items.replace(/^\n\n/u, '\n')}`)
+          + `\n\n${plainHeldLine(clause, count > 1)}${startedByLine}${plainRestAfter}${plainAnswers}`,
     };
   })();
+  // D-409 ruling 9 — the AI's text takes what is left of a Telegram message once everything else is said (the title,
+  // a reminder's link line and the answers among it), so the whole message fits and its transport cuts nothing.
+  let plain = plainFor(itemsBlock);
+  const longestAiText = heldAiTextLength(count === 1 ? checkpoint.preflight_context?.held_details : undefined);
+  const over = plain.title.length + 2 + plain.text.length - (ASK_MESSAGE_TEXT_BUDGET - MESSAGE_LINK_RESERVE);
+  if (over > 0 && longestAiText > HELD_DETAIL_VALUE_CLIP) {
+    const shownNow = longestAiText <= AI_TEXT_IN_MESSAGE_MAX
+      ? longestAiText
+      : AI_TEXT_IN_MESSAGE_MAX + AI_TEXT_REST.length;
+    itemsBlock = itemsBlockAt(shownNow - over - AI_TEXT_REST.length);
+    plain = plainFor(itemsBlock);
+  }
   const message: NotificationMessage = {
     title,
     text:
-      `${opening}\n${held}${technicalLine}${startedByLine}${browserBlock}${egressBoundLine}${reasonLine}`
-      + `${resourceBlock}${clampWarning}${itemsBlock}${changeBlock}${grantBlock}${passBlock}${triggerBlock}${kindBlock}\n\n${question}`,
+      `${opening}\n${held}${technicalLine}${startedByLine}${aiLine}${browserBlock}${egressBoundLine}${reasonLine}`
+      + `${resourceBlock}${clampWarning}${itemsBlock}${changeBlock}${chainBlock}${grantBlock}${passBlock}${triggerBlock}${kindBlock}\n\n${question}`,
     plain,
   };
   // D-177 §N.15.9 — a gathered approval's answer goes to each member's own handler, in turn; the
@@ -1600,6 +1674,7 @@ export const buildPreflightAsk = (args: {
         ? { owner_override_offer: overrideOffer }
         : {}),
       ...(triggerOffer !== undefined ? { trigger_preapproval_decision_version: 1 } : {}),
+      ...(chainOffer !== undefined ? { chain_rule_decision_version: 1 } : {}),
       ...(browserPass !== undefined ? { browser_pass_decision_version: 1 } : {}),
       ...(kindOffer !== undefined ? { kind_grant_decision_version: 1 } : {}),
       ...(context.authorization_provenance !== undefined
@@ -1621,6 +1696,7 @@ export const buildPreflightAsk = (args: {
   };
   const options: readonly AskOption[] =
     overrideOffer === undefined && browserPass === undefined && triggerOffer === undefined && kindOffer === undefined
+      && chainOffer === undefined
       ? sessionGrant !== undefined
         ? PREFLIGHT_ASK_OPTIONS_WITH_SESSION
         : PREFLIGHT_ASK_OPTIONS
@@ -1630,6 +1706,8 @@ export const buildPreflightAsk = (args: {
           ...(browserPass !== undefined
             ? browserPassOptions(browserPass.host, { request: browserPassOffersRequest(browserPass),
               job: browserPassOffersJob(browserPass) }) : []),
+          // D-409 ruling 16 — the limited "always" before the forever one, as their terms read above them.
+          ...(chainOffer !== undefined ? [chainRuleAskOption()] : []),
           ...(triggerOffer !== undefined ? [triggerPreapprovalOfferOption(triggerOffer)] : []),
           ...(kindOffer !== undefined ? [kindGrantOption()] : []),
           ...(overrideOffer !== undefined ? [overrideAskOption(overrideOffer)] : []),
@@ -1939,7 +2017,8 @@ export const createPreflightAnswerHandler = (deps: {
     }
     if (answer.prepared !== undefined && !preparedDenial) {
       const prepared = readPreparedPreflightEdits(answer.prepared, checkpointId);
-      if (!['approve', 'allow_session', TRIGGER_PREAPPROVAL_OPTION_ID, KIND_GRANT_OPTION_ID].includes(effectiveAnswer.option)
+      if (!['approve', 'allow_session', TRIGGER_PREAPPROVAL_OPTION_ID, KIND_GRANT_OPTION_ID, CHAIN_RULE_OPTION_ID]
+        .includes(effectiveAnswer.option)
         && !isBrowserPassOptionId(effectiveAnswer.option)) {
         throw new Error('gateway.preflight on_answer: prepared edits require an approval');
       }
@@ -1972,6 +2051,7 @@ export const createPreflightAnswerHandler = (deps: {
       || isBrowserPassOptionId(effectiveAnswer.option)
       || effectiveAnswer.option === TRIGGER_PREAPPROVAL_OPTION_ID
       || effectiveAnswer.option === KIND_GRANT_OPTION_ID
+      || effectiveAnswer.option === CHAIN_RULE_OPTION_ID
     ) {
       // D-177 P3 — `allow_session` is approve PLUS a mint instruction: the
       // resume context carries the bounds the ask offered (read back off the
@@ -2006,6 +2086,10 @@ export const createPreflightAnswerHandler = (deps: {
       // approve, as a trigger's does.
       const kindGrant = effectiveAnswer.option === KIND_GRANT_OPTION_ID
         && readKindGrantOffer(checkpoint.preflight_context?.kind_grant) !== undefined;
+      // D-409 ruling 16 — "Always allow (30 days / 100 uses)" is approve PLUS the rule the hold offered, which the
+      // resumer makes from the checkpoint. An offer that no longer reads degrades to a plain approve.
+      const chainRule = effectiveAnswer.option === CHAIN_RULE_OPTION_ID
+        && readChainRuleAskOffer(checkpoint.preflight_context?.chain_rule_offer) !== undefined;
       await deps.resumer.resumeRun(checkpoint, {
         ...context,
         approved_at: effectiveAnswer.answered_at,
@@ -2021,6 +2105,9 @@ export const createPreflightAnswerHandler = (deps: {
         ...(kindGrant ? { kind_grant_answer: true as const } : {}),
         ...(kindGrant && payload.kind_grant_decision_version === 1
           ? { kind_grant_decision_version: 1 as const } : {}),
+        ...(chainRule ? { chain_rule_answer: true as const } : {}),
+        ...(chainRule && payload.chain_rule_decision_version === 1
+          ? { chain_rule_decision_version: 1 as const } : {}),
       });
     } else {
       // Any other answer is treated as deny. The closed option lists
@@ -2078,7 +2165,8 @@ export const createGatheredPreflightAnswerHandler = (
       : [];
     let failed: unknown;
     for (const [index, member] of members.entries()) {
-      const standing = answer.option === KIND_GRANT_OPTION_ID || answer.option === TRIGGER_PREAPPROVAL_OPTION_ID;
+      const standing = answer.option === KIND_GRANT_OPTION_ID || answer.option === TRIGGER_PREAPPROVAL_OPTION_ID
+        || answer.option === CHAIN_RULE_OPTION_ID;
       const option = standing && index > 0 ? PREFLIGHT_ASK_OPTIONS[0].id : answer.option;
       try {
         await answerOne(member, { ...answer, option });

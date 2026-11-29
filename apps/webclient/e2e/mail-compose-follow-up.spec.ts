@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailOptions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installMailFollowUpFixture } from './helpers/mail-follow-up-fixture.js';
 
@@ -23,6 +24,7 @@ const write = async (page: Page) => {
   await editor(page).locator('[data-form-array-item="to"]').first().fill('alex@example.test');
   await editor(page).locator('[data-form-field="subject"]').fill('Composer renewal');
   await editor(page).getByRole('textbox', { name: 'Body', exact: true }).fill('Please confirm the revised renewal terms.');
+  await openMailOptions(editor(page));
   await choice(page).check(); await editor(page).getByRole('combobox', { name: 'Reply check interval', exact: true }).selectOption('3600000');
 };
 const openPending = async (page: Page, dismissToast = true) => {
@@ -37,6 +39,7 @@ test('opens the composer while optional capabilities are pending and preserves t
   try {
     await page.getByRole('button', { name: 'New mail', exact: true }).click(); await expect(editor(page)).toBeVisible();
     const body = editor(page).getByRole('textbox', { name: 'Body', exact: true });
+    await openMailOptions(editor(page));
     await body.fill('Keep my unfinished message.'); await expect(choice(page)).toHaveCount(0);
     f.releaseComposeCapability(); await expect(choice(page)).toBeVisible();
     await expect(body).toHaveValue('Keep my unfinished message.'); await expect(body).toBeFocused();

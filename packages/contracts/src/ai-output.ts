@@ -99,6 +99,8 @@ export interface AIOutput {
   /** Follow this work source plan. Host-owned rendering validates source
    * references, quotes, bounds and permission declarations after restoration. */
   readonly mail_work_plan?: unknown;
+  /** Linked email Chat only. Untrusted locator for the draft in `response`. */
+  readonly mail_reply_draft?: unknown;
   readonly nothing_outstanding?: boolean;
 }
 

@@ -121,11 +121,11 @@ describe('D-341 slice B1b — an armed auto-run names its timer by its dish', ()
       .toEqual({ trigger, recipe_id: 'r', recipe_sha256: 'a'.repeat(64), op: 'a.b' });
     expect(triggerPreapprovalOption('auto_run').label).toBe('Always allow for this auto-run');
     expect(describeTriggerPreapproval(row({ trigger, door_contract_id: undefined }), 'Watch pipeline', ['Add a task']))
-      .toBe('Watch pipeline, when it runs on its own, may do this without asking: add a task. Once a run, until you end it.');
+      .toBe('Watch pipeline, when it runs on its own, may do this without asking: add a task. Once a run, until you turn it off.');
     expect(describeTriggerPreapprovalOffer({ trigger, recipe_id: 'r', recipe_sha256: 'a'.repeat(64), op: 'a.b' }, '"Watch pipeline"'))
       // D-402 ruling 10 — every write of the recipe's version.
       .toBe('“Always allow for this auto-run” stops asking about what "Watch pipeline" writes when it runs on its own,'
-        + ' until you end it on the auto-run\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask. A change to the recipe asks you again.');
+        + ' until you turn it off on the auto-run\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask. A change to the recipe asks you again.');
     expect(triggerPreapprovalCovers(row({ trigger, door_contract_id: undefined }),
       { ...call, trigger, door_contract_id: undefined })).toBe(true);
     // Another dish's timer is another trigger.
@@ -184,10 +184,10 @@ describe('D-341 slice B4 — a reception form names its endpoint and its door', 
     expect(triggerPreapprovalOption('reception').label).toBe('Always allow for this form');
     expect(describeTriggerPreapproval(row({ trigger }), 'Book a table', ['Save a booking'], ['triage']))
       .toBe('Book a table, when its form runs it, may do this without asking: save a booking. Its AI decides what it'
-        + ' writes. Once a run, until you end it.');
+        + ' writes. Once a run, until you turn it off.');
     expect(describeTriggerPreapprovalOffer({ trigger, door_contract_id: 'door-r1', recipe_id: 'r', recipe_sha256: 'a'.repeat(64),
       op: 'a.b' }, '"Book a table"')).toBe('“Always allow for this form” stops asking about what "Book a table" writes when'
-      + ' its form runs it, until you end it on the form\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask. A change to the recipe asks'
+      + ' its form runs it, until you turn it off on the form\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask. A change to the recipe asks'
       + ' you again.');
   });
 });
@@ -275,18 +275,18 @@ describe('D-341 slice B1 — its words and its commit', () => {
     expect(describeTriggerPreapproval(row({ uses: 2 }), 'Receive Apple Health readings',
       ['Save up to 100 daily readings in one transaction, all or none'])).toBe(
       'Receive Apple Health readings, when its webhook runs it, may do this without asking: save up to 100 daily'
-      + ' readings in one transaction, all or none. Once a run, until you end it.');
+      + ' readings in one transaction, all or none. Once a run, until you turn it off.');
     // With no labels, the op ids, left as they are; several writes, each named; a recipe that asks an AI says so.
     expect(describeTriggerPreapproval(row({ trigger: { kind: 'schedule', schedule_id: 's' }, writes: ['a.b', 'c.d'],
       max_per_run: 5 }), 'R', undefined, ['summarize']))
       .toBe('R, when its schedule runs it, may do these without asking: a.b; c.d. Its AI decides what it writes.'
-        + ' Up to 5 times a run, until you end it.');
+        + ' Up to 5 times a run, until you turn it off.');
   });
 
   it('its terms, where the owner sees one: how often a run, how often used, and that it lasts', () => {
-    expect(triggerPreapprovalTerms({ max_per_run: 1, uses: 0 })).toBe('Once a run · not used yet · until you end it');
-    expect(triggerPreapprovalTerms({ max_per_run: 1, uses: 1 })).toBe('Once a run · used once · until you end it');
-    expect(triggerPreapprovalTerms({ max_per_run: 3, uses: 41 })).toBe('Up to 3 times a run · used 41 times · until you end it');
+    expect(triggerPreapprovalTerms({ max_per_run: 1, uses: 0 })).toBe('Once a run · not used yet · until you turn it off');
+    expect(triggerPreapprovalTerms({ max_per_run: 1, uses: 1 })).toBe('Once a run · used once · until you turn it off');
+    expect(triggerPreapprovalTerms({ max_per_run: 3, uses: 41 })).toBe('Up to 3 times a run · used 41 times · until you turn it off');
   });
 
   it('a commit may name the pre-approval that let it through, by a non-empty id', () => {
@@ -342,11 +342,11 @@ describe('D-341 slice B2 — what an ask offers to grant', () => {
   it('says what the answer lets happen, that it lasts until the owner ends it and where, and when its AI decides', () => {
     expect(describeTriggerPreapprovalOffer(offer as never, '"Receive Apple Health readings"')).toBe(
       '“Always allow for this webhook” stops asking about what "Receive Apple Health readings" writes when its'
-      + ' webhook runs it, until you end it on the webhook\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask. A change to the recipe'
+      + ' webhook runs it, until you turn it off on the webhook\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask. A change to the recipe'
       + ' asks you again.');
     expect(describeTriggerPreapprovalOffer({ ...offer, trigger: { kind: 'event_trigger', trigger_id: 't' }, asks_ai: true } as never,
       '"Sort new mail"')).toBe('“Always allow for this trigger” stops asking about what "Sort new mail" writes when its'
-      + ' trigger runs it, until you end it on the trigger\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask. Its AI decides what it'
+      + ' trigger runs it, until you turn it off on the trigger\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask. Its AI decides what it'
       + ' writes. A change to the recipe asks you again.');
   });
 });
@@ -423,10 +423,10 @@ describe('D-341 slice B3 — a scheduled prompt names its schedule and the versi
     expect(triggerPreapprovalOption('prompt_schedule').label).toBe('Always allow for this scheduled prompt');
     expect(describeTriggerPreapproval(row({ trigger, door_contract_id: undefined, writes: ['work.create:task'] }), 'Morning bills',
       ['Add a task'], ['prompt'])).toBe('Morning bills, when it runs on its schedule, may do this without asking: add a task. Its AI'
-      + ' decides what it writes. Once a run, until you end it.');
+      + ' decides what it writes. Once a run, until you turn it off.');
     const offer = { trigger, recipe_id: 'ps_1', recipe_sha256: V1, op: 'work.create:task' };
     expect(describeTriggerPreapprovalOffer({ ...offer, asks_ai: true }, 'it')).toBe('“Always allow for this scheduled prompt” stops asking'
-      + ' about this write when it runs on its schedule, once a run, until you end it on the scheduled prompt\'s page or under'
+      + ' about this write when it runs on its schedule, once a run, until you turn it off on the scheduled prompt\'s page or under'
       + ' Contracts. Its AI decides what it writes. A change to its prompt asks you again.');
     expect(readTriggerPreapprovalOffer(JSON.parse(JSON.stringify(offer)))).toEqual(offer);
     expect(readTriggerPreapprovalTrigger(trigger)).toEqual(trigger);

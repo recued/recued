@@ -16,6 +16,8 @@ import {
   RUN_MODAL_RESULT_ATTR,
 } from './render.js';
 
+const PAIRED_RUN_FIELDS = '.run-modal-fields:has(> .run-modal-compact-field + .run-modal-compact-field)';
+
 export const RUN_MODAL_STYLES = `
 [${RUN_MODAL_OVERLAY_ATTR}] {
   position: fixed;
@@ -454,6 +456,52 @@ export const RUN_MODAL_STYLES = `
 .run-modal-panel .var-file-refs-btn {
   width: 36px;
   height: 36px;
+}
+@media (min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine) {
+  .run-modal-panel:has(.run-modal-fields > .run-modal-compact-field + .run-modal-compact-field) {
+    width: min(920px, 100%);
+  }
+  ${PAIRED_RUN_FIELDS} {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 16px;
+  }
+  ${PAIRED_RUN_FIELDS} > * {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  ${PAIRED_RUN_FIELDS} > .run-modal-compact-field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-column: auto;
+  }
+  ${PAIRED_RUN_FIELDS} .run-modal-compact-field > .var-row {
+    display: flex;
+    flex-direction: column;
+  }
+  /* Align paired controls even when one label or help line wraps. */
+  ${PAIRED_RUN_FIELDS} .run-modal-compact-field > .var-row > :is(input, select) {
+    height: 44px;
+    flex: none;
+    margin-top: auto;
+  }
+  ${PAIRED_RUN_FIELDS} .run-modal-compact-field > .var-row > :is(input, select),
+  ${PAIRED_RUN_FIELDS} .var-row > textarea {
+    box-sizing: border-box;
+    width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 9px;
+    background: var(--surface);
+    color: var(--fg);
+    font: inherit;
+  }
+  ${PAIRED_RUN_FIELDS} .run-modal-compact-field > .var-row > :is(input, select):focus {
+    border-color: var(--accent);
+  }
+  ${PAIRED_RUN_FIELDS} .var-row > textarea {
+    height: 140px;
+    resize: vertical;
+  }
 }
 @media (max-width: 520px) {
   .run-modal-header {

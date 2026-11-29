@@ -1,7 +1,7 @@
 import { mountTimezonePicker, TIMEZONE_PICKER_STYLES, type TimezonePicker } from '../timezone-picker.js';
 import type { ChatTurnAcceptance, PromptSchedule, PromptScheduleInput, PromptScheduleRunOutcome,
   PromptScheduleRunRequest, PromptScheduleTarget, PromptScheduleUpdate, PromptScheduleTiming, PromptSchedulePreview } from '@recued/contracts';
-import { isChatModelSourceId, zonedWallClockToEpochMs, type ChatModelSourceId } from '@recued/contracts';
+import { isChatModelSourceId, SCHEDULE_REPEAT_CHOICES, zonedWallClockToEpochMs, type ChatModelSourceId } from '@recued/contracts';
 import { stampZone, renderActionLabel, type IconName } from '@recued/ui-shared';
 import { reminderWallClockValue } from '../data/reminders-surface.js';
 import { renderSearchHighlights } from '../data/search-excerpt.js';
@@ -134,12 +134,14 @@ export const mountPromptSchedulesPanel = (options: {
       [data-prompt-schedules] .prompt-run-history li p{font-size:12px;color:var(--fg-muted,#606873);margin:4px 0}
       [data-prompt-schedules] .prompt-run-history a{display:inline-flex;align-items:center;min-height:36px}
       [data-prompt-schedules] form{box-sizing:border-box;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 20px;max-width:760px;margin:16px 0 0}
+      [data-prompt-schedules] :is(.prompt-schedule-fields,.prompt-schedule-timing-review,.prompt-schedule-timing-fields,.prompt-schedule-footer){display:contents}
       [data-prompt-schedules] .prompt-edit-review{grid-column:1/-1;min-width:0}
       [data-prompt-schedules] .prompt-edit-comparison fieldset{border:1px solid var(--border);border-radius:8px;padding:12px;margin:12px 0;min-width:0}
       [data-prompt-schedules] .prompt-edit-values{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
       [data-prompt-schedules] .prompt-edit-values p{max-height:12rem;overflow:auto}
       @media(max-width:600px){[data-prompt-schedules] .prompt-edit-values{grid-template-columns:minmax(0,1fr)}}
-      [data-prompt-schedules] form>p,[data-prompt-schedules] form>[data-prompt-schedule-actions],[data-prompt-schedules] .prompt-schedule-field-wide{grid-column:1/-1}
+      [data-prompt-schedules] :is(.prompt-schedule-fields,.prompt-schedule-timing-review,.prompt-schedule-timing-fields,.prompt-schedule-footer)>p{grid-column:1/-1;margin:0}
+      [data-prompt-schedules] .prompt-schedule-footer>[data-prompt-schedule-actions],[data-prompt-schedules] .prompt-schedule-field-wide{grid-column:1/-1}
       [data-prompt-schedules] label{display:grid;align-content:start;gap:7px;min-width:0;font-size:12px;font-weight:600}
       [data-prompt-schedules] label.prompt-schedule-check{display:flex;align-items:center;gap:8px;justify-content:flex-start}
       [data-prompt-schedules] label.prompt-schedule-check input{width:auto;min-height:0;padding:0;margin:0;flex:none}
@@ -149,7 +151,6 @@ export const mountPromptSchedulesPanel = (options: {
       [data-prompt-schedules] .prompt-schedule-days label{min-height:44px;cursor:pointer}
       [data-prompt-schedules] input,[data-prompt-schedules] textarea,[data-prompt-schedules] select{font:inherit;font-size:14px;font-weight:400;color:inherit;background:var(--surface,#fff);border:1px solid var(--border,#dfe3e8);border-radius:8px;padding:10px 12px;box-sizing:border-box;width:100%;min-width:0;min-height:42px}
       [data-prompt-schedules] textarea{min-height:112px;resize:vertical;line-height:1.6}
-      [data-prompt-schedules] form>p{margin:0}
       [data-prompt-schedules] [role=alert]:empty{display:none}
       [data-prompt-schedules] [role=alert]:not(:empty){color:var(--danger,#b42318)}
       [data-prompt-schedules] button{font:inherit;font-size:12px;font-weight:600;color:inherit;background:var(--surface,#fff);border:1px solid var(--border,#dfe3e8);border-radius:7px;padding:7px 11px;min-height:36px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
@@ -176,7 +177,7 @@ export const mountPromptSchedulesPanel = (options: {
   const heading = doc.createElement(options.compact ? 'summary' : 'h2'); heading.textContent = 'Scheduled prompts';
   const toolbar = doc.createElement('div'); toolbar.className = 'prompt-schedule-toolbar';
   if (options.compact) shell.append(heading); else { toolbar.append(heading); shell.append(toolbar); }
-  const content = doc.createElement('div'); shell.append(content); host.append(shell);
+  const content = doc.createElement('div'); content.className = 'prompt-schedule-content'; shell.append(content); host.append(shell);
   let session: string | undefined, initialized = false, disposed = false, busy = false, seq = 0;
   let scopeVersion = 0;
   let confirming: { id: string; revision: number } | null = null;
@@ -213,7 +214,7 @@ export const mountPromptSchedulesPanel = (options: {
     if (kept !== undefined) return kept.host;
     const section = doc.createElement('details');
     (preapprovalSupport ??= createTriggerPreapprovalSupport((args) => callers.choices(args)))
-      .show(section, { kind: 'prompt_schedule', schedule_id });
+      .show(section, { kind: 'prompt_schedule', schedule_id }, { openWhenOn: true });
     section.dataset.promptSchedulePreapprovals = schedule_id;
     section.append(node('summary', 'What it may do without asking'));
     const item: { host: HTMLDetailsElement; panel: TriggerPreapprovalPanelMount | null } = { host: section, panel: null };
@@ -500,51 +501,54 @@ export const mountPromptSchedulesPanel = (options: {
     if (options.compact) (shell as HTMLDetailsElement).open = true;
     if (!options.compact) { heading.textContent = row ? 'Edit scheduled prompt' : copy ? 'Duplicate scheduled prompt' : options.hideCreate ? 'Prompt details' : 'New scheduled prompt'; toolbar.replaceChildren(heading); }
     const form = doc.createElement('form'); const creation_id = restored?.values.creationId ?? crypto.randomUUID();
+    const fields = doc.createElement('div'); fields.className = 'prompt-schedule-fields'; form.append(fields);
     if (options.recovery) {
-      const status = node('p', ''); status.dataset.promptDraftStatus = ''; status.setAttribute('role', 'status'); form.append(status);
+      const status = node('p', ''); status.dataset.promptDraftStatus = ''; status.setAttribute('role', 'status'); fields.append(status);
     }
-    const field = (label: string, el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement) => {
+    const field = (label: string, el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, parent = fields) => {
       const l = doc.createElement('label'), caption = node('span', label); caption.id = `schedule-field-${crypto.randomUUID()}`;
-      el.setAttribute('aria-labelledby', caption.id); l.append(caption, el); form.append(l); return el;
+      el.setAttribute('aria-labelledby', caption.id); l.append(caption, el); parent.append(l); return el;
     };
     const title = doc.createElement('input'); title.value = restored?.values.title ?? (copy ? copy.title.slice(0, 153).replace(/[\uD800-\uDBFF]$/, '') + ' (copy)' : preset?.title ?? ''); title.placeholder = 'e.g. Morning inbox briefing'; title.maxLength = 160; title.required = true; field('Title', title).parentElement!.className = 'prompt-schedule-field-wide';
     const prompt = doc.createElement('textarea'); prompt.value = restored?.values.prompt ?? preset?.prompt ?? ''; prompt.placeholder = 'Describe what you want Recued to do, including the accounts or projects to use.'; prompt.maxLength = 32000; prompt.required = true; field('Request to run', prompt).parentElement!.className = 'prompt-schedule-field-wide';
-    if (copy) { const note = node('p', copy.mode === 'one_shot' ? 'Review this copy and choose a new date and time before creating its schedule.' : 'Review this copy before creating its schedule.'); note.className = 'prompt-schedule-note'; form.append(note); }
-    const help = node('p', 'Each schedule uses its own conversation and your current tool permissions. Actions that need your approval will still ask.'); help.className = 'prompt-schedule-note'; form.append(help);
-    if (row?.mode === 'recurring') form.append(node('p', 'Changing the timing or timezone clears any skipped run.'));
+    if (copy) { const note = node('p', copy.mode === 'one_shot' ? 'Review this copy and choose a new date and time before creating its schedule.' : 'Review this copy before creating its schedule.'); note.className = 'prompt-schedule-note'; fields.append(note); }
+    const help = node('p', 'Each schedule uses its own conversation and your current tool permissions. Actions that need your approval will still ask.'); help.className = 'prompt-schedule-note'; fields.append(help);
+    if (row?.mode === 'recurring') fields.append(node('p', 'Changing the timing or timezone clears any skipped run.'));
+    const timingReview = doc.createElement('div'); timingReview.className = 'prompt-schedule-timing-review'; fields.append(timingReview);
+    const timingFields = doc.createElement('div'); timingFields.className = 'prompt-schedule-timing-fields'; timingReview.append(timingFields);
     const mode = doc.createElement('select');
     for (const [value, label] of [['one_shot', 'Once'], ['recurring', 'Recurring']]) { const option = node('option', label!); option.value = value!; mode.append(option); }
-    mode.value = restored?.values.mode ?? preset?.mode ?? 'one_shot'; mode.disabled = !!row; field('Run', mode);
+    mode.value = restored?.values.mode ?? preset?.mode ?? 'one_shot'; mode.disabled = !!row; field('Run', mode, timingFields);
     const oneOffZone = restored?.values.oneOffZone ?? (preset?.mode === 'one_shot' ? preset.time_zone : zone);
     const initialTime = reminderWallClockValue(row?.run_at ?? Date.now() + 3600000, oneOffZone);
-    const time = doc.createElement('input'); time.type = 'datetime-local'; time.value = restored?.values.time ?? (copy ? '' : initialTime); field(`Date and time (${oneOffZone})`, time);
+    const time = doc.createElement('input'); time.type = 'datetime-local'; time.value = restored?.values.time ?? (copy ? '' : initialTime); field(`Date and time (${oneOffZone})`, time, timingFields);
     let chosenTime = time.value, chosenAt = restored ? restored.values.chosenAt : copy ? null : row?.mode === 'one_shot' ? row.run_at! : zonedWallClockToEpochMs(time.value, oneOffZone);
     const timing = readPromptRepeat(preset?.cron_expression ?? '0 9 * * *');
     const frequency = doc.createElement('select');
-    for (const [value, label] of [['daily', 'Every day'], ['weekdays', 'Every weekday'], ['weekly', 'Every week'], ['selected_days', 'Selected weekdays'], ['monthly', 'Every month'], ['custom', 'Custom schedule']]) {
-      const option = node('option', label!); option.value = value!; frequency.append(option);
+    for (const [value, label] of SCHEDULE_REPEAT_CHOICES) {
+      const option = node('option', label); option.value = value; frequency.append(option);
     }
-    frequency.value = restored?.values.frequency ?? timing.frequency; field('Repeat', frequency);
-    const clock = doc.createElement('input'); clock.type = 'time'; clock.value = restored?.values.clock ?? timing.clock; field('Time', clock);
+    frequency.value = restored?.values.frequency ?? timing.frequency; field('Repeat', frequency, timingFields);
+    const clock = doc.createElement('input'); clock.type = 'time'; clock.value = restored?.values.clock ?? timing.clock; field('Time', clock, timingFields);
     const weekday = doc.createElement('select');
     PROMPT_WEEKDAY_NAMES.forEach((day, i) => {
       const option = node('option', day); option.value = String(i); weekday.append(option);
     });
-    weekday.value = restored?.values.weekday ?? timing.weekday; field('Day of week', weekday);
+    weekday.value = restored?.values.weekday ?? timing.weekday; field('Day of week', weekday, timingFields);
     const days = doc.createElement('fieldset'); days.className = 'prompt-schedule-days'; days.append(node('legend', 'Days of week'));
-    const dayChoices = doc.createElement('div'); days.append(dayChoices); form.append(days);
+    const dayChoices = doc.createElement('div'); days.append(dayChoices); timingFields.append(days);
     const selected = restored?.values.selectedWeekdays ?? (restored ? [restored.values.weekday] : timing.selectedWeekdays);
     const dayInputs = [1, 2, 3, 4, 5, 6, 0].map(day => {
       const label = doc.createElement('label'); label.className = 'prompt-schedule-check'; const input = doc.createElement('input'); input.type = 'checkbox'; input.value = String(day); input.checked = selected.includes(input.value);
       label.append(input, node('span', PROMPT_WEEKDAY_NAMES[day]!)); dayChoices.append(label); return input;
     });
     const monthDay = doc.createElement('input'); monthDay.type = 'number'; monthDay.min = '1'; monthDay.max = '31'; monthDay.step = '1';
-    monthDay.value = restored?.values.monthDay ?? timing.monthDay; field('Day of month', monthDay);
+    monthDay.value = restored?.values.monthDay ?? timing.monthDay; field('Day of month', monthDay, timingFields);
     const monthHelp = node('p', 'For days 29–31, months without that date are skipped.'); monthHelp.className = 'prompt-schedule-note';
-    monthHelp.id = `schedule-month-help-${crypto.randomUUID()}`; monthDay.setAttribute('aria-describedby', monthHelp.id); form.append(monthHelp);
-    const cron = doc.createElement('input'); cron.value = restored?.values.cron ?? preset?.cron_expression ?? '0 9 * * *'; field('Custom schedule (cron)', cron);
-    const cronHelp = node('p', 'Use five cron fields, with at least five minutes between occurrences.'); form.append(cronHelp);
-    const timezone = doc.createElement('input'); timezone.value = restored?.values.timezone ?? preset?.time_zone ?? zone; field('Recurring timezone', timezone);
+    monthHelp.id = `schedule-month-help-${crypto.randomUUID()}`; monthDay.setAttribute('aria-describedby', monthHelp.id); timingFields.append(monthHelp);
+    const cron = doc.createElement('input'); cron.value = restored?.values.cron ?? preset?.cron_expression ?? '0 9 * * *'; field('Custom schedule (cron)', cron, timingFields);
+    const cronHelp = node('p', 'Use five cron fields, with at least five minutes between occurrences.'); timingFields.append(cronHelp);
+    const timezone = doc.createElement('input'); timezone.value = restored?.values.timezone ?? preset?.time_zone ?? zone; field('Recurring timezone', timezone, timingFields);
     editorZonePicker = mountTimezonePicker({ document: doc, host: timezone.parentElement!, input: timezone, label: 'Recurring timezone', retained: [preset?.time_zone ?? zone] });
     // D-338 slice 2 — offered once the server says it can notify: a schedule it sent names the
     // field, or the timing preview says so. A server before it refuses the field in a save.
@@ -555,8 +559,8 @@ export const mountPromptSchedulesPanel = (options: {
     notifyLabel.append(notify, node('span', 'Notify me when it’s done'));
     const notifyHelp = node('p', 'Sends its answer to your notification channels, such as Telegram or email, each time a run finishes.');
     notifyHelp.className = 'prompt-schedule-note';
-    form.append(notifyLabel, notifyHelp);
-    const capabilityNote = node('p', ''); capabilityNote.setAttribute('role', 'status'); form.append(capabilityNote);
+    timingReview.append(notifyLabel, notifyHelp);
+    const capabilityNote = node('p', ''); capabilityNote.setAttribute('role', 'status'); timingReview.append(capabilityNote);
     const showCapabilities = () => { capabilityNote.textContent = !notifyNamed && notify.checked
       ? 'This server has not confirmed support for your saved notification choice. Turn it off to use the server default, or keep this draft.'
       : !modelNamed && model.value ? 'This server has not confirmed support for your saved model choice. Choose Chat default, or keep this draft.' : ''; };
@@ -568,7 +572,7 @@ export const mountPromptSchedulesPanel = (options: {
     const model = doc.createElement('select');
     for (const [value, label] of SCHEDULE_MODEL_CHOICES) { const option = node('option', label); option.value = value; model.append(option); }
     model.value = restored?.values.model ?? preset?.model_source_id ?? ''; model.dataset.promptScheduleModel = '';
-    field('Model', model);
+    field('Model', model, timingReview);
     const showModel = () => { model.parentElement!.hidden = !modelNamed && !model.value; };
     showModel(); showCapabilities();
     const readValues = (): PromptDraftValues => {
@@ -612,7 +616,7 @@ export const mountPromptSchedulesPanel = (options: {
       }
       return promptDraftTiming(readValues());
     };
-    const previewHost = doc.createElement('section'); form.append(previewHost);
+    const previewHost = doc.createElement('section'); timingReview.append(previewHost);
     const preview = mountPromptSchedulePreview({ host: previewHost, readTiming, paused: row?.enabled === false,
       ...(row?.mode === 'one_shot' && !row.enabled ? { inactiveOneOffAt: row.run_at! } : {}),
       calculate: async timing => {
@@ -627,8 +631,9 @@ export const mountPromptSchedulesPanel = (options: {
       field.addEventListener('input', () => preview.refresh()); field.addEventListener('change', () => preview.refresh());
     }
     preview.refresh();
-    const feedback = node('p', needsCheck ? row ? 'This update was interrupted. Check the saved settings before retrying.' : 'This save was interrupted. Check its original request before creating another schedule.' : ''); feedback.setAttribute('role', 'alert'); feedback.tabIndex = -1; form.append(feedback);
-    const editReviewHost = doc.createElement('div'); editReviewHost.className = 'prompt-edit-review'; if (row) form.append(editReviewHost);
+    const footer = doc.createElement('div'); footer.className = 'prompt-schedule-footer'; form.append(footer);
+    const feedback = node('p', needsCheck ? row ? 'This update was interrupted. Check the saved settings before retrying.' : 'This save was interrupted. Check its original request before creating another schedule.' : ''); feedback.setAttribute('role', 'alert'); feedback.tabIndex = -1; footer.append(feedback);
+    const editReviewHost = doc.createElement('div'); editReviewHost.className = 'prompt-edit-review'; if (row) footer.append(editReviewHost);
     const actions = doc.createElement('div'); actions.dataset.promptScheduleActions = '';
     const save = node('button', row ? 'Save changes' : 'Create schedule'); save.type = 'submit'; actions.append(save);
     const saveIcon = row ? 'save' : 'schedule';
@@ -644,7 +649,7 @@ export const mountPromptSchedulesPanel = (options: {
       if (busy || disposed) return;
       if (!checkpoint.discard()) { feedback.textContent = 'This recovery copy could not be discarded. Keep this form open and try again.'; cancel.focus(); return; }
       captureDraft = undefined; closePreview(); editing = false; void refresh(); render(copy ? `${copy.schedule_id}:duplicate` : undefined); if (!row && !copy) options.onCreateClosed?.();
-    }); form.append(actions);
+    }); footer.append(actions);
     const updateControls = () => {
       for (const control of form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input,textarea,select')) {
         if (!editReviewHost.contains(control)) control.disabled = busy || needsCheck;

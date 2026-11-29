@@ -50,6 +50,10 @@ export const situationWhenText = (item: Pick<SituationItem, 'when' | 'when_day'>
   return window ? eventWhenOnTurnClock({ start_at: window.from, end_at: window.to }, zone) : undefined;
 };
 
+/** How many of an item's people `who.contacts` names, as a `work.search` row names a note's related contacts:
+ * a meeting's note or event can name every attendee, and `who.value` names them all. */
+export const SITUATION_ITEM_CONTACTS_MAX = 5;
+
 /** An item as a model reads it, from the tool or from the chat's lookup.
  *
  * ⛔ `who` holds contact ids, and its privacy tag is `name` (`canonical-pii-schemas.ts`):
@@ -57,6 +61,11 @@ export const situationWhenText = (item: Pick<SituationItem, 'when' | 'when_day'>
  * as `pii.Person2` met her records as `pii.Person1`. Live, with `who: match`, it said they
  * were someone else's. The model reads each person's name instead, aliased as the same
  * name is everywhere; a person without one (`situationPersonName`) keeps the id.
+ * Each person with a name is in `who.contacts` too, by the id `contact.read` takes and that
+ * name (`SITUATION_ITEM_CONTACTS_MAX` of them), each id tagged as an id, never as a name.
+ * ⛔ Live (2026-11-27), given the name alone and asked "What is their email address?" about a
+ * picked note, the model searched contacts by the name and, beside a second contact of that
+ * name, asked which one; each right answer read the note with `work.read` first, for the id.
  * Given the turn's zone it says when the item happens (`situationWhenText`), and given the
  * Agenda's rule it marks an item the owner's notifications call only "a reminder in Yours". */
 export const situationItemForModel = (item: SituationItem, personName?: (id: string) => string | undefined, view: SituationModelView = {}): SituationItem => {
@@ -65,13 +74,19 @@ export const situationItemForModel = (item: SituationItem, personName?: (id: str
   // meets each. ⛔ Live (2026-11-04), told to call "a private reminder" only that and given no
   // sign of which item it was, the model named the owner's private occasion 7 times in 7.
   const { ref, kind, what, when, ...rest } = item;
+  const people = item.who.value && personName ? item.who.value.map(id => ({ id, name: personName(id) })) : undefined;
+  // Each named person once, in the order `who` names them.
+  const named = new Map<string, string>();
+  for (const { id, name } of people ?? []) if (name !== undefined && !named.has(id)) named.set(id, name);
+  const contacts = [...named].slice(0, SITUATION_ITEM_CONTACTS_MAX).map(([contact_id, name]) => ({ contact_id, name }));
   return { ref: refForModel(ref), kind, ...(view.isPrivate?.(item) ? { private: true as const } : {}),
     what: { ...what, evidence: what.evidence.map(refForModel) },
     when: { ...when, evidence: when.evidence.map(refForModel) },
     ...(when_text !== undefined ? { when_text } : {}),
     ...rest, evidence: item.evidence.map(refForModel),
     where: { ...item.where, evidence: item.where.evidence.map(refForModel) },
-    who: { ...item.who, ...(item.who.value && personName ? { value: item.who.value.map(id => personName(id) ?? id) } : {}),
+    who: { ...item.who, ...(people ? { value: people.map(({ id, name }) => name ?? id) } : {}),
+      ...(contacts.length ? { contacts } : {}),
       evidence: item.who.evidence.map(refForModel) },
   };
 };

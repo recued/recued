@@ -18,10 +18,12 @@ export const removalStopsWarning = (plan: Pick<PackRemovalPlan,'pack' | 'stops'>
   };
 };
 
-/** Stable local review/recovery intent inside the existing Delete strip. */
+/** Keeps the review and its recovery request together across panel renders. */
 export const createPackRemovalReview = (options: { document: Document;packSlug: string;
-  caller: PackRemovalCaller;changed(): void;confirm(): void }) => {
+  caller: PackRemovalCaller;changed(): void;confirm(): void;cancel(): void }) => {
   const doc = options.document,root = doc.createElement('section');root.setAttribute('data-pack-removal-review','');
+  root.setAttribute('role','region');
+  root.setAttribute('aria-label','Review pack removal');
   root.style.cssText = 'min-width:0;max-width:100%;overflow-wrap:anywhere;flex-basis:100%';
   let plan: PackRemovalPlan | undefined,pendingReview: PackRemovalReview | undefined,pendingApply: PackRemovalApply | undefined;
   let busy = false,applying = false,disposed = false,spent = false,ack = false,unknown = false,incomplete = false;
@@ -30,9 +32,42 @@ export const createPackRemovalReview = (options: { document: Document;packSlug: 
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K,text?: string): HTMLElementTagNameMap[K] => {
     const el = doc.createElement(tag);if (text !== undefined) el.textContent = text;return el;
   };
+  const impact = node('div');
+  impact.className = 'packs-removal-impact';
+  const disclosures = node('div');
+  const decision = node('div');
+  decision.className = 'packs-removal-decision';
+  const guidance = node('p');
+  guidance.className = 'packs-removal-guidance';
+  const actions = node('div');
+  actions.className = 'packs-removal-actions';
+  const cancel = node('button','Cancel');
+  cancel.type = 'button';
+  cancel.className = 'rx-btn rx-btn-secondary rx-btn-sm packs-removal-cancel';
+  cancel.setAttribute('data-recued-packs-row-delete-cancel',options.packSlug);
+  cancel.setAttribute('data-pack-removal-focus','cancel');
+  cancel.onclick = options.cancel;
+  decision.append(guidance,actions);
+  root.append(impact,decision);
+
   const canApply = () => !disposed && !busy && !applying && (!!pendingApply || !!plan && !spent && !plan.blockers.length
     && plan.expires_at > Date.now() && ack && (!plan.unknown_dependencies.length || unknown) && (!plan.prior_attempt_unconfirmed || incomplete));
-  const refreshConfirm = () => { const button = root.querySelector<HTMLButtonElement>('[data-recued-packs-row-delete-confirm]');if (button) button.disabled = !applying && !canApply(); };
+  const statusText = () => error || (applying ? 'Removing the reviewed pack…' : busy ? 'Loading removal impact…' : message);
+  const decisionGuidance = (canConfirm: boolean): string => {
+    if (applying || busy) return statusText();
+    if (pendingApply) return 'Recover the receipt for this removal request.';
+    if (plan === undefined) return error ? 'Retry loading the removal review to continue.' : statusText();
+    if (spent || plan.expires_at <= Date.now()) return 'Review the current installation again before confirming.';
+    if (plan.blockers.length) return plan.blockers[0]!.message;
+    return canConfirm ? '' : 'Complete the acknowledgements in the review to confirm.';
+  };
+  const refreshConfirm = (): void => {
+    const canConfirm = canApply();
+    const button = actions.querySelector<HTMLButtonElement>('[data-recued-packs-row-delete-confirm]');
+    if (button) button.disabled = !applying && !canConfirm;
+    guidance.textContent = decisionGuidance(canConfirm);
+    guidance.hidden = !guidance.textContent;
+  };
   // Every render here replaces these controls, and every panel render
   // re-attaches this section, so the focused control loses focus either way.
   // Each control has a key; one that is gone or disabled hands focus to the
@@ -51,59 +86,68 @@ export const createPackRemovalReview = (options: { document: Document;packSlug: 
   const check = (text: string,key: string,checked: boolean,set: (value: boolean) => void) => {
     const label = node('label');label.style.cssText = 'display:block;max-width:100%';const input = node('input');input.type = 'checkbox';input.checked = checked;
     input.setAttribute(key,'');input.setAttribute('data-pack-removal-focus',key);input.disabled = busy || applying;input.onchange = () => { set(input.checked);refreshConfirm(); };
-    label.append(input,doc.createTextNode(' '+text));root.append(label);
+    label.append(input,doc.createTextNode(' '+text));impact.append(label);
   };
   const list = (title: string,values: string[]) => {
-    if (!values.length) return;const details = node('details'),items = node('ul');details.append(node('summary',`${title} (${values.length})`));
-    for (const value of values) items.append(node('li',value));details.append(items);root.append(details);
+    if (!values.length) return;
+    const details = node('details'),items = node('ul');
+    const summary = node('summary',`${title} (${values.length})`);
+    summary.setAttribute('data-pack-removal-focus',title);
+    details.append(summary);
+    for (const value of values) items.append(node('li',value));details.append(items);impact.append(details);
   };
   const packName = (pack: PackRemovalPack) => `${pack.pack_slug}${pack.publisher ? ' · '+pack.publisher : ''}${pack.version !== undefined ? ' · v'+pack.version : ''}`;
   const render = () => {
-    if (disposed) return;const focus = focusKey();root.replaceChildren(node('h4','Review pack removal'));
-    const status = node('p',error || (applying ? 'Removing the reviewed pack…' : busy ? 'Loading removal impact…' : message));
-    status.setAttribute('data-pack-removal-status','');status.setAttribute('data-pack-removal-focus','status');status.setAttribute('role',error ? 'alert' : 'status');status.tabIndex = -1;root.append(status);
-    root.append(action(pendingReview ? 'Retry loading removal review' : 'Review current installation','review',() => { void reload(); }));
+    if (disposed) return;
+    const focus = focusKey();
+    impact.replaceChildren(node('h4','Review pack removal'));
+    const status = node('p',statusText());
+    status.setAttribute('data-pack-removal-status','');status.setAttribute('data-pack-removal-focus','status');status.setAttribute('role',error ? 'alert' : 'status');status.tabIndex = -1;impact.append(status);
+    impact.append(action(pendingReview ? 'Retry loading removal review' : 'Review current installation','review',() => { void reload(); }));
+    impact.append(disclosures);
     if (plan) {
-      root.append(node('p',`Remove ${packName(plan.pack)}. Review valid until ${new Date(plan.expires_at).toLocaleTimeString()}.`));
+      impact.append(node('p',`Remove ${packName(plan.pack)}. Review valid until ${new Date(plan.expires_at).toLocaleTimeString()}.`));
       if (plan.publisher_choices.length > 1) {
         const label = node('label','Installed publisher '),select = node('select');select.style.cssText = 'min-width:0;max-width:100%';select.setAttribute('data-pack-removal-publisher','');select.setAttribute('data-pack-removal-focus','publisher');select.disabled = busy || applying;
         const choose = node('option','Choose publisher');choose.value = '';select.append(choose);
         for (const value of plan.publisher_choices) { const option = node('option',value);option.value = value;select.append(option); }
-        select.value = publisher ?? '';select.onchange = () => { publisher = select.value || undefined;pendingReview = undefined;void reload(); };label.append(select);root.append(label);
+        select.value = publisher ?? '';select.onchange = () => { publisher = select.value || undefined;pendingReview = undefined;void reload(); };label.append(select);impact.append(label);
       }
-      for (const blocker of plan.blockers) { const el = node('p',blocker.message);el.setAttribute('role','alert');root.append(el); }
+      for (const blocker of plan.blockers) { const el = node('p',blocker.message);el.setAttribute('role','alert');impact.append(el); }
       // D-346 B — a pack other packs use can go, after this: what stops, and until when.
       const stopping = removalStopsWarning(plan);
       if (stopping !== null) {
-        const warning = node('p',stopping.lead);warning.setAttribute('role','note');warning.setAttribute('data-pack-removal-stops','');root.append(warning);
+        const warning = node('p',stopping.lead);warning.setAttribute('role','note');warning.setAttribute('data-pack-removal-stops','');impact.append(warning);
         const items = node('ul');items.setAttribute('data-pack-removal-stops-list','');
         for (const item of stopping.items) items.append(node('li',item));
-        root.append(items);
+        impact.append(items);
       }
       list(plan.stops ? 'Packs that list it as a dependency' : 'Dependent packs — remove these first',
         plan.dependants.map(pack => `${packName(pack)}${pack.direct ? ' · direct dependency' : ' · via '+pack.via.join(' → ')}`));
       list('Recipes whose stored installation will be removed',plan.recipes);
       list('Bundled recipes that remain available',plan.bundled_recipes_kept);
-      root.append(node('p',`Also removes ${plan.owned.schedules} schedules, ${plan.owned.automations} automations and saved settings for ${plan.owned.recipes_with_settings} recipes.`));
+      impact.append(node('p',`Also removes ${plan.owned.schedules} schedules, ${plan.owned.automations} automations and saved settings for ${plan.owned.recipes_with_settings} recipes.`));
       list('Dependency packs that stay installed',plan.dependencies_kept.map(packName));
       list('Shared ingredients that stay installed',plan.ingredients.shared);
       list('Ingredients removed with this pack',plan.ingredients.removed);
       list('Surviving recipes that become blocked',plan.runtime.would_disable);list('Surviving recipes with reduced runnability',plan.runtime.would_degrade);
-      if (plan.protection.roots.length) root.append(node('p',`Removal invalidates these protected update reviews: ${plan.protection.roots.join(', ')}.`));
-      if (plan.protection.release_history) root.append(node('p','This pack’s retained release history will be removed.'));
-      if (plan.records) root.append(node('p',`Records data for ${plan.records.publisher}/${plan.records.pack_slug} will be retained.`));
+      if (plan.protection.roots.length) impact.append(node('p',`Removal invalidates these protected update reviews: ${plan.protection.roots.join(', ')}.`));
+      if (plan.protection.release_history) impact.append(node('p','This pack’s retained release history will be removed.'));
+      if (plan.records) impact.append(node('p',`Records data for ${plan.records.publisher}/${plan.records.pack_slug} will be retained.`));
       list('Installed packs with unknown dependency metadata',plan.unknown_dependencies.map(packName));
       if (plan.unknown_dependencies.length) check('I understand the dependencies of these installs are unknown.','data-pack-removal-unknown',unknown,value => { unknown = value; });
       if (plan.prior_attempt_unconfirmed) {
-        root.append(node('p','An earlier removal attempt has no confirmed completion. Inspect the current installation before starting this fresh removal.'));
+        impact.append(node('p','An earlier removal attempt has no confirmed completion. Inspect the current installation before starting this fresh removal.'));
         check('I inspected the current installation after the unconfirmed attempt.','data-pack-removal-incomplete',incomplete,value => { incomplete = value; });
       }
       check('I reviewed this pack’s removal impact.','data-pack-removal-ack',ack,value => { ack = value; });
     }
     const confirm = action(pendingApply ? 'Recover removal receipt' : 'Confirm reviewed removal','confirm',options.confirm);confirm.className = 'rx-btn rx-btn-danger rx-btn-sm';
     confirm.setAttribute('data-recued-packs-row-delete-confirm',options.packSlug);
-    if (applying) { confirm.setAttribute('aria-disabled','true');confirm.setAttribute('aria-busy','true');confirm.disabled = false; }
-    else confirm.disabled = !canApply();root.append(confirm);restoreFocus(focus);
+    if (applying) { confirm.setAttribute('aria-disabled','true');confirm.setAttribute('aria-busy','true'); }
+    actions.replaceChildren(confirm,cancel);
+    refreshConfirm();
+    restoreFocus(focus);
   };
   const reload = async () => {
     if (busy || applying || disposed) return;busy = true;error = '';ack = false;unknown = false;incomplete = false;spent = false;pendingApply = undefined;
@@ -119,7 +163,11 @@ export const createPackRemovalReview = (options: { document: Document;packSlug: 
     } }
   };
   render();queueMicrotask(() => { if (!disposed) void reload(); });
-  return { element: root,canApply,focusKey,restoreFocus,hasPendingRetry: () => !!pendingApply,hasInFlightWork: () => busy || applying,
+  return { element: root,disclosures,canApply,focusKey,restoreFocus,hasPendingRetry: () => !!pendingApply,hasInFlightWork: () => busy || applying,
+    setCancelDisabled: (disabled: boolean) => {
+      if (disabled) cancel.setAttribute('aria-disabled','true');
+      else cancel.removeAttribute('aria-disabled');
+    },
     async apply(): Promise<PackRemovalApplyResult | undefined> {
       if (!canApply()) return;pendingApply ??= { review_id: plan!.review_id,request_id: crypto.randomUUID(),
         ...(unknown ? { acknowledge_unknown_dependencies: true } : {}),...(incomplete ? { acknowledge_incomplete_attempt: true } : {}) };

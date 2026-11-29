@@ -2,7 +2,8 @@ import type { Asset, AssetReadingComparison, YoursSnapshot } from '@recued/contr
 
 /** D-325 — display host calculations from this item's existing owner read.
  * Input links open the actual reading/rule; no AI or context walk is needed. */
-export const renderAssetComparisons = (parent: HTMLElement, asset: Asset, packet: YoursSnapshot['reading_comparisons'], recordReading: (field: string, origin: HTMLButtonElement) => void): HTMLElement | undefined => {
+export const renderAssetComparisons = (parent: HTMLElement, asset: Asset, packet: YoursSnapshot['reading_comparisons'],
+  recordReading: (field: string, origin: HTMLButtonElement) => void, options: { editSavedReadings?: boolean } = {}): HTMLElement | undefined => {
   if (packet?.asset_id !== asset.id) return;
   const rows = asset.rules.flatMap(rule => {
     const saved = packet.rules.find(row => row.rule_id === rule.id);
@@ -20,6 +21,7 @@ export const renderAssetComparisons = (parent: HTMLElement, asset: Asset, packet
   const base = `#yours/asset/${encodeURIComponent(asset.id)}/view`;
   for (const { rule, when, comparison } of rows) {
     const card = node(grid, 'article'); card.className = 'yours-card yours-comparison'; card.dataset.yoursComparison = rule.id; card.setAttribute('aria-label', `${rule.title} comparison`);
+    card.dataset.yoursFocusScope = JSON.stringify(['comparison', asset.id, rule.id]);
     const header = node(card, 'div'); header.className = 'yours-comparison-heading'; node(header, 'h3', rule.title);
     node(header, 'span', `${rule.enabled ? 'Enabled' : 'Disabled'}${rule.muted ? ' · muted' : ''}`).className = 'yours-comparison-state';
     node(card, 'p', comparisonHeadline(comparison)).className = 'yours-comparison-gap';
@@ -36,7 +38,11 @@ export const renderAssetComparisons = (parent: HTMLElement, asset: Asset, packet
     }
     const target = node(inputs, 'div'); inputLink(node(target, 'dt'), 'Declared target', `${base}/rules/rule/${encodeURIComponent(rule.id)}`, rule.id, 'rule');
     node(target, 'dd', `${when.target} ${when.unit}`); node(target, 'small', `${when.direction === 'rising' ? 'Rising' : 'Falling'} target`);
-    if (!value) { const button = node(card, 'button', 'Record reading'); button.type = 'button'; button.dataset.yoursFocus = JSON.stringify(['comparison', rule.id, 'record']); button.addEventListener('click', () => recordReading(when.field, button)); }
+    if (!value || options.editSavedReadings) {
+      const button = node(card, 'button', value ? 'Update reading' : 'Record reading');
+      button.type = 'button'; button.dataset.yoursFocus = JSON.stringify(['comparison', rule.id, 'record']);
+      button.addEventListener('click', () => recordReading(when.field, button));
+    }
     if (comparison.kind === 'compared' && comparison.difference === undefined) node(card, 'small', 'The exact gap is too long to display. No rounded gap is shown.');
     if (when.mode === 'usage' && when.every !== undefined) node(card, 'small', 'This is the stored declared target. Recurring or skipped targets have not been resolved.');
   }
@@ -46,6 +52,7 @@ export const renderAssetComparisons = (parent: HTMLElement, asset: Asset, packet
 
 const inputLink = (parent: HTMLElement, label: string, href: string, ruleId: string, input: 'reading' | 'rule'): void => {
   const link = parent.ownerDocument.createElement('a'); link.textContent = label; link.href = href;
+  if (input === 'reading') link.dataset.yoursComparisonReading = '';
   link.dataset.yoursFocus = JSON.stringify(['comparison', ruleId, input]); parent.append(link);
 };
 

@@ -15,6 +15,7 @@
  *  run found, so one it cannot check is on no chain. */
 
 import {
+  CHAIN_RECIPIENT_PIN,
   chainMayStandIn,
   triggerPreapprovalTier1Op,
   type ChainCallSignature,
@@ -121,6 +122,81 @@ export const chainRawOpSignature = (call: {
   const op = `op:${call.catalog_slug}|${call.operation}|${call.connection_name ?? ''}`;
   return call.destructive ? { op, pins: {}, delete: true } : { op, pins: chainCallPins(call.args) };
 };
+
+// ── D-409 slice 3 — a write learned per address ─────────────────────────────────────────────────────
+// The owner (2026-11-28): *"The pin is per address"*. A recipe's write that names addresses is learned one address
+// at a time, so a send to Ann and Ben teaches about each, and a later send to Ann alone is covered by it.
+
+/** The fields that say who sends, not whom a write reaches: kept on each of its atoms. */
+const SENDER_LEAVES: ReadonlySet<string> = new Set(['from', 'sender', 'sender_mail_instance']);
+/** What a send answers or carries: the email it replies to and its thread, its own bookkeeping, its files. They
+ *  differ every time and say nothing of whom it reaches, so an atom never pins them. */
+const UNPINNED_FIELDS: ReadonlySet<string> = new Set([
+  'in_reply_to', 'references', 'thread_id', 'message_id', 'rfc_message_id', 'reconciliation_id', 'run_id', 'attachments',
+]);
+/** An address, never a message's id: `<abc@mail.example.com>` is shaped like one. */
+const isAddress = (value: string): boolean => EMAIL_SHAPE.test(value) && !value.startsWith('<');
+
+/** D-409 slice 3 — the atoms a recipe's write is learned as, and matched by. A write that names no address is one
+ *  atom, its whole call. One that names addresses (any field: To, Cc, Bcc, Reply-To, a guest; a list or a
+ *  comma-separated string) is one atom per address: its op, the address (`recipient`), and what else it pins, its
+ *  sender and any record it changes, but never what it answers or carries (`UNPINNED_FIELDS`). A delete is its call
+ *  (it pins nothing). One builder for the hold's record and the gate's match. */
+export const chainCallAtoms = (signature: ChainCallSignature, args: unknown): ChainCallSignature[] => {
+  if (signature.delete === true) return [signature];
+  const addresses = new Set<string>();
+  const kept = new Map<string, Set<string>>();
+  const keep = (field: string, value: string): void => {
+    const values = kept.get(field) ?? new Set<string>();
+    kept.set(field, values.add(value));
+  };
+  const visit = (node: unknown, path: string, depth: number): void => {
+    if (depth > 8) return;
+    if (typeof node === 'string' || (typeof node === 'number' && Number.isFinite(node))) {
+      const raw = String(node).trim();
+      if (raw === '') return;
+      const field = fieldOf(path);
+      if (field.split('.').some((part) => UNPINNED_FIELDS.has(part))) return;
+      const leaf = leafOf(path);
+      if (SENDER_LEAVES.has(leaf)) {
+        keep(field, isAddress(raw) ? raw.toLowerCase() : raw);
+        return;
+      }
+      const listed = raw.split(/[\s,;]+/u).filter((part) => part !== '');
+      if (listed.length > 0 && listed.every(isAddress)) {
+        for (const address of listed) addresses.add(address.toLowerCase());
+        return;
+      }
+      if (IDENTIFIER_FIELDS.test(leaf)) keep(field, raw);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => visit(item, `${path}[${String(i)}]`, depth + 1));
+      return;
+    }
+    if (node !== null && typeof node === 'object') {
+      for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+        visit(value, path === '' ? key : `${path}.${key}`, depth + 1);
+      }
+    }
+  };
+  visit(args, '', 0);
+  if (addresses.size === 0) return [signature];
+  return [...addresses].sort().map((address) => {
+    const pins = new Map(kept);
+    pins.set(CHAIN_RECIPIENT_PIN, new Set([address]));
+    return {
+      op: signature.op,
+      pins: Object.fromEntries([...pins.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([field, values]) => [field, [...values].sort()])),
+    };
+  });
+};
+
+/** The atoms of the call a checkpoint holds, from its signature (`chainCallSignatureOf`) and its held arguments. */
+export const chainHeldCallAtoms = (checkpoint: Checkpoint, signature: ChainCallSignature): ChainCallSignature[] =>
+  chainCallAtoms(signature, heldArgs(checkpoint));
 
 /** What naming a held call reads beyond its hold. */
 export interface ChainSignatureContext {

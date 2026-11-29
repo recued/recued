@@ -25,6 +25,32 @@
 
 import type { BrowserClickObstruction } from './browser-failure.js';
 
+/** CSS-pixel offsets from the top-left of the target's bounding box. */
+export interface BrowserClickPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+export const readBrowserClickPoint = (value: unknown): BrowserClickPoint | undefined => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 2
+    || !Object.hasOwn(value, 'x') || !Object.hasOwn(value, 'y')) return undefined;
+  const { x, y } = value as Record<string, unknown>;
+  if (typeof x !== 'number' || !Number.isFinite(x) || x < 0
+    || typeof y !== 'number' || !Number.isFinite(y) || y < 0) return undefined;
+  return { x, y };
+};
+
+export const BROWSER_CLICK_MODIFIERS = ['Control', 'Alt', 'Shift', 'Meta'] as const;
+export type BrowserClickModifier = typeof BROWSER_CLICK_MODIFIERS[number];
+
+/** The keys held for the duration of a click gesture. */
+export const readBrowserClickModifiers = (value: unknown): readonly BrowserClickModifier[] | undefined => {
+  if (!Array.isArray(value) || value.length === 0 || value.length > BROWSER_CLICK_MODIFIERS.length) return undefined;
+  const held = new Set(value);
+  const modifiers = BROWSER_CLICK_MODIFIERS.filter(modifier => held.has(modifier));
+  return modifiers.length === value.length ? modifiers : undefined;
+};
+
 /** D-148 § A.3.1 — closed list of browser-DOM actions the bridge can
  *  perform. The bridge declines anything not in this set; ingredient
  *  manifests declare `permitted_actions` from this list at publish
@@ -149,6 +175,8 @@ export type BridgeAction =
    *  `:hover` rule does not apply, which only a real pointer does. `{ hovered, page, url, title }`.
    *  `apps/bridge/src/actions/page-hover.ts`. */
   | 'hover'
+  /** One wheel gesture over an observed element in a bound document. */
+  | 'wheel'
   /** Drag a draggable element onto a second element in the same document. */
   | 'drag'
   /** Seek within an observed native media player. */
@@ -194,6 +222,7 @@ export const BRIDGE_ACTIONS: ReadonlyArray<BridgeAction> = [
   'reload_page',
   'close_tab',
   'hover',
+  'wheel',
   'drag',
   'seek_media',
   'download_file',
@@ -229,7 +258,8 @@ export const bridgeRunsAction = (
  *  write with no selector "requires selector argument". */
 export const bridgeRunsCommand = (
   profile: Pick<BridgeCapabilityProfile, 'supported_actions' | 'guarded_links' | 'structural_reads' | 'row_checks'
-    | 'card_rows' | 'settled_reads' | 'long_waits' | 'horizontal_scroll' | 'generated_download_wait' | 'double_click' | 'file_drop'
+    | 'card_rows' | 'settled_reads' | 'long_waits' | 'horizontal_scroll' | 'generated_download_wait' | 'double_click' | 'point_click'
+    | 'modified_click' | 'file_drop'
     | 'text_paste'>,
   action: BridgeAction,
   args: Record<string, unknown>,
@@ -237,6 +267,9 @@ export const bridgeRunsCommand = (
   && (action !== 'scroll' || !isHorizontalScrollDirection(args.to) || profile.horizontal_scroll === true)
   && (args.download_wait_ms === undefined || action === 'click' && profile.generated_download_wait === true)
   && (args.click_count === undefined || action === 'click' && args.click_count === 2 && profile.double_click === true)
+  && (args.click_point === undefined || action === 'click' && profile.point_click === true && readBrowserClickPoint(args.click_point) !== undefined)
+  && (args.click_modifiers === undefined || action === 'click' && profile.modified_click === true
+    && args.navigation_guard === undefined && readBrowserClickModifiers(args.click_modifiers) !== undefined)
   && (args.delivery === undefined
     || action === 'fill' && args.delivery === 'paste' && profile.text_paste === true
     || (action === 'upload_file' || action === 'upload_files') && args.delivery === 'drop' && profile.file_drop === true)
@@ -312,9 +345,10 @@ export const BRIDGE_TEXT_MAX_CHARS = 20_000;
 export const BRIDGE_SUBMIT_OUTPUT_KEYS = ['submitted', 'filled', 'page', 'url', 'title', 'moved', 'challenge', 'problem',
   'failed', 'acted_on'] as const;
 /** D-335 slice U — the keys of a `press` answer: `pressed` (the key as read), then as a click
- *  answers; `sent` when Enter sent the form the element is in. */
+ *  answers; `sent` when Enter sent the form, `selected_text` after a text selection shortcut,
+ *  and `focused` for the observed label after Tab. */
 export const BRIDGE_PRESS_OUTPUT_KEYS = ['pressed', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed',
-  'sent', 'acted_on'] as const;
+  'sent', 'acted_on', 'selected_text', 'focused'] as const;
 
 /** D-335 slice W — `acted_on`, in a `click`, `fill`, `submit`, `press` or `pick` answer by page handle: the element
  *  acted on, as the Bridge read it just before (the page's address and title, its role and label as an ask names it,
@@ -366,6 +400,22 @@ export const BRIDGE_NAVIGATE_OUTPUT_KEYS = ['page', 'url', 'title'] as const;
 export const BRIDGE_CLOSE_OUTPUT_KEYS = ['closed'] as const;
 /** D-335 slice X — the keys of a `hover` answer. */
 export const BRIDGE_HOVER_OUTPUT_KEYS = ['hovered', 'page', 'url', 'title'] as const;
+export const BRIDGE_WHEEL_OUTPUT_KEYS = ['wheel_dispatched', 'wheel_prevented', 'page', 'url', 'title'] as const;
+export const BRIDGE_WHEEL_DIRECTIONS = ['up', 'down', 'left', 'right'] as const;
+export const BRIDGE_WHEEL_DEFAULT_PIXELS = 120;
+export const BRIDGE_WHEEL_MAX_PIXELS = 10_000;
+export interface BrowserWheelGesture {
+  readonly direction: typeof BRIDGE_WHEEL_DIRECTIONS[number];
+  readonly pixels: number;
+}
+
+export const readBrowserWheelGesture = (direction: unknown, pixels: unknown): BrowserWheelGesture | undefined => {
+  if (!(BRIDGE_WHEEL_DIRECTIONS as readonly unknown[]).includes(direction)) return undefined;
+  const distance = pixels === undefined ? BRIDGE_WHEEL_DEFAULT_PIXELS : pixels;
+  if (typeof distance !== 'number' || !Number.isSafeInteger(distance) || distance < 1 || distance > BRIDGE_WHEEL_MAX_PIXELS) return undefined;
+  return { direction: direction as BrowserWheelGesture['direction'], pixels: distance };
+};
+
 export const BRIDGE_DRAG_OUTPUT_KEYS = ['dropped', 'page', 'url', 'title', 'moved'] as const;
 export const BRIDGE_SEEK_OUTPUT_KEYS = ['seeked_to', 'paused', 'acted_on'] as const;
 
@@ -390,11 +440,12 @@ const NAMED_KEYS: Readonly<Record<string, readonly [key: string, code: string, k
   left: ['ArrowLeft', 'ArrowLeft', 37], right: ['ArrowRight', 'ArrowRight', 39], home: ['Home', 'Home', 36],
   end: ['End', 'End', 35], pageup: ['PageUp', 'PageUp', 33], pagedown: ['PageDown', 'PageDown', 34],
 };
-const PUNCTUATION: Readonly<Record<string, readonly [code: string, keyCode: number]>> = {
-  '/': ['Slash', 191], '.': ['Period', 190], ',': ['Comma', 188], '-': ['Minus', 189], '=': ['Equal', 187],
-  ';': ['Semicolon', 186], "'": ['Quote', 222], '[': ['BracketLeft', 219], ']': ['BracketRight', 221],
-  '\\': ['Backslash', 220], '`': ['Backquote', 192],
+const PUNCTUATION: Readonly<Record<string, readonly [code: string, keyCode: number, shifted: string]>> = {
+  '/': ['Slash', 191, '?'], '.': ['Period', 190, '>'], ',': ['Comma', 188, '<'],
+  '-': ['Minus', 189, '_'], '=': ['Equal', 187, '+'], ';': ['Semicolon', 186, ':'], "'": ['Quote', 222, '"'],
+  '[': ['BracketLeft', 219, '{'], ']': ['BracketRight', 221, '}'], '\\': ['Backslash', 220, '|'], '`': ['Backquote', 192, '~'],
 };
+const US_SHIFTED_DIGITS = ')!@#$%^&*(';
 const MODIFIERS: Readonly<Record<string, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>> = {
   control: 'ctrlKey', ctrl: 'ctrlKey', meta: 'metaKey', cmd: 'metaKey', command: 'metaKey', alt: 'altKey',
   option: 'altKey', shift: 'shiftKey',
@@ -403,7 +454,8 @@ const MODIFIERS: Readonly<Record<string, 'ctrlKey' | 'metaKey' | 'altKey' | 'shi
 /** D-335 slice U — a key as an AI or a recipe writes it: a named key (Enter, Escape, Tab, Space,
  *  Backspace, Delete, the arrows, Home, End, PageUp, PageDown, F1 to F12), a letter, a digit, or
  *  one of / . , - = ; ' [ ] \ `, after any of Control, Meta, Alt and Shift joined with `+`
- *  (`Control+Enter`, `Shift+Tab`, `Meta+k`). Case does not matter. `null` for anything else. */
+ *  (`Control+Enter`, `Shift+Tab`, `Meta+k`). Printable chords use the US layout.
+ *  Case does not matter. `null` for anything else. */
 export const parseBridgeKey = (text: unknown): BridgeKeyPress | null => {
   if (typeof text !== 'string') return null;
   const parts = text.trim().split('+').map((part) => part.trim());
@@ -430,16 +482,18 @@ export const parseBridgeKey = (text: unknown): BridgeKeyPress | null => {
     press.code = `Key${lower.toUpperCase()}`;
     press.keyCode = lower.toUpperCase().charCodeAt(0);
   } else if (/^[0-9]$/.test(base)) {
-    press.key = base;
+    press.key = press.shiftKey ? US_SHIFTED_DIGITS[Number(base)]! : base;
     press.code = `Digit${base}`;
     press.keyCode = base.charCodeAt(0);
   } else if (Object.hasOwn(PUNCTUATION, base)) {
-    press.key = base;
-    [press.code, press.keyCode] = PUNCTUATION[base]!;
+    const [code, keyCode, shifted] = PUNCTUATION[base]!;
+    press.key = press.shiftKey ? shifted : base;
+    press.code = code;
+    press.keyCode = keyCode;
   } else {
     return null;
   }
-  const shown = press.key === ' ' ? 'Space' : press.key.length === 1 ? press.key.toLowerCase() : press.key;
+  const shown = press.key === ' ' ? 'Space' : press.key.length === 1 ? lower : press.key;
   press.name = [press.ctrlKey ? 'Control' : '', press.metaKey ? 'Meta' : '', press.altKey ? 'Alt' : '', press.shiftKey ? 'Shift' : '', shown]
     .filter((piece) => piece !== '').join('+');
   return press;
@@ -948,6 +1002,8 @@ export interface BridgeCapabilityProfile {
   generated_download_wait?: boolean;
   /** Can deliver a double-click gesture in one document-bound command. */
   double_click?: boolean;
+  point_click?: boolean;
+  modified_click?: boolean;
   /** Can deliver stored files to an observed drop area. */
   file_drop?: boolean;
   /** Delivers explicitly supplied text to a focused page target as a paste event. */

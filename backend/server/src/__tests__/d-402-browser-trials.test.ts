@@ -103,6 +103,12 @@ describe('D-402 slice C — a trial asks before each change in a web page', () =
       .toBe('Type “Ada” into the search box “Search”, then send the form on https://login.example.com/.');
     expect(browserTrialSentence({ ...at, action: 'click', element: { role: 'button', label: 'Delete' } }))
       .toBe('Click the button “Delete” on https://login.example.com/.');
+    const point = { x: 19, y: 27 };
+    const click = readBrowserTrialPrompt({ ...at, action: 'click', click_point: point, click_modifiers: ['Shift'],
+      element: { role: 'button', label: 'Grid' } });
+    expect(click?.click_point).toEqual(point);
+    expect(browserTrialSentence(click!))
+      .toBe('Click the button “Grid” at (19, 27) CSS pixels from its top-left on https://login.example.com/ while holding Shift.');
     // 2026-11-23 (the owner: "ditch that ask for try it") — opening a page, going to an address and a collect turning
     //   pages are reads: a trial asks before none of them, so a prompt naming one is no trial prompt.
     for (const action of ['open', 'go', 'collect']) {

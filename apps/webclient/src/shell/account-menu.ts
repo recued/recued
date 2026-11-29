@@ -53,6 +53,7 @@ import {
   type ServerControlCurrentStateObservation,
   type ServerControlDiagnosisHandoff,
 } from './server-pill-host.js';
+import { STOPPED_MAC_SERVER_STEP } from '../boot/stopped-mac-server.js';
 
 export const ACCOUNT_MENU_ATTR = 'data-recued-account-menu';
 export const ACCOUNT_MENU_TRIGGER_ATTR = 'data-recued-account-menu-trigger';
@@ -140,14 +141,17 @@ const ACCOUNT_MENU_SERVER_UPDATE_TITLE_ID =
 
 /** The outage explainer, moved here from the connection popover it replaced.
  *
- *  Two steps, not the previous three: the third was "Review Server settings if
- *  the server address changed", linking to a page whose every panel is driven
- *  by rpc against the server that just went away. It pointed at a door the
- *  outage itself had locked. The servers list directly below is what that step
- *  was reaching for, so the advice is now the surface. */
+ *  Two steps of its own, not the previous three: the third was "Review Server
+ *  settings if the server address changed", linking to a page whose every
+ *  panel is driven by rpc against the server that just went away. It pointed
+ *  at a door the outage itself had locked. The servers list directly below is
+ *  what that step was reaching for, so the advice is now the surface.
+ *  ⚠ The third step here now is a temporary one, for a server that stopped for
+ *  a known reason this page cannot see (`STOPPED_MAC_SERVER_STEP`). */
 const RECOVERY_STEPS: ReadonlyArray<string> = [
   'Check that this device is online.',
   'Check that your Recued server is switched on.',
+  STOPPED_MAC_SERVER_STEP,
 ];
 const RECOVERY_TITLE = 'Can’t reach your server';
 const recoveryDetailCopy = (hasAlternateServer: boolean): string =>

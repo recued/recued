@@ -27,6 +27,7 @@
  */
 
 import type { BrowserActSecret } from './browser-act.js';
+import type { BrowserClickModifier, BrowserClickPoint } from './bridge.js';
 
 // ────────────────────────────────────────────────────────────────
 // §4.1 — Outcome report
@@ -1359,6 +1360,10 @@ export interface ExecutionBrowserFlowStep {
   at_seconds?: number;
   /** An acknowledged double-click gesture, for a click. */
   count?: 2;
+  /** The position used for a click, when specified. */
+  point?: BrowserClickPoint;
+  /** Keys held during the acknowledged click gesture. */
+  modifiers?: readonly BrowserClickModifier[];
   /** The supplied text was delivered as a paste event. */
   delivery?: 'paste';
   /** Epoch ms. */

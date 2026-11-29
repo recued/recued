@@ -19,6 +19,8 @@ const element = (localName: string, attrs: Record<string, string> = {}, childNod
   getRootNode: () => ({ host: null }),
   getAttribute: (name: string) => attrs[name] ?? null,
   checkVisibility: () => !('hidden' in attrs),
+  // This fixture has no modal, popover, or fullscreen elements.
+  matches: () => false,
 });
 
 type Cell = string | { text?: string; attrs?: Record<string, string>; children?: FixtureNode[] };
@@ -26,12 +28,16 @@ type Cell = string | { text?: string; attrs?: Record<string, string>; children?:
 // The real reader and layout run against a small HTML table/visibility adapter.
 // Native DOM behavior is also qualified separately with local browser fixtures.
 const table = (headers: Cell[][], rows: Cell[][], limits: PageTableLimits = PAGE_TABLE_LIMITS) => {
-  const row = (cells: Cell[], header: boolean) => ({
-    ...element('tr'), parentElement: element(header ? 'thead' : 'tbody'),
-    cells: cells.map(cell => typeof cell === 'string' ? element(header ? 'th' : 'td', {}, [text(cell)])
-      : element(header ? 'th' : 'td', cell.attrs, cell.children ?? [text(cell.text ?? '')])),
-  });
-  const fixture = { ...element('table'), rows: [...headers.map(cells => row(cells, true)), ...rows.map(cells => row(cells, false))] };
+  const group = (tag: 'thead' | 'tbody', cells: Cell[][]) => {
+    const parentElement = element(tag);
+    const cellTag = tag === 'thead' ? 'th' : 'td';
+    return cells.map(row => ({
+      ...element('tr'), parentElement,
+      cells: row.map(cell => typeof cell === 'string' ? element(cellTag, {}, [text(cell)])
+        : element(cellTag, cell.attrs, cell.children ?? [text(cell.text ?? '')])),
+    }));
+  };
+  const fixture = { ...element('table'), children: [], rows: [...group('thead', headers), ...group('tbody', rows)] };
   vi.stubGlobal('document', {
     title: 'Fixture', documentElement: { hasAttribute: () => false }, querySelectorAll: () => [fixture],
   });

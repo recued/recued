@@ -20,6 +20,17 @@ export const quoteSqliteIdent = (name: string): string =>
 /** Union of every CAS blob hash referenced by any `collection_*` table's
  *  `blob_hash` column. Returns an empty set when no collection tables exist.
  *
+ *  ⚠ The name predates its one non-collection source (2026-11-28): Reception drops
+ *  (`reception_drop_blob_metadata`) put their bytes in this same root at upload, and
+ *  until a file record in Data → Files holds them, the drop's own record is the only
+ *  thing pointing at them — a drop still waiting to be read (`pending`), or one whose
+ *  link saves no file to Data → Files (no `data_file_entity_id`; a `failed` or
+ *  refused drop too). Every reader of this set must keep those bytes, so they join it
+ *  here, in the one place. The owner, asked about the space-pressure sweep reaping
+ *  them: "the disk runs short, let it failed out loud for now, we can keep improving
+ *  later but deletion or purging require more consideration". A drop whose file is in
+ *  Data → Files is held by that file's record, as any received file is.
+ *
  *  FAIL-CLOSED (like the sibling cache / shared / annotation readers, which all
  *  throw on error). This is deliberate: the eviction cascade consumes this set
  *  to decide which blobs to KEEP during a destructive orphan sweep, so a
@@ -63,6 +74,23 @@ export const listCollectionReferencedBlobHashes = (
       )
       .all() as Array<{ blob_hash: string }>;
     for (const r of rows) if (r.blob_hash) hashes.add(r.blob_hash);
+  }
+  // Reception drops (see above). Structural probe, never a swallowed error: a read
+  // that fails throws, and the sweep that asked deletes nothing.
+  const hasDrops = db
+    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reception_drop_blob_metadata'`)
+    .get();
+  if (hasDrops) {
+    const drops = db
+      .prepare(
+        `SELECT storage_path, content_hash FROM reception_drop_blob_metadata
+          WHERE processing_outcome = 'pending' OR data_file_entity_id IS NULL`,
+      )
+      .all() as Array<{ storage_path: string | null; content_hash: string | null }>;
+    for (const d of drops) {
+      if (d.storage_path) hashes.add(d.storage_path);
+      if (d.content_hash) hashes.add(d.content_hash);
+    }
   }
   return hashes;
 };

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../src/shell/route.js';
@@ -30,7 +31,10 @@ const boot = async (page: Page, from: Start) => {
   await page.waitForFunction(() => window.__app?.ready === true);
   if (from.startsWith('contact')) await profile(page).getByRole('button', { name: from === 'contact-task' ? 'Create task' : 'Add note', exact: true }).click();
   else if (from === 'note') await page.locator('.work-entity-note-reader').getByRole('button', { name: 'Create task', exact: true }).click();
-  else if (from === 'mail') await page.locator('.data-mail-message').getByRole('button', { name: 'Create task', exact: true }).click();
+  else if (from === 'mail') {
+    await openMailActions(page);
+    await page.locator('.data-mail-message').getByRole('button', { name: 'Create task', exact: true }).click();
+  }
   else await page.locator('.calendar-event').getByRole('button', { name: 'Create follow-up task', exact: true }).click();
   await expect(editor(page, from)).toBeVisible();
   await editor(page, from).getByRole('textbox', { name: 'Title', exact: true }).fill('Keep this reviewed follow-up');

@@ -52,6 +52,47 @@ describe('owner message read and reply context', () => {
     expect(JSON.stringify(read.reply)).not.toContain('uid-1@INBOX');
   });
 
+  it('only exposes a saved-reply target if it remains unique when a read-only message returns', async () => {
+    const f = fixture();
+    f.setSending(false);
+    const findReplyOriginal = vi.fn<(id: string) => CollectionRecord | null>(() => f.record);
+    const collection = { ...f.collection, findReplyOriginal };
+    f.deps.getCollection = () => collection;
+    await expect(getMailMessage(f.deps, ref)).resolves.toMatchObject({
+      read: 'stored', reply: null, reply_draft_message_id: '<request@example.test>',
+    });
+    expect(findReplyOriginal).toHaveBeenCalledWith('request@example.test');
+    const list = f.deps.listMailInstances;
+    f.deps.listMailInstances = async () => {
+      findReplyOriginal.mockReturnValue(null);
+      return list();
+    };
+    expect(await getMailMessage(f.deps, ref)).not.toHaveProperty('reply_draft_message_id');
+  });
+
+  it('allows reply and forward when a status sync overlaps an otherwise verified read', async () => {
+    const f = fixture();
+    let current = f.record;
+    const collection = { ...f.collection, mutationCapable: true, get: () => current };
+    f.deps.getCollection = slug => slug === 'work' ? collection : undefined;
+    f.deps.getIncarnation = () => 'mailbox-v1';
+    f.fetch.mockImplementationOnce(async () => {
+      current = { ...current, modified_at: 2, hot_fields: { ...current.hot_fields, is_flagged: true } };
+      return f.message;
+    });
+
+    const read = await getMailMessage(f.deps, {
+      ...ref, conversation: { thread_id: 'opaque-provider-thread', incarnation: 'mailbox-v1' },
+    });
+    expect(read).toMatchObject({
+      read: 'provider',
+      state: { is_flagged: true, verified: false, can_flag: false, can_mark: false },
+      reply: { original_source_id: 'work', original_message: { id: '<request@example.test>' } },
+      forward: { original_source_id: 'work', original_message: { body: f.message.body_text } },
+    });
+    expect(f.fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('does not borrow another mailbox’s sending capability, and allows sent mail to be forwarded independently of Reply', async () => {
     const f = fixture(); f.setSending(false);
     expect(await getMailMessage(f.deps, ref)).toMatchObject({ body: 'Stored email', reply: null, forward: null,

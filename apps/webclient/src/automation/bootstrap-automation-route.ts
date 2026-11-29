@@ -1373,7 +1373,8 @@ const AUTOMATION_ROUTE_STYLES = `
   overflow-wrap: anywhere;
 }
 .automation-rule-workspace .automation-rule-inspector,
-.automation-rule-workspace .automation-rule-inspector-empty {
+.automation-rule-workspace .automation-rule-inspector-empty,
+.automation-rule-workspace .automation-prompt-create {
   border: 1px solid var(--border);
   border-radius: var(--wc-radius-lg, 10px);
   background: var(--surface);
@@ -1407,6 +1408,80 @@ const AUTOMATION_ROUTE_STYLES = `
 .automation-rule-inspector > .automation-detail-grid { gap: 0; align-items: stretch; border-bottom: 1px solid var(--border); }
 .automation-rule-inspector > .automation-detail-grid > section { padding: 12px 16px; border: 0; border-radius: 0; }
 .automation-rule-inspector > .automation-detail-grid > section + section { border-inline-start: 1px solid var(--border); }
+.automation-prompt-create {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  max-block-size: var(--automation-pane-height);
+  overflow: hidden;
+}
+.automation-prompt-create :is([data-prompt-schedules], [data-prompt-schedules] > section, .prompt-schedule-content) {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  min-block-size: 0;
+  min-inline-size: 0;
+}
+.automation-prompt-create [data-prompt-schedules] > section {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.automation-prompt-create [data-prompt-schedules] .prompt-schedule-toolbar {
+  margin: 0;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.automation-prompt-create [data-prompt-schedules] form {
+  min-block-size: 0;
+  max-inline-size: none;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+  gap: 0;
+  margin: 0;
+}
+.automation-prompt-create [data-prompt-schedules] .prompt-schedule-fields {
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scroll-padding: 12px;
+  padding: 14px 16px;
+}
+.automation-prompt-create [data-prompt-schedules] .prompt-schedule-timing-review,
+.automation-prompt-create [data-prompt-schedules] .prompt-schedule-timing-fields {
+  display: grid;
+  align-content: start;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-inline-size: 0;
+}
+.automation-prompt-create [data-prompt-schedules] .prompt-schedule-timing-review {
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  column-gap: 16px;
+}
+.automation-prompt-create .prompt-schedule-timing-fields {
+  grid-area: 1 / 1;
+}
+.automation-prompt-create .prompt-schedule-timing-fields > label:has(input:is([type="datetime-local"], [role="combobox"])) {
+  grid-column: 1 / -1;
+}
+.automation-prompt-create [data-prompt-schedules] .prompt-schedule-preview {
+  grid-area: 1 / 2;
+  position: sticky;
+  align-self: start;
+  top: 0;
+}
+.automation-prompt-create .prompt-schedule-timing-review > :not(.prompt-schedule-timing-fields, .prompt-schedule-preview) {
+  grid-column: 1 / -1;
+}
+.automation-prompt-create [data-prompt-schedules] .prompt-schedule-footer {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}
+.automation-prompt-create [data-prompt-schedule-actions] {
+  justify-content: flex-end;
+}
 [${AUTOMATION_ROUTE_HOST_ATTR}] [data-recued-automation-section-panel] > [data-prompt-schedules] { margin-top: 32px; }
 [${AUTOMATION_ROUTE_HOST_ATTR}] .automation-alarm-notice { box-sizing: border-box; grid-column: 1/-1; order: 2; margin: 0; padding: 14px 18px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); font-size: 13px; line-height: 1.6; }
 @media (max-width: 680px) {
@@ -1856,6 +1931,11 @@ export const bootstrapAutomationRoute = (
   const showRuleWorkspace = (): boolean =>
     workspaceSection() !== null && desktopMedia?.matches === true
     && (detailId === null || workspaceVisit !== undefined);
+  const showDesktopPromptCreate = (): boolean =>
+    activeSection === 'schedules' && detailId === null && showRuleWorkspace()
+    && addPickerFor === 'schedules' && scheduleCreateKind === 'prompt';
+  const promptCreatePane = () => routeRoot.querySelector?.<HTMLElement>('.automation-prompt-create');
+  const promptCreateFields = () => promptCreatePane()?.querySelector?.<HTMLElement>('.prompt-schedule-fields');
   const workspaceListElement = () => routeRoot.querySelector?.<HTMLElement>(
     `.automation-rule-workspace [${AUTOMATION_ROUTE_SECTION_ATTR}] > .automation-list`,
   );
@@ -3331,8 +3411,9 @@ export const bootstrapAutomationRoute = (
   ): string => {
     const addAvailable = canCreate(section);
     const open = addPickerFor === section;
+    const showCreateSurface = open && (section !== 'schedules' || !showDesktopPromptCreate());
     const chooseKind = section === 'schedules' && opts.rehearsalCall !== undefined;
-    const showRecipePicker = open && (!chooseKind || scheduleCreateKind === 'recipe');
+    const showRecipePicker = showCreateSurface && (!chooseKind || scheduleCreateKind === 'recipe');
     const creationDraft = scheduleCreateKind === 'alarm' ? alarmForm?.hasDraft()
       : scheduleCreateKind === 'prompt' ? promptPanel?.hasDraft() : false;
     // Dishes consumes the same inventory for Config buttons even when this
@@ -3372,10 +3453,10 @@ export const bootstrapAutomationRoute = (
           ? `<p class="automation-alarm-notice" role="status">${lastAlarm.reminder.state === 'pending' ? 'Alarm set' : 'Alarm history'}: ${e(lastAlarm.reminder.text)}. ${e(lastAlarm.confirmation)}
               <a href="#data/reminder">View or change alarms</a></p>` : ''}
         ${section === 'schedules' && keptAlarm ? '<p class="automation-alarm-notice" role="status">Alarm draft kept in this tab. <a href="#data/reminder">Resume from Reminders</a>, or find it in Universal Search.</p>' : ''}
-        ${open ? `<div class="automation-create-surface">
+        ${showCreateSurface ? `<div class="automation-create-surface">
           <h2 class="automation-create-heading">${section === 'schedules' ? 'New schedule' : section === 'triggers' ? 'New trigger' : 'New dish'}</h2>
           <p class="automation-create-description">${section === 'schedules' ? 'Choose what happens at the scheduled time.' : 'Choose the recipe you want to use.'}</p>` : ''}
-        ${open && chooseKind ? `<label class="automation-schedule-kind"><span id="automation-schedule-kind-label">Schedule type</span>
+        ${showCreateSurface && chooseKind ? `<label class="automation-schedule-kind"><span id="automation-schedule-kind-label">Schedule type</span>
           <select data-automation-schedule-kind aria-labelledby="automation-schedule-kind-label" ${creationDraft ? 'disabled' : ''}>
             <option value="" ${scheduleCreateKind === null ? 'selected' : ''}>Choose what to schedule…</option>
             <option value="alarm" ${scheduleCreateKind === 'alarm' ? 'selected' : ''}>Alarm — send a reminder</option>
@@ -3395,7 +3476,7 @@ export const bootstrapAutomationRoute = (
                   ADD_PICKER_CONFIG,
                 )}</div>`
           : showClosedDishesFailure ? inventoryFailure : ''}
-        ${open ? '</div>' : ''}
+        ${showCreateSurface ? '</div>' : ''}
       </div>`;
   };
 
@@ -4010,7 +4091,7 @@ export const bootstrapAutomationRoute = (
         const host = doc.createElement('details'), summary = doc.createElement('summary');
         summary.textContent = 'What it may do without asking'; host.append(summary);
         (preapprovalSupport ??= createTriggerPreapprovalSupport((args) => call('collection.contract.triggerPreapprovalChoices', args)))
-          .show(host, trigger);
+          .show(host, trigger, { openWhenOn: true });
         entry = { host, panel: null }; preapprovalPanels.set(key, entry);
         const item = entry;
         host.addEventListener('toggle', () => {
@@ -4058,6 +4139,9 @@ export const bootstrapAutomationRoute = (
     // Preserve the focused control when async reads replace the list markup.
     const activeElement = doc.activeElement as HTMLElement | null | undefined;
     const desktopWorkspace = showRuleWorkspace() ? workspaceSection() : null;
+    const desktopPromptCreate = showDesktopPromptCreate();
+    const priorPromptFields = promptCreateFields();
+    const promptFieldsScroll = priorPromptFields ? readListScroll(priorPromptFields) : undefined;
     const showList = detailId === null || desktopWorkspace !== null;
     const agendaNow = activeSection === 'coming-up' && desktopMedia?.matches === true
       ? (opts.now ?? Date.now)() : undefined;
@@ -4268,7 +4352,9 @@ export const bootstrapAutomationRoute = (
       ? `${desktopWorkspace === 'auto-run' ? '' : filterBar()}${desktopWorkspace === 'schedules' ? missedRunsCard() : ''}${hiddenWorkspaceAlerts(desktopWorkspace)}
         <div class="automation-rule-workspace" ${RULE_WORKSPACES[desktopWorkspace].attr}>
           ${activeSectionHtml(true)}
-          ${detailId !== null ? renderDetail(true) : `<p class="automation-rule-inspector-empty">${RULE_WORKSPACES[desktopWorkspace].hint}</p>`}
+          ${desktopPromptCreate ? '<section class="automation-prompt-create" aria-label="New scheduled prompt" data-prompt-create-slot></section>'
+            : detailId !== null ? renderDetail(true)
+            : `<p class="automation-rule-inspector-empty">${RULE_WORKSPACES[desktopWorkspace].hint}</p>`}
         </div>`
       : detailId !== null ? renderDetail() : `${filterBar()}${activeSectionHtml(false, agendaNow)}`;
     routeRoot.innerHTML = `
@@ -4308,6 +4394,11 @@ export const bootstrapAutomationRoute = (
     alarmFocus?.focus?.({ preventScroll: true });
     if (focusedScheduleKind) routeRoot.querySelector<HTMLElement>('[data-automation-schedule-kind]')?.focus?.({ preventScroll: true });
     mountRehearsal();
+    // The review is portalled. A repaint reattaches its owner, while switching
+    // rules leaves the old owner's panel detached.
+    for (const item of rehearsalPanels.values()) {
+      if (!item.host.isConnected) item.panel?.dismissReview();
+    }
     if (oneOffEditor && activeSection === 'schedules' && detailId === oneOffEditor.id) {
       oneOffEditor.panel.update(schedules.find(s => s.schedule_id === oneOffEditor!.id) ?? null);
       routeRoot.querySelector?.('[data-recued-one-off-slot]')?.replaceWith(oneOffEditor.host);
@@ -4458,6 +4549,8 @@ export const bootstrapAutomationRoute = (
       fallback?.focus?.({ preventScroll: true });
     }
     if (workspacePosition) restoreWorkspacePosition(workspacePosition);
+    const promptFields = desktopPromptCreate ? promptCreateFields() : null;
+    if (promptFields) restoreListScroll(promptFields, promptFieldsScroll);
     if (inspector) restoreListScroll(inspector, inspectorScroll);
     if (agendaScroll) restoreListScroll(opts.root, agendaScroll);
     revealActiveSubnav();
@@ -5188,6 +5281,8 @@ export const bootstrapAutomationRoute = (
       return;
     }
     if (workspaceSection() === null && (activeSection !== 'all' || detailId !== null)) return;
+    const activeElement = doc.activeElement as HTMLElement | null;
+    const focusInPrompt = (promptCreatePane() || showDesktopPromptCreate()) && promptHost.contains?.(activeElement);
     const list = workspaceListElement();
     const focusInList = list?.contains(doc.activeElement) === true;
     if (workspaceVisit && list) workspaceVisit = { ...workspaceVisit, workspacePosition: captureWorkspacePosition() };
@@ -5196,6 +5291,10 @@ export const bootstrapAutomationRoute = (
       restoreWorkspacePosition(workspaceVisit.workspacePosition);
     } else if (focusInList && detailId !== null) {
       focusRenderedDetailHeading();
+    }
+    if (focusInPrompt && activeElement?.isConnected) {
+      promptCreatePane()?.scrollIntoView?.({ block: 'nearest' });
+      activeElement.scrollIntoView?.({ block: 'nearest' });
     }
   };
 
@@ -5741,6 +5840,7 @@ export const bootstrapAutomationRoute = (
       if (scheduleCreateKind === 'prompt') {
         recipeFilter = null; recipePicker?.setValue(null); chipFilter = null;
         promptPanel?.openCreate(); render();
+        promptCreatePane()?.scrollIntoView?.({ block: 'nearest' });
       }
       return;
     }

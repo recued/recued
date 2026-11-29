@@ -1254,6 +1254,115 @@ test('Contracts Ops jumps to grant sections and shows new matches from a deep sc
   await expect(contacts).toBeInViewport({ ratio: 1 });
 });
 
+test('desktop recipe grants retain the filter and exact switch through a refused write', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 800 });
+  const contractId = 'recipe-grants-app';
+  await page.addInitScript((contractId) => {
+    const publishers = ['work-fixture', 'files-fixture', 'studio-fixture'];
+    const recipes = Array.from({ length: 60 }, (_, index) => {
+      const number = index + 1;
+      return {
+        recipe_id: `fixture-action-${String(number).padStart(3, '0')}`,
+        publisher_id: publishers[index % publishers.length],
+        source: 'inline',
+        recipe: { metadata: { name: `Review recipe ${number}` } },
+      };
+    });
+    const grants = new Map([['recipe.work-fixture/fixture-action-001', true]]);
+    const writes: Array<{ contract_id: string; entry_key: string; granted: boolean }> = [];
+    window.__connectionsFixture = async (method, args) => {
+      if (method === 'recipe.list') return { result: { recipes } };
+      const request = args as { contract_id: string; entry_key: string; granted: boolean };
+      if (request?.contract_id !== contractId) return undefined;
+      if (method === 'collection.contract.listContracts') {
+        return { result: { contracts: [{
+          contract_id: contractId, display_name: 'Recipe grants app',
+          scope: {}, minted_at: 1_790_000_000_000, minted_by: 'user',
+          lifecycle_state: 'active', grant_kind: 'standing', key_authority: 'contract', door_types: ['mcp'],
+        }] } };
+      }
+      if (method === 'contract.grant.read') {
+        return { result: { grants: [...grants].map(([entry_key, granted]) => ({ entry_key, granted, set_at: 1 })) } };
+      }
+      if (method !== 'contract.grant.write') return undefined;
+      writes.push(request);
+      sessionStorage.setItem('recipe-grant-fixture-writes', JSON.stringify(writes));
+      if (writes.length === 1) return { error: { code: 'unavailable', message: 'Grant refused. Try again.' } };
+      grants.set(request.entry_key, request.granted);
+      return { result: { ok: true, granted: request.granted } };
+    };
+  }, contractId);
+  await page.goto(`${HARNESS_URL}?contracts=paged&hold_rpc=contract.grant.write#contracts/${contractId}/recipes`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+
+  const recipes = page.locator('[data-recued-contract-grants][data-grant-view="recipes"]');
+  const switches = recipes.getByRole('checkbox');
+  const search = recipes.getByRole('searchbox', { name: 'Find a recipe' });
+  const summary = recipes.locator('[data-recued-contract-grants-summary]');
+  const target = recipes.getByRole('checkbox', { name: /^Review recipe 42\b/ });
+  const publisher = recipes.locator('[data-recued-contract-grants-kind=""][data-kind="recipe"]')
+    .filter({ has: page.getByRole('heading', { name: 'studio-fixture', exact: true }) });
+  await expect(switches).toHaveCount(60);
+  await expect(publisher.getByRole('checkbox')).toHaveCount(20);
+  await expect(summary).toHaveText('1 of 60 granted');
+  const shell = page.locator('[data-recued-webclient-content]');
+  await shell.evaluate(node => { node.scrollTop = 2_000; });
+  await expect(search).toBeInViewport({ ratio: 1 });
+  await search.fill('  REVIEW RECIPE 42  ');
+  await expect(switches).toHaveCount(1);
+  await expect(target).toBeInViewport({ ratio: 1 });
+  await expect(search).toBeFocused();
+  await search.fill('fixture-action-042');
+  await expect(recipes.locator('[data-recued-contract-grants-recipe-filter-status]')).toHaveText('1 of 60 recipes');
+
+  await page.getByRole('tab', { name: 'Ops', exact: true }).press('Enter');
+  const opsSearch = page.getByRole('searchbox', { name: 'Find an operation' });
+  await opsSearch.fill('core.ai');
+  await page.getByRole('tab', { name: 'Recipes', exact: true }).press('Enter');
+  await expect(search).toHaveValue('fixture-action-042');
+  await expect(switches).toHaveCount(1);
+  await expect(publisher.getByRole('checkbox')).toHaveCount(1);
+  await expect(target).not.toBeChecked();
+  const writeCount = () => page.evaluate(() => window.__app.rpcCallCount('contract.grant.write'));
+  const release = () => page.evaluate(() => window.__app.releaseRpcResponses?.('contract.grant.write'));
+  await target.press('Space');
+  await expect(target).toHaveAttribute('aria-busy', 'true');
+  await expect(target).toBeFocused();
+  await target.press('Space');
+  await expect.poll(writeCount).toBe(1);
+  expect(await release()).toBe(1);
+  await expect(recipes.getByRole('alert')).toContainText('Grant refused. Try again.');
+  await expect(target).not.toBeChecked();
+  await expect(target).toBeFocused();
+  await expect(search).toHaveValue('fixture-action-042');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(search).toBeHidden();
+  await expect(switches).toHaveCount(60);
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport({ ratio: 1 });
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await expect(search).toHaveValue('fixture-action-042');
+  await expect(switches).toHaveCount(1);
+  await expect(target).toBeFocused();
+  await expect(target).toBeInViewport({ ratio: 1 });
+  await target.press('Space');
+  await expect.poll(writeCount).toBe(2);
+  expect(await release()).toBe(1);
+  await expect(target).toBeChecked();
+  await expect(target).toBeFocused();
+  await expect(summary).toHaveText('2 of 60 granted');
+  await expect(recipes.getByRole('alert')).toHaveCount(0);
+  const wrote = { contract_id: contractId, entry_key: 'recipe.studio-fixture/fixture-action-042', granted: true };
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('recipe-grant-fixture-writes') ?? '[]')))
+    .toEqual([wrote, wrote]);
+
+  await search.fill('missing-recipe');
+  await expect(recipes.getByText('No recipes match “missing-recipe”.', { exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: 'Ops', exact: true }).press('Enter');
+  await expect(opsSearch).toHaveValue('core.ai');
+});
+
 test('desktop Permission tests returns to the filtered grant list and restores its scroll', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 620 });
   await page.addInitScript(() => {
@@ -1534,6 +1643,90 @@ test('desktop rules workspace preserves the draft, removal review, and exact inv
   await expect(actor).toBeInViewport({ ratio: 1 });
   await expect(actor).toHaveValue('user_self');
   expect(await readActivity()).toEqual({ inventory: 1, upserts: 0, deletes: 0 });
+});
+
+test('desktop global approvals keeps confirmation through retry and returns to the same inventory', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await installPreviewInventory(page);
+  await page.goto(`${HARNESS_URL}?contracts=paged&caller_preapprovals=fail#contracts/view/others`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const opener = page.getByRole('button', { name: 'Runs without asking', exact: true });
+  const list = page.locator('[data-recued-contracts-list]');
+  const shell = page.locator('[data-recued-webclient-content]');
+  const status = page.locator('[data-recued-contracts-page-status]');
+  await expect(opener).toBeInViewport({ ratio: 1 });
+  await page.locator('[data-recued-contracts-page-next]').press('Enter');
+  await expect(status).toHaveText('Showing 26–50 of 50');
+  const selected = list.getByRole('link', { name: /^App contract 42\b/ });
+  await selected.scrollIntoViewIfNeeded();
+  await selected.press('Space');
+  const preview = page.getByRole('region', { name: 'Contract preview', exact: true });
+  const title = preview.getByRole('heading', { name: 'App contract 42', exact: true });
+  await expect(title).toBeFocused();
+  const rosterTop = await list.evaluate(node => node.scrollTop);
+  const pageTop = await shell.evaluate((node) => {
+    node.scrollTop = 28;
+    return node.scrollTop;
+  });
+  expect(rosterTop).toBeGreaterThan(0);
+  expect(pageTop).toBeGreaterThan(0);
+
+  await opener.press('Enter');
+  const approvals = page.getByRole('region', { name: 'Runs without asking', exact: true });
+  await expect(approvals.getByRole('heading', { name: 'Runs without asking', exact: true })).toBeFocused();
+  await expect(opener).toBeHidden();
+  await expect(list).toBeHidden();
+  const chats = approvals.getByRole('region', { name: 'Your chats', exact: true });
+  const apps = approvals.getByRole('region', { name: 'AI apps', exact: true });
+  const rowAttr = 'data-recued-caller-preapproval-row';
+  await expect(chats.locator(`[${rowAttr}]`)).toHaveCount(2);
+  await expect(apps.locator(`[${rowAttr}]`)).toHaveCount(2);
+  const mine = approvals.locator(`[${rowAttr}="owner_chat|autorun-live-1"]`);
+  // D-409 ruling 15 — your chats' and AI apps' cards say "Stop allowing".
+  const end = mine.getByRole('button', { name: 'Stop allowing', exact: true });
+  const calls = () => page.evaluate(() => window.__app.rpcCallCount('collection.contract.stopAllowing'));
+  await expect(end).toBeInViewport({ ratio: 1 });
+  await end.press('Enter');
+  const confirm = mine.locator('[data-recued-caller-preapproval-confirm]');
+  await expect(confirm).toBeFocused();
+  expect(await calls()).toBe(0);
+  await confirm.press('Enter');
+  await expect(mine.getByRole('alert')).toContainText('Recued is busy');
+  await expect(confirm).toBeFocused();
+  expect(await calls()).toBe(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(approvals.getByRole('heading', { name: 'Recipes that run without asking', exact: true })).toBeVisible();
+  await expect(confirm).toBeFocused();
+  await expect(confirm).toBeInViewport({ ratio: 1 });
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(chats).toBeVisible();
+  await expect(confirm).toBeFocused();
+  await confirm.press('Enter');
+  await expect(mine).toHaveCount(0);
+  await expect(apps.locator(`[${rowAttr}]`)).toHaveCount(2);
+
+  for (const key of ['owner_chat|file-bill', 'ai_app:k-claude|autorun-live-1', 'ai_app:k-claude|file-bill']) {
+    const row = approvals.locator(`[${rowAttr}="${key}"]`);
+    await row.getByRole('button', { name: 'Stop allowing', exact: true }).press('Enter');
+    await row.locator('[data-recued-caller-preapproval-confirm]').press('Enter');
+    await expect(row).toHaveCount(0);
+  }
+  const feedback = approvals.getByRole('status');
+  await expect(feedback).toHaveText('Ended 1 standing approval and 1 site pass. It asks again from now on.');
+  await expect(approvals.locator('[data-recued-caller-preapproval-panel]')).toBeFocused();
+  expect(await calls()).toBe(5);
+  await approvals.getByRole('button', { name: 'Back to inventory' }).press('Enter');
+  await expect(opener).toBeFocused();
+  await expect(opener).toHaveAttribute('aria-expanded', 'false');
+  await expect(approvals).toBeHidden();
+  await expect(page).toHaveURL(/#contracts\/view\/others$/);
+  await expect(status).toHaveText('Showing 26–50 of 50');
+  await expect(title).toBeVisible();
+  await expect(selected).toHaveAttribute('aria-current', 'true');
+  expect(await list.evaluate(node => node.scrollTop)).toBe(rosterTop);
+  expect(await shell.evaluate(node => node.scrollTop)).toBe(pageTop);
+  await opener.press('Enter');
+  await expect(feedback).toBeVisible();
 });
 
 test('Contracts retries its rule catalog without losing the draft or writing permissions', async ({ page }) => {

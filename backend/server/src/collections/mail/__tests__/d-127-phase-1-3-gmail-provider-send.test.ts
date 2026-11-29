@@ -75,6 +75,10 @@ interface SendCanary {
   /** Optional callback invoked with the raw RFC 5322 (after base64url
    *  decode) for header / multipart assertions. */
   onSend?: (rfc822: string) => void;
+  /** D-408 — the threads of the emails the mailbox holds, by Message-ID, for the search a reply makes. */
+  threads?: Record<string, string>;
+  /** D-408 — that search refused with this status, or its request failing outright. */
+  searchStatus?: number | 'throws';
 }
 
 const decodeRaw = (b64url: string): string => {
@@ -110,6 +114,21 @@ const makeSendFetcher = (
         return typeof canary.body === 'string' ? canary.body : JSON.stringify(canary.body);
       },
     };
+  }
+  // D-408 — the search for the email a reply answers (`rfc822msgid:`): the canary's threads, else no such email.
+  const parsed = new URL(url);
+  if ((init?.method ?? 'GET') === 'GET' && parsed.pathname.endsWith('/users/me/messages')) {
+    if (canary.searchStatus === 'throws') throw new Error('socket hang up');
+    if (canary.searchStatus !== undefined) {
+      const reason = canary.searchStatus === 429 ? 'rateLimitExceeded'
+        : canary.searchStatus === 403 ? 'insufficientPermissions' : 'backendError';
+      const text = JSON.stringify({ error: { code: canary.searchStatus, errors: [{ reason }] } });
+      return { status: canary.searchStatus, ok: false, async json() { return JSON.parse(text) as unknown; }, async text() { return text; } };
+    }
+    const thread = canary.threads?.[(parsed.searchParams.get('q') ?? '').replace(/^rfc822msgid:/u, '')];
+    return { status: 200, ok: true,
+      async json() { return thread ? { messages: [{ id: `m-${thread}`, threadId: thread }] } : { resultSizeEstimate: 0 }; },
+      async text() { return '{}'; } };
   }
   return {
     status: 404, ok: false,
@@ -240,6 +259,67 @@ describe('D-127 P1.3 — buildGmailRfc5322', () => {
     );
     expect(out).toMatch(/Date: Mon, 01 Jan 2024 10:00:00 \+0000/);
     expect(out).not.toContain(' GMT\r\n');
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// D-408 — a reply sent from Recued joins the email's thread
+// ────────────────────────────────────────────────────────────────
+
+// Gmail files a message into a thread only when the request names it ("Managing threads"): the headers thread a reply
+// for its recipient, not in the sender's own Gmail. Email chat named its thread (D-318); every other reply named none.
+describe('D-408 — a reply sent from Recued joins the email\'s thread in the owner\'s Gmail', () => {
+  const reply: OutgoingMessage = { ...minimalMsg, subject: 'Re: Lease renewal', in_reply_to: '<Offer@Example.test>',
+    references: ['<Offer@Example.test>'] };
+  /** Each Message-ID the mailbox holds names its own thread, so a send into the wrong one is told apart. */
+  const threads = { 'Offer@Example.test': 'thread-offer', 'other@example.test': 'thread-other' };
+  const sent = (log: SendCall[]) => log.filter((c) => c.url.endsWith('/messages/send'))
+    .map((c) => JSON.parse(c.body ?? '{}') as { raw?: string; threadId?: string });
+  const searched = (log: SendCall[]) => log.filter((c) => c.url.includes('/users/me/messages?'))
+    .map((c) => new URL(c.url).searchParams.get('q'));
+
+  it('names the thread of the email it answers, found by that email\'s Message-ID', async () => {
+    const log: SendCall[] = [];
+    const provider = newSender({}, makeSendFetcher({ status: 200, body: { id: 'gm-1', threadId: 'thread-offer' }, threads }, log));
+    assertSendCapable(provider);
+    const meta = await provider.send(reply);
+    expect(searched(log)).toEqual(['rfc822msgid:Offer@Example.test']);
+    expect(sent(log)).toEqual([expect.objectContaining({ threadId: 'thread-offer', raw: expect.any(String) })]);
+    expect(meta.thread_id).toBe('thread-offer');
+  });
+
+  it('takes email chat\'s own thread as given, and searches nothing', async () => {
+    const log: SendCall[] = [];
+    const provider = newSender({}, makeSendFetcher({ status: 200, body: { id: 'gm-1', threadId: 'thread-chat' }, threads }, log));
+    assertSendCapable(provider);
+    await provider.send({ ...reply, thread_id: 'thread-chat' });
+    expect(searched(log)).toEqual([]);
+    expect(sent(log)).toEqual([expect.objectContaining({ threadId: 'thread-chat' })]);
+  });
+
+  it('starts a thread of its own when the mailbox holds no such email; a new message searches nothing', async () => {
+    const log: SendCall[] = [];
+    const provider = newSender({}, makeSendFetcher({ status: 200, body: { id: 'gm-1', threadId: 'new' }, threads }, log));
+    assertSendCapable(provider);
+    await provider.send({ ...reply, in_reply_to: '<gone@example.test>' });
+    await provider.send(minimalMsg);
+    expect(searched(log)).toEqual(['rfc822msgid:gone@example.test']);
+    expect(sent(log)).toHaveLength(2);
+    for (const body of sent(log)) expect(body).not.toHaveProperty('threadId');
+  });
+
+  it('⛔ sends nothing when the search is refused or fails, and says nothing was sent', async () => {
+    const cases = [[503, 'MAIL_SEND_NETWORK_FAILED'], [429, 'MAIL_SEND_NETWORK_FAILED'], [401, 'MAIL_SEND_AUTH_FAILED'],
+      [403, 'MAIL_SEND_AUTH_FAILED'], ['throws', 'MAIL_SEND_NETWORK_FAILED']] as const;
+    for (const [searchStatus, code] of cases) {
+      const log: SendCall[] = [];
+      const provider = newSender({}, makeSendFetcher({ status: 200, body: { id: 'gm-1' }, threads, searchStatus }, log));
+      assertSendCapable(provider);
+      const error = await provider.send(reply).catch((e: unknown) => e);
+      expect(error, String(searchStatus)).toBeInstanceOf(IngredientError);
+      expect(error, String(searchStatus)).toMatchObject({ code, details: { not_sent: true } });
+      expect(sent(log), String(searchStatus)).toEqual([]);
+    }
   });
 });
 

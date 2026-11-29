@@ -3,9 +3,9 @@ import { createMailFind, MAIL_FIND_STYLES } from './mail-find.js';
 import type { FilePreviewCallers } from '../files/file-preview.js';
 import type {
   CollectionRecord, MailConversationItem, MailConversationRequest, MailConversationSnapshot,
-  MailMessageRef, MailMessageSnapshot, MailMessageState, MailMessageStateChange, MailMessageStateResult,
+  MailMessageRef, MailMessageSnapshot, MailMessageState, MailMessageStateChange, MailMessageStateResult, MailDraft, MailDraftSummary,
 } from '@recued/contracts';
-import { deriveReplyAllValues, deriveForwardValues } from '@recued/contracts';
+import { deriveReplyAllValues, deriveForwardValues, normalizeMailReplyMessageId } from '@recued/contracts';
 import { e, formatClientDateTime, MAIL_COMPOSE_STYLES, renderActionIcon } from '@recued/ui-shared';
 import { mountMailCompose, type MailComposeDeps, type MailComposeMount, type MailComposeSubmitOutcome } from '../mail/mail-compose-host.js';
 import type { MailRecoveryEntry } from '../mail/compose-recovery.js';
@@ -15,6 +15,7 @@ import type { SelectedContactContext } from '../contacts/contact-context.js';
 import { checkDraftOrigin, mailDraftOrigin } from './draft-origin.js';
 import { sameReminderMailReference } from '@recued/contracts';
 import { createMailFollowUpSurface, type MailFollowUpCallers } from '../mail/mail-follow-up-surface.js';
+import { mailDraftRecipients, readMailDraftPage } from '../mail/mail-draft-search.js';
 
 export interface MailMessageCallers {
   followUps?: MailFollowUpCallers;
@@ -61,12 +62,15 @@ export const MAIL_MESSAGE_STYLES = MAIL_ATTACHMENTS_STYLES + MAIL_FIND_STYLES + 
 .data-mail-message pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.65; }
 .data-mail-message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .data-mail-message-actions .data-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
-.data-mail-message-actions .data-mail-message-refresh { min-width: 42px; min-height: 42px; }
 .data-mail-message-note { margin: 0; color: var(--fg-muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .data-mail-message-more { display: contents; }
 .data-mail-message-menu { order: 1; flex-basis: 100%; min-width: 0; padding: 6px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-.data-mail-message-menu .data-button { justify-content: start; width: 100%; text-align: left; }
+.data-mail-message-menu .data-button { justify-content: start; min-width: 0; width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .data-mail-message-menu p { grid-column: 1 / -1; padding: 4px 6px; margin: 0; }
+.data-mail-message-drafts { grid-template-columns: minmax(0, 1fr); }
+.data-mail-message-drafts .data-button { display: grid; gap: 2px; justify-content: stretch; overflow-wrap: anywhere; }
+.data-mail-message-drafts small { color: var(--fg-muted); }
+.data-mail-message-body-tools { display: grid; justify-items: start; gap: 8px; }
 .data-mail-conversation-older { justify-self: start; }
 @media (max-width: 720px) {
   .data-mail-conversation-layout { grid-template-columns: minmax(0, 1fr); }
@@ -91,8 +95,11 @@ export const createMailMessageSurface = (opts: {
   onRemind?(message: MailMessageSnapshot, isCurrent: () => boolean): Promise<void>;
   reminderHtml?(message: MailMessageSnapshot): string;
   reminderLifecycle?: { beforeLeave(): boolean; hasDraft(): boolean; pending(): boolean; reset(): void };
-  /** D-406 (Q5) — "Chat about this": a new chat with this email added to it, as "Add records" adds one. */
+  /** Open the linked Chat with the currently selected email. */
   onChat?(ref: MailMessageRef, message: MailMessageSnapshot, isCurrent: () => boolean): Promise<void>;
+  /** D-408 — true when this email's thread already has a Chat with history: the button says "Continue in Chat". */
+  chatContinues?(ref: MailMessageRef): Promise<boolean>;
+  followWorkHref?(ref: MailMessageRef): string;
   openReceivedReply?(ref: import('@recued/contracts').ReminderMailReference): void;
   onExistingEvent?(): boolean;
   files?: FilePreviewCallers;
@@ -116,7 +123,10 @@ export const createMailMessageSurface = (opts: {
   let error: string | null = null, conversationError: string | null = null;
   let notice = '';
   let moreOpen = false, mutating = false, stateNeedsCheck = false;
+  let draftsOpen = false, checkingDrafts = false, draftCheckFailed = false, draftCheck = 0;
+  let replyDrafts: MailDraftSummary[] = [];
   let workOpening: 'task' | 'note' | 'event' | 'chat' | 'reminder' | null = null;
+  const chatContinuation = new Map<string, boolean | 'pending'>();
   let uncertainIdentity: string | null = null;
   let generation = 0, readGeneration = 0;
   let disposed = false;
@@ -130,18 +140,72 @@ export const createMailMessageSurface = (opts: {
   const action = (name: string): string => `${opts.actionAttr}="mail-message-${name}"`;
   const busy = (pending: boolean): string => pending ? ' aria-disabled="true" aria-busy="true"' : '';
   const paint = (): void => opts.render();
+  /** "Continue in Chat" once the thread's Chat is known to have history; asked once per email, after rendering. */
+  const chatLabel = (current: MailMessageRef): string => {
+    const key = JSON.stringify([current.slug, current.record_id]);
+    const known = chatContinuation.get(key);
+    if (known === undefined && opts.chatContinues) {
+      chatContinuation.set(key, 'pending');
+      void opts.chatContinues(current).then(value => {
+        if (chatContinuation.get(key) !== 'pending') return;
+        chatContinuation.set(key, value);
+        if (value && !disposed) paint();
+      }, () => { if (chatContinuation.get(key) === 'pending') chatContinuation.set(key, false); });
+    }
+    return known === true ? 'Continue in Chat' : 'Chat about this';
+  };
+  const clearReplyDrafts = (): void => {
+    draftCheck++;
+    replyDrafts = [];
+    draftsOpen = checkingDrafts = draftCheckFailed = false;
+  };
+  const refreshReplyDrafts = async (): Promise<void> => {
+    const list = opts.compose?.drafts?.list;
+    const target = ref;
+    const messageId = normalizeMailReplyMessageId(snapshot?.reply_draft_message_id);
+    if (!target || !list || !messageId) { clearReplyDrafts(); return; }
+    const check = ++draftCheck;
+    const current = (): boolean => !disposed && check === draftCheck && ref === target
+      && snapshot?.reply_draft_message_id === messageId;
+    checkingDrafts = true;
+    draftCheckFailed = false;
+    paint();
+    try {
+      const found = new Map<string, MailDraftSummary>();
+      let cursor: string | null = null;
+      do {
+        const page = await readMailDraftPage(list, {
+          sender_mail_instance: target.slug, in_reply_to: messageId, limit: 25, ...(cursor ? { cursor } : {}),
+        }, current);
+        if (!page || !current()) return;
+        for (const row of page.drafts) {
+          if (row.sender_mail_instance !== target.slug || found.has(row.draft_id)) {
+            throw new Error('The saved replies could not be confirmed for this email.');
+          }
+          found.set(row.draft_id, row);
+        }
+        cursor = page.next_cursor;
+      } while (cursor !== null);
+      replyDrafts = [...found.values()].sort((a, b) => b.updated_at - a.updated_at || a.draft_id.localeCompare(b.draft_id));
+      if (replyDrafts.length < 2) draftsOpen = false;
+    } catch {
+      if (current()) draftCheckFailed = true;
+    } finally {
+      if (current()) { checkingDrafts = false; paint(); }
+    }
+  };
   const find = createMailFind({ document: opts.document, root: opts.root, actionAttr: opts.actionAttr, render: paint, onSearchEverywhere: opts.onSearchEverywhere });
   const attachments = createMailAttachmentsSurface({ document: opts.document, get: opts.callers.attachments, files: opts.files,
     actionAttr: opts.actionAttr, render: paint });
   const focusComposeAction = (): void => {
     (opts.document.querySelector<HTMLButtonElement>(`[${opts.actionAttr}="mail-message-${composeTarget}"]`)
       ?? opts.document.querySelector<HTMLButtonElement>(`[${opts.actionAttr}="mail-message-reply"]`)
-      ?? opts.document.querySelector<HTMLButtonElement>(`[${opts.actionAttr}="mail-message-refresh"]`))?.focus();
+      ?? opts.document.querySelector<HTMLButtonElement>(`[${opts.actionAttr}="mail-message-drafts"], [${opts.actionAttr}="mail-message-more"], [${opts.actionAttr}="mail-message-refresh"]`))?.focus();
   };
   const beforeLeave = (): boolean => {
     if (mutating || followUps?.beforeLeave() === false) return false;
     if (opts.reminderLifecycle?.beforeLeave() === false) return false;
-    if (compose?.state().dialog) { portal?.querySelector<HTMLElement>('[data-mail-compose-ai-brief]')?.focus(); return false; }
+    if (compose?.state().dialog) { portal?.querySelector<HTMLElement>('[data-form-field="body"]:not(:disabled)')?.focus(); return false; }
     return true;
   };
   const cancelCreateOpen = (): void => { createGeneration++; createOpening = false; };
@@ -156,7 +220,10 @@ export const createMailMessageSurface = (opts: {
     portal = opts.document.createElement('div');
     portal.setAttribute('data-mail-reply-compose-portal', '');
     opts.document.body.appendChild(portal);
-    compose = mountMailCompose(portal, { ...opts.compose, onKeptForLater: id => { keptRecoveryId = id; opts.compose?.onKeptForLater?.(id); }, onStateChanged: () => {
+    const drafts = opts.compose.drafts;
+    compose = mountMailCompose(portal, { ...opts.compose,
+      ...(drafts ? { drafts: { ...drafts, changed: () => { drafts.changed?.(); void refreshReplyDrafts(); } } } : {}),
+      onKeptForLater: id => { keptRecoveryId = id; opts.compose?.onKeptForLater?.(id); }, onStateChanged: () => {
       opts.compose?.onStateChanged?.();
       const isOpen = compose?.state().dialog != null;
       if (composeWasOpen && !isOpen && !disposed) {
@@ -175,7 +242,9 @@ export const createMailMessageSurface = (opts: {
     } });
     return compose;
   };
-  const openSaved = async (request: { draftId: string; isCurrent(): boolean; onClosed(): void }): Promise<{ opened: boolean; error?: string }> => {
+  const openSaved = async (request: {
+    draftId: string; isCurrent(): boolean; onClosed(outcome: MailComposeSubmitOutcome | null): void; matches?: (draft: MailDraft) => boolean;
+  }): Promise<{ opened: boolean; error?: string }> => {
       if (disposed || !request.isCurrent()) return { opened: false };
       if (createOpening) return { opened: false, error: 'An email is already opening.' };
       const host = ensureCompose();
@@ -191,7 +260,7 @@ export const createMailMessageSurface = (opts: {
         await host.refresh();
         if (!current()) return { opened: false };
         composeTarget = 'create'; createClosed = request.onClosed;
-        const opened = await host.openSaved(request.draftId, current);
+        const opened = await host.openSaved(request.draftId, current, request.matches);
         if (!opened && current()) createClosed = null;
         return opened ? { opened: true } : { opened: false, error: current() ? 'The saved draft could not be opened. Try again.' : undefined };
       } catch (error) {
@@ -199,6 +268,33 @@ export const createMailMessageSurface = (opts: {
         return { opened: false, error: current() ? humanizeRpcError(error) : undefined };
       } finally { if (seq === createGeneration) createOpening = false; }
     };
+  const openReplyDraft = async (draft: MailDraftSummary): Promise<void> => {
+    const selected = ref;
+    const messageId = normalizeMailReplyMessageId(snapshot?.reply_draft_message_id);
+    const visit = generation;
+    if (!selected || !messageId || !beforeLeave()) return;
+    const current = (): boolean => !disposed && generation === visit && ref === selected
+      && snapshot?.reply_draft_message_id === messageId;
+    error = null;
+    const outcome = await openSaved({
+      draftId: draft.draft_id, isCurrent: current,
+      matches: saved => saved.content.sender_mail_instance === selected.slug
+        && normalizeMailReplyMessageId(saved.content.in_reply_to) === messageId,
+      onClosed: result => {
+        if (!current()) return;
+        draftsOpen = false;
+        if (result) notice = result === 'held' ? 'Reply is waiting for approval.' : 'Reply sent.';
+        paint();
+        opts.root?.querySelector<HTMLElement>('[data-mail-focus="drafts"], [data-mail-focus="reply"], [data-mail-focus="more"]')?.focus();
+        void refreshReplyDrafts();
+      },
+    });
+    if (!outcome.opened && current() && outcome.error) {
+      error = outcome.error;
+      paint();
+      void refreshReplyDrafts();
+    }
+  };
   const followUps = opts.callers.followUps ? createMailFollowUpSurface({
     document: opts.document, callers: opts.callers.followUps, now: opts.now, timeZone: opts.timeZone,
     openDraft: openSaved,
@@ -232,6 +328,7 @@ export const createMailMessageSurface = (opts: {
       if (result.state.identity !== uncertainIdentity) throw new Error('This mailbox changed. Reopen the email from Mail before changing its status.');
       stateNeedsCheck = false; uncertainIdentity = null;
     }
+    if (snapshot?.reply_draft_message_id !== result.reply_draft_message_id) clearReplyDrafts();
     snapshot = result;
     if (result.state?.verified) {
       messages = messages.map(message => message.record_id === current.record_id
@@ -250,6 +347,7 @@ export const createMailMessageSurface = (opts: {
       const result = await opts.callers.get(current);
       if (disposed || root !== generation || request !== readGeneration) return;
       acceptMessage(result, current);
+      void refreshReplyDrafts();
     } catch (err) { if (!disposed && root === generation && request === readGeneration) error = humanizeRpcError(err); }
     finally { if (!disposed && root === generation && request === readGeneration) { loading = false; paint(); } }
   };
@@ -307,7 +405,7 @@ export const createMailMessageSurface = (opts: {
     if (!opts.callers.get) return;
     expectedRead = expected ? { record_id: expected.record_id, received_at: expected.received_at, state: expected.state,
       ...(expected.reminder_ref ? { reminder_ref: expected.reminder_ref } : {}) } : null;
-    generation++; readGeneration++; attachments.reset(); find.reset();
+    generation++; readGeneration++; attachments.reset(); find.reset(); clearReplyDrafts();
     anchor = { slug: next.slug, record_id: next.record_id,
       ...(next.expected_reminder_ref ? { expected_reminder_ref: next.expected_reminder_ref } : {}) }; ref = anchor;
     conversation = null; messages = []; snapshot = null; expanded = true; olderLoaded = false;
@@ -319,12 +417,13 @@ export const createMailMessageSurface = (opts: {
   const select = (id: string, toggle: boolean): void => {
     if (!anchor || !messages.some(message => message.record_id === id) || !beforeLeave() || opening) return;
     if (ref?.record_id === id) { expanded = toggle ? !expanded : true; if (!expanded) { attachments.closePreview(); find.reset(); } paint(); return; }
-    attachments.closePreview(); find.reset(); ref = scoped(id); snapshot = null; notice = ''; expanded = true;
+    attachments.closePreview(); find.reset(); clearReplyDrafts(); ref = scoped(id); snapshot = null; notice = ''; expanded = true;
     moreOpen = false; stateNeedsCheck = false; uncertainIdentity = null;
     syncSelectedRecord(); void read();
   };
   const composeMessage = async (target: 'reply' | 'reply-all' | 'forward'): Promise<void> => {
-    if (!ref || !snapshot || !opts.callers.get || opening || loading || refreshing || mutating || compose?.state().dialog) return;
+    if (!ref || !snapshot || !opts.callers.get || opening || loading || refreshing || mutating || createOpening
+      || checkingDrafts && target === 'reply' || compose?.state().dialog) return;
     if (target === 'forward' ? !snapshot.forward || !deriveForwardValues(snapshot.forward)
       : !snapshot.reply || target === 'reply-all' && !deriveReplyAllValues(snapshot.reply)) return;
     const host = ensureCompose(); if (!host) return;
@@ -412,29 +511,51 @@ export const createMailMessageSurface = (opts: {
   };
   const renderMessage = (): string => {
     const state = snapshot?.state;
-    const pending = loading || opening || refreshing || olderLoading || mutating || workOpening !== null;
-    const more = state && opts.callers.updateState ? `<div class="data-mail-message-more">
-      <button type="button" class="data-button" data-mail-focus="more" ${action('more')} aria-expanded="${moreOpen}"${busy(pending)}>${renderActionIcon('more')}<span>More</span></button>
-      ${moreOpen ? `<div class="data-mail-message-menu" role="group" aria-label="Email actions">
-        <button type="button" class="data-button" data-mail-focus="mark" ${action('mark')}${pending || stateNeedsCheck || !state.can_mark ? ' disabled' : ''}>${state.is_read ? 'Mark as unread' : 'Mark as read'}</button>
+    const pending = loading || opening || refreshing || olderLoading || mutating || createOpening || workOpening !== null;
+    const button = (name: string, label: string, icon?: Parameters<typeof renderActionIcon>[0], disabled = pending): string =>
+      `<button type="button" class="data-button" data-mail-focus="${name}" ${action(name)}${busy(disabled)}>${icon ? renderActionIcon(icon) : ''}<span>${label}</span></button>`;
+    const canReply = !!snapshot?.reply && !!opts.compose;
+    const canForward = !!snapshot?.forward && !!opts.compose && !!deriveForwardValues(snapshot.forward);
+    const forward = canForward ? button('forward', opening && composeTarget === 'forward' ? 'Checking email…' : 'Forward', 'forward') : '';
+    const reply = canReply ? button('reply', opening && composeTarget === 'reply' ? 'Checking reply…'
+      : checkingDrafts ? 'Checking drafts…' : 'Reply', 'reply', pending || checkingDrafts) : '';
+    const draftAction = replyDrafts.length ? `<button type="button" class="data-button" data-mail-focus="drafts" ${action('drafts')}
+      ${replyDrafts.length > 1 ? ` aria-expanded="${draftsOpen}"` : ''}${busy(pending || checkingDrafts)}>${renderActionIcon('save')}<span>Open draft</span></button>` : '';
+    const draftChoices = draftsOpen && replyDrafts.length > 1 ? `<div class="data-mail-message-menu data-mail-message-drafts" role="group" aria-label="Saved replies to this email">
+      ${replyDrafts.map(row => `<button type="button" class="data-button" data-mail-focus="draft:${e(row.draft_id)}" data-mail-draft-id="${e(row.draft_id)}" ${action('open-draft')}${busy(pending || checkingDrafts)}>
+        <strong>${e(row.subject || 'Untitled draft')}</strong>
+        <small>${e([mailDraftRecipients(row), formatClientDateTime(row.updated_at, { includeSeconds: false })].filter(Boolean).join(' · '))}</small>
+      </button>`).join('')}
+    </div>` : '';
+    const primary = draftAction || reply || forward;
+    const menuActions = [
+      draftAction && canReply ? button('reply', 'Start another reply', 'reply', pending || checkingDrafts) : '',
+      canReply && snapshot?.reply && deriveReplyAllValues(snapshot.reply)
+        ? button('reply-all', opening && composeTarget === 'reply-all' ? 'Checking reply…' : 'Reply all', 'reply-all') : '',
+      primary !== forward ? forward : '',
+      snapshot && ref && opts.followWorkHref ? `<a class="data-button" data-mail-focus="follow-work" href="${e(opts.followWorkHref(ref))}">Follow this work</a>` : '',
+      snapshot?.reminder_ref && followUps && messages.find(item => item.record_id === snapshot!.record_id)?.direction === 'outbound'
+        ? button('follow-up', 'Follow up if no reply') : '',
+      snapshot?.reminder_ref && opts.onRemind ? button('remind', workOpening === 'reminder' ? 'Checking reminders…' : 'Remind me') : '',
+      snapshot && opts.onCreateTask ? button('create-task', workOpening === 'task' ? 'Opening task…' : 'Create task') : '',
+      snapshot && opts.onCreateNote ? button('create-note', workOpening === 'note' ? 'Opening note…' : 'Add note') : '',
+      snapshot && opts.onCreateEvent && opts.callers.get ? button('create-event', workOpening === 'event' ? 'Checking email…' : 'Create event', 'booking') : '',
+      state && opts.callers.updateState ? `<button type="button" class="data-button" data-mail-focus="mark" ${action('mark')}${pending || stateNeedsCheck || !state.can_mark ? ' disabled' : ''}>${state.is_read ? 'Mark as unread' : 'Mark as read'}</button>
         <button type="button" class="data-button" data-mail-focus="star" ${action('star')}${pending || stateNeedsCheck || !state.can_flag ? ' disabled' : ''}>${state.is_flagged ? 'Remove star' : 'Star email'}</button>
-        ${stateNeedsCheck ? '<p class="data-mail-message-note">Refresh this email to check whether the change was applied.</p>' : state.unavailable_reason ? `<p class="data-mail-message-note">${e(state.unavailable_reason)}</p>` : ''}
-      </div>` : ''}</div>` : '';
-    const controls = `<div class="data-mail-message-actions">${snapshot?.reply && opts.compose
-      ? `<button type="button" class="data-button" data-mail-focus="reply" ${action('reply')}${busy(pending)}>${renderActionIcon('reply')}<span>${opening && composeTarget === 'reply' ? 'Checking reply…' : 'Reply'}</span></button>
-        ${deriveReplyAllValues(snapshot.reply) ? `<button type="button" class="data-button" data-mail-focus="reply-all" ${action('reply-all')}${busy(pending)}>${renderActionIcon('reply-all')}<span>${opening && composeTarget === 'reply-all' ? 'Checking reply…' : 'Reply all'}</span></button>` : ''}` : ''}
-      ${snapshot?.forward && opts.compose && deriveForwardValues(snapshot.forward) ? `<button type="button" class="data-button" data-mail-focus="forward" ${action('forward')}${busy(pending)}>${renderActionIcon('forward')}<span>${opening && composeTarget === 'forward' ? 'Checking email…' : 'Forward'}</span></button>` : ''}
-      ${snapshot && ref && opts.onChat ? `<button type="button" class="data-button" data-mail-focus="chat" ${action('chat')}${busy(pending)}>${workOpening === 'chat' ? 'Opening chat…' : 'Chat about this'}</button>` : ''}
-      ${snapshot?.reminder_ref && followUps && messages.find(item => item.record_id === snapshot!.record_id)?.direction === 'outbound'
-        ? `<button type="button" class="data-button" data-mail-focus="follow-up" ${action('follow-up')}${busy(pending)}>Follow up if no reply</button>` : ''}
-      ${snapshot?.reminder_ref && opts.onRemind ? `<button type="button" class="data-button" data-mail-focus="remind" ${action('remind')}${busy(pending)}>${workOpening === 'reminder' ? 'Checking reminders…' : 'Remind me'}</button>` : ''}
-      ${snapshot && opts.onCreateTask ? `<button type="button" class="data-button" data-mail-focus="create-task" ${action('create-task')}${busy(pending)}>${workOpening === 'task' ? 'Opening task…' : 'Create task'}</button>` : ''}
-      ${snapshot && opts.onCreateNote ? `<button type="button" class="data-button" data-mail-focus="create-note" ${action('create-note')}${busy(pending)}>${workOpening === 'note' ? 'Opening note…' : 'Add note'}</button>` : ''}
-      ${snapshot && opts.onCreateEvent && opts.callers.get ? `<button type="button" class="data-button" data-mail-focus="create-event" ${action('create-event')}${busy(pending)}>${renderActionIcon('booking')}<span>${workOpening === 'event' ? 'Checking email…' : 'Create event'}</span></button>` : ''}
-      ${find.renderTrigger()}${more}<button type="button" class="data-button data-mail-message-refresh" data-mail-focus="refresh" ${action('refresh')} aria-label="Refresh email" title="Refresh email"${busy(pending)}>${renderActionIcon('refresh')}</button></div>`;
+        ${stateNeedsCheck ? '<p class="data-mail-message-note">Refresh this email to check whether the change was applied.</p>' : state.unavailable_reason ? `<p class="data-mail-message-note">${e(state.unavailable_reason)}</p>` : ''}` : '',
+      snapshot ? button('refresh', 'Refresh email', 'refresh') : '',
+      draftCheckFailed ? button('retry-drafts', 'Retry saved drafts') : '',
+    ].join('');
+    const more = menuActions ? `<div class="data-mail-message-more">
+      <button type="button" class="data-button" data-mail-focus="more" ${action('more')} aria-expanded="${moreOpen}"${busy(pending)}>${renderActionIcon('more')}<span>More</span></button>
+      ${moreOpen ? `<div class="data-mail-message-menu" role="group" aria-label="Email actions">${menuActions}</div>` : ''}</div>` : '';
+    const controls = `<div class="data-mail-message-actions">${primary}
+      ${snapshot && ref && opts.onChat ? button('chat', workOpening === 'chat' ? 'Opening chat…' : chatLabel(ref)) : ''}
+      ${more}${draftChoices}${snapshot ? '' : button('refresh', 'Refresh email', 'refresh')}</div>`;
     return `<article class="data-mail-message" aria-label="Email message" aria-busy="${loading}">
       ${controls}${loading ? '<p role="status">Reading email…</p>' : ''}${error ? `<p role="alert" tabindex="-1" data-mail-focus="error">${e(error)}</p>` : ''}
       ${notice ? `<p role="status">${e(notice)}</p>` : ''}
+      ${draftCheckFailed ? '<p class="data-mail-message-note" role="status">Saved replies could not be checked. Retry from More.</p>' : ''}
       ${mutating ? '<p role="status">Updating email…</p>' : ''}
       ${state ? `<p class="data-mail-message-note" aria-label="Email status">${stateNeedsCheck ? 'Last confirmed: ' : state.verified ? '' : 'Last synced: '}${state.is_read ? 'Read' : 'Unread'}${state.is_flagged ? ' · Starred' : ''}</p>` : ''}
       ${snapshot ? `<dl><dt>From</dt><dd>${e(snapshot.from)}</dd><dt>To</dt><dd>${e(snapshot.to.join(', '))}</dd>
@@ -443,7 +564,7 @@ export const createMailMessageSurface = (opts: {
       ${snapshot.forward_unavailable_reason && snapshot.forward_unavailable_reason !== snapshot.reply_unavailable_reason ? `<p class="data-mail-message-note">${e(snapshot.forward_unavailable_reason)}</p>` : ''}
       ${snapshot.read === 'stored' ? '<p class="data-mail-message-note">Showing the stored copy.</p>' : ''}
       ${snapshot.body_truncated ? '<p role="status" class="data-mail-message-note">Showing the beginning of this long email. AI reply drafting is unavailable for a partial message.</p>' : ''}
-      ${snapshot.body === null ? '<p role="status">The email body is unavailable.</p>' : `<pre data-mail-message-body tabindex="0" aria-label="Email text">
+      ${snapshot.body === null ? '<p role="status">The email body is unavailable.</p>' : `<div class="data-mail-message-body-tools">${find.renderTrigger()}</div><pre data-mail-message-body tabindex="0" aria-label="Email text">
 ${find.renderBody()}</pre>`}` : ''}
       ${snapshot ? opts.reminderHtml?.(snapshot) ?? '' : ''}
       ${attachments.render()}
@@ -451,7 +572,8 @@ ${find.renderBody()}</pre>`}` : ''}
   };
   const reset = (): void => {
     opts.reminderLifecycle?.reset(); followUps?.reset();
-    attachments.reset(); find.reset(); generation++; readGeneration++; anchor = null; ref = null; conversation = null; messages = []; snapshot = null; expectedRead = null;
+    attachments.reset(); find.reset(); clearReplyDrafts(); generation++; readGeneration++; anchor = null; ref = null; conversation = null; messages = []; snapshot = null; expectedRead = null;
+    chatContinuation.clear();
     cancelCreateOpen();
     loading = false; opening = false; refreshing = false; olderLoading = false; olderLoaded = false; error = null; conversationError = null; notice = '';
     moreOpen = false; mutating = false; workOpening = null; stateNeedsCheck = false; uncertainIdentity = null;
@@ -479,6 +601,17 @@ ${find.renderBody()}</pre>`}` : ''}
     open,
     captureReading,
     snapshotReading, resumeReading,
+    focusWorkAction: (key: 'create-task' | 'create-note' | 'create-event'): HTMLElement | null => {
+      if (!opts.root || !snapshot || !expanded) return null;
+      if (!moreOpen) {
+        draftsOpen = false;
+        moreOpen = true;
+        paint();
+      }
+      const control = opts.root.querySelector<HTMLElement>(`[data-mail-focus="${key}"]`);
+      control?.focus({ preventScroll: true });
+      return control;
+    },
     /** Resume the canonical saved draft in the same composer used for replies
      * and contact email. The search owns cancellation and return focus. */
     openSaved,
@@ -508,6 +641,8 @@ ${find.renderBody()}</pre>`}` : ''}
       contactContext?: SelectedContactContext;
       brief?: string;
       focusAi?: boolean;
+      /** Release the caller’s modal after mailbox checks and before the composer takes focus. */
+      beforePresent?(): void;
       isCurrent(): boolean;
       onClosed(outcome: MailComposeSubmitOutcome | null): void;
     }): Promise<{ opened: boolean; error?: string }> {
@@ -520,10 +655,11 @@ ${find.renderBody()}</pre>`}` : ''}
         return { opened: false, error: 'Finish or close your open email before starting another.' };
       }
       const seq = ++createGeneration, owner = generation;
+      const current = () => !disposed && seq === createGeneration && owner === generation && request.isCurrent();
       createOpening = true;
       try {
         const readiness = await host.refresh();
-        if (disposed || seq !== createGeneration || owner !== generation || !request.isCurrent()) return { opened: false };
+        if (!current()) return { opened: false };
         if (host.state().dialog) return { opened: false, error: 'Finish or close your open email before starting another.' };
         if (readiness.status !== 'ready' && readiness.status !== 'draft_only') {
           return { opened: false, error: readiness.status === 'none'
@@ -531,6 +667,10 @@ ${find.renderBody()}</pre>`}` : ''}
             : readiness.status === 'read_only'
               ? 'Your mailboxes are read-only. Enable sending or draft access in Connections.'
               : 'Your mail accounts could not be checked. Try Email again.' };
+        }
+        if (request.beforePresent) {
+          request.beforePresent();
+          if (!current()) return { opened: false };
         }
         composeTarget = 'create'; createClosed = request.onClosed;
         if (!host.openCreate({ to: request.to, ...(request.contactContext ? { contactContext: request.contactContext } : {}),
@@ -592,7 +732,16 @@ ${find.renderBody()}</pre>`}` : ''}
       if (name === 'mail-message-watches' && beforeLeave()) followUps?.open(null);
       if (name === 'mail-message-follow-up' && snapshot?.reminder_ref && !loading && !opening && beforeLeave()) followUps?.open(snapshot.reminder_ref);
       if (attachments.handleAction(name, target)) return;
-      if (name === 'mail-message-more' && !loading && !opening && !refreshing) { moreOpen = !moreOpen; paint(); }
+      if (name === 'mail-message-more' && !loading && !opening && !refreshing && !createOpening) { moreOpen = !moreOpen; draftsOpen = false; paint(); }
+      if (name === 'mail-message-retry-drafts' && !checkingDrafts) void refreshReplyDrafts();
+      if (name === 'mail-message-drafts' && !loading && !opening && !refreshing && !createOpening && !checkingDrafts) {
+        if (replyDrafts.length === 1) void openReplyDraft(replyDrafts[0]!);
+        else if (replyDrafts.length > 1) { draftsOpen = !draftsOpen; moreOpen = false; paint(); }
+      }
+      if (name === 'mail-message-open-draft' && draftsOpen && !loading && !opening && !refreshing && !createOpening && !checkingDrafts) {
+        const draft = replyDrafts.find(row => row.draft_id === target?.getAttribute('data-mail-draft-id'));
+        if (draft) void openReplyDraft(draft);
+      }
       if (name === 'mail-message-mark') void changeState('read');
       if (name === 'mail-message-star') void changeState('star');
       if (name === 'mail-message-refresh' && ref && !opening && !loading && !refreshing && beforeLeave()) void read();
@@ -626,7 +775,19 @@ ${find.renderBody()}</pre>`}` : ''}
       }
     },
     handleInput: find.handleInput,
-    handleKeyDown: find.handleKeyDown,
+    handleKeyDown: (event: KeyboardEvent): boolean => {
+      if (find.handleKeyDown(event)) return true;
+      const active = opts.document.activeElement;
+      if (event.key !== 'Escape' || (!moreOpen && !draftsOpen)
+        || !active?.closest('.data-mail-message-actions') || !opts.root?.contains(active)) return false;
+      const focus = draftsOpen ? 'drafts' : 'more';
+      moreOpen = draftsOpen = false;
+      paint();
+      opts.root.querySelector<HTMLElement>(`[data-mail-focus="${focus}"]`)?.focus();
+      event.preventDefault();
+      event.stopPropagation();
+      return true;
+    },
     captureFind: find.capture,
     captureFindState: find.snapshot,
     restoreFindState: find.restore,
@@ -670,6 +831,8 @@ ${find.renderBody()}</pre>`}` : ''}
       if (!previous || previous.slug !== ref?.slug || previous.record_id !== ref.record_id) return;
       const target = Array.from(root.querySelectorAll<HTMLElement>('[data-mail-focus]'))
         .find(node => node.getAttribute('data-mail-focus') === previous.key)
+        ?? (previous.key.startsWith('draft:') ? root.querySelector<HTMLElement>('[data-mail-focus="drafts"]') : null)
+        ?? (previous.key === 'drafts' || previous.key === 'reply' ? root.querySelector<HTMLElement>('[data-mail-focus="reply"], [data-mail-focus="drafts"]') : null)
         ?? (previous.key === 'mark' || previous.key === 'star' ? root.querySelector<HTMLElement>('[data-mail-focus="more"]') : null)
         ?? (previous.key === 'reply' || previous.key === 'reply-all' || previous.key === 'forward' ? root.querySelector<HTMLElement>('[data-mail-focus="error"]') : null);
       target?.focus({ preventScroll: true });

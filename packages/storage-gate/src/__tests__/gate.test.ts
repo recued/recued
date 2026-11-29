@@ -194,3 +194,84 @@ describe('createStorageGate', () => {
     expect(captured.slice(0, 2)).toEqual([1, 2]);
   });
 });
+
+// D-403 — a surface with no quota of its own (the owner's mail and calendar copies): the owner,
+// 2026-11-27, "the storage should be as much as the user or system allows".
+describe('createStorageGate — limited by the disk (`room`)', () => {
+  const disk = (room: { headroom: number | null; level: 'ok' | 'low' | 'full' }) => {
+    let current = room;
+    return { set: (next: typeof room) => { current = next; }, room: () => current };
+  };
+
+  it('has no quota of its own: what it holds plus the room the disk has left, and no reserve', () => {
+    const d = disk({ headroom: mb(4096), level: 'ok' });
+    const g = createStorageGate({ surface: 'collection:mail:work', quota: 1, reservePct: 0, room: d.room });
+    g.setUsed(mb(1024));
+    const info = g.info();
+    expect(info.limit).toBe('disk');
+    expect(info.quota).toBe(mb(1024) + mb(4096));
+    expect(info.reserve).toBe(0);
+    expect(info.state).toBe('running');
+    // ⛔ The old fixed quota made a mailbox "under pressure" at 80% of 512 MB; this one is not,
+    // however much it holds, while the disk has room.
+    g.setUsed(mb(100_000));
+    expect(g.info().state).toBe('running');
+  });
+
+  it('follows the disk, and a read alone moves it when the disk changed elsewhere', () => {
+    const d = disk({ headroom: mb(4096), level: 'ok' });
+    const g = createStorageGate({ surface: 'collection:mail:work', quota: 1, reservePct: 0, room: d.room });
+    const seen: string[] = [];
+    g.onStateChange((e) => seen.push(`${e.previous}->${e.next}`));
+    d.set({ headroom: mb(900), level: 'low' });
+    expect(g.info().state).toBe('pressure_managed');
+    d.set({ headroom: 0, level: 'full' });
+    expect(g.info().state).toBe('writes_blocked');
+    d.set({ headroom: mb(8192), level: 'ok' });
+    expect(g.info().state).toBe('running');
+    expect(seen).toEqual(['running->pressure_managed', 'pressure_managed->writes_blocked', 'writes_blocked->running']);
+  });
+
+  it('refuses a write at the floor, and one the disk has no room for', () => {
+    const d = disk({ headroom: mb(10), level: 'low' });
+    const g = createStorageGate({ surface: 'collection:mail:work', quota: 1, reservePct: 0, room: d.room });
+    expect(g.canWrite(mb(5)).ok).toBe(true);
+    expect(g.canWrite(mb(11))).toMatchObject({ ok: false, reason: 'storage_pressure' });
+    d.set({ headroom: 0, level: 'full' });
+    expect(g.canWrite(1)).toMatchObject({ ok: false, reason: 'writes_blocked' });
+  });
+
+  it('an unmeasured disk leaves it open: no ceiling to show, every write taken', () => {
+    const g = createStorageGate({ surface: 'collection:mail:work', quota: 1, reservePct: 0,
+      room: () => ({ headroom: null, level: 'ok' }) });
+    g.setUsed(mb(50));
+    expect(g.info()).toMatchObject({ quota: 0, state: 'running', limit: 'disk' });
+    expect(g.canWrite(mb(10_000)).ok).toBe(true);
+  });
+
+  it('a room that throws or answers nonsense reads as unmeasured, never as a full disk', () => {
+    const throwing = createStorageGate({ surface: 'a', quota: 1, reservePct: 0, room: () => { throw new Error('statfs'); } });
+    expect(throwing.info()).toMatchObject({ state: 'running', quota: 0 });
+    const nonsense = createStorageGate({ surface: 'b', quota: 1, reservePct: 0,
+      room: () => ({ headroom: Number.NaN, level: 'sideways' as never }) });
+    expect(nonsense.info()).toMatchObject({ state: 'running', quota: 0 });
+    expect(nonsense.canWrite(1).ok).toBe(true);
+  });
+
+  it('takes no quota or reserve from reconfigure, and a halt still wins', () => {
+    const d = disk({ headroom: mb(4096), level: 'ok' });
+    const g = createStorageGate({ surface: 'collection:mail:work', quota: 1, reservePct: 0, room: d.room });
+    g.reconfigure({ quota: mb(1), reservePct: 50 });
+    expect(g.info()).toMatchObject({ quota: mb(4096), reserve: 0, state: 'running' });
+    g.halt('kill switch');
+    d.set({ headroom: 0, level: 'full' });
+    expect(g.info().state).toBe('halted');
+  });
+
+  it('a quota gate is unchanged: no limit field, its own thresholds', () => {
+    const g = createStorageGate({ surface: 'cache', quota: mb(200), reservePct: 5 });
+    expect(g.info().limit).toBeUndefined();
+    g.setUsed(g.info().pressureAt);
+    expect(g.info().state).toBe('pressure_managed');
+  });
+});

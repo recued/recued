@@ -1707,6 +1707,7 @@ describe('D-201 Slices 1 / 5A / 5B2B / 7D / 7E / 8A / 8G webhook control-plane R
       'webhook.delivery.event.get',
       'webhook.delivery.rejected.list',
       'webhook.delivery.retention.prune',
+      'webhook.delivery.keep',
       'webhook.delivery.dead_letter.list',
       'webhook.delivery.dead_letter.requeue',
       'webhook.delivery.dead_letter.resolve',

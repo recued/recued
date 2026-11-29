@@ -145,7 +145,7 @@ export interface PreflightCheckpointContext {
    *  Recorded when the run was held, so the ask every channel receives (Telegram, Slack, email,
    *  the top-bar tray) says it too, where a single hold's text named only the action. Display
    *  only, like `value_labels`: not checked by the guard below, and read defensively. */
-  held_details?: ReadonlyArray<{ readonly label: string; readonly value: string }>;
+  held_details?: ReadonlyArray<{ readonly label: string; readonly value: string; readonly ai_written?: true }>;
   /** D-336 slice G — the notes already in memory a held `memory.write` meets, found when it
    *  was held, so every channel's ask says what it contradicts. Display only, like
    *  `value_labels`: not checked by the guard below, and read defensively
@@ -182,6 +182,16 @@ export interface PreflightCheckpointContext {
    *  that the answer could cover, and then the ask offers it in place of "Allow this session"; the
    *  answer grants exactly this. Read defensively (`readKindGrantOffer`). */
   kind_grant?: import('./kind-session-grant.js').KindGrantOffer;
+  /** D-409 slice 2 — the held call's arguments an AI step's output reaches (the top-level keys of its
+   *  `args` or `input`), as the hold read the recipe. Present ⇒ every channel's ask says "Its AI
+   *  decides what it writes." and its card shows each of them, whatever the operation marks
+   *  reviewable, the text whole. Display only, like `value_labels`: not checked by the guard below,
+   *  and read defensively (`readAiWrittenArgs`). */
+  ai_written_args?: readonly string[];
+  /** D-409 ruling 16 — the learned rule this hold's ask offers as "Always allow (30 days / 100 uses)": exactly this
+   *  call, for its recipe and how it was started, once the learner has its three. Present only then; the answer makes
+   *  it if the learner still offers it. Read defensively (`readChainRuleAskOffer`). */
+  chain_rule_offer?: import('./chain-rule.js').ChainRuleAskOffer;
 }
 
 /** D-335 slice B — see `PreflightCheckpointContext.browser_target`. `site` is the page's

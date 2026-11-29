@@ -908,10 +908,12 @@ describe('wrapWithCommitGateway D-177 P1b action-identity stamping', () => {
       },
     )).resolves.toEqual({ callback_url: callbackUrl });
 
+    // D-409 — the admission call names the step it dispatches, as the usage reservation below does.
     expect(evaluateAdmission).toHaveBeenCalledWith(
       'webhook-operation-fixture',
       authorityInput,
       'resource.create',
+      'attach-resource',
     );
     expect(resolveArgsForHash).toHaveBeenCalledWith(
       'webhook-operation-fixture',

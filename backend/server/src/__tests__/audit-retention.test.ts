@@ -10,6 +10,7 @@ import {
 import { createSQLiteCollection } from '../sqlite-collection.js';
 import { ensureAuditIndexes } from '../audit-indexes.js';
 import { createAuditRetention, type AuditRetentionConfig } from '../audit-retention.js';
+import { ensureCommitSchema } from '../memory-schema.js';
 
 const QUOTA = 50 * 1024 * 1024;
 
@@ -673,5 +674,59 @@ describe('createAuditRetention', () => {
     }));
     await retention.run();
     expect(await auditLog.get('retired')).toBeNull();
+  });
+});
+
+// D-403 slice 5 (2026-11-28) — a run's commits go with it, and a run held for a peer's answer is held.
+describe('createAuditRetention — a run\'s commits, and a run held for a peer', () => {
+  it('the age prune takes a pruned run\'s finished commits; never one in flight, in doubt, reviewed, or a failed run\'s', async () => {
+    const db = new Database(':memory:');
+    const auditLog = createAuditLogStore(
+      createSQLiteCollection<AuditEntry>(db, 'audit_entries'),
+      createSQLiteCollection<ActivityEntry>(db, 'audit_activities'),
+    );
+    createSQLiteCollection(db, 'commits');
+    ensureCommitSchema(db);
+    const now = 1_800_000_000_000;
+    const old = now - 60 * 86_400_000;
+    await auditLog.append(mkEntry({ run_id: 'done', started_at: old }));
+    await auditLog.append(mkEntry({ run_id: 'broke', started_at: old, commit_status: 'failed' }));
+    await auditLog.append(mkEntry({ run_id: 'asks-peer', started_at: old, commit_status: 'awaiting_peer' }));
+    const commit = (key: string, request_id: string, status: string, extra: Record<string, unknown> = {}) => db
+      .prepare('INSERT INTO commits (key, data) VALUES (?, ?)').run(key, JSON.stringify({ commit_id: key, request_id, status, dispatched_at: old, ...extra }));
+    commit('c-ok', 'done', 'succeeded'); commit('c-cancelled', 'done', 'cancelled');
+    commit('c-doubt', 'done', 'in_doubt'); commit('c-running', 'done', 'running');
+    commit('c-reviewed', 'done', 'succeeded', { preapproval: { execution_id: 'x' } });
+    commit('c-broke', 'broke', 'succeeded'); commit('c-peer', 'asks-peer', 'succeeded');
+    const retention = createAuditRetention({ db, auditLog, gate: mkGate(), config: () => mkConfig({ retentionDays: 30 }), now: () => now });
+    await retention.run();
+    expect(await auditLog.get('done')).toBeNull();
+    expect(await auditLog.get('broke')).toBeNull();
+    // ⛔ Held for a peer's answer: its checkpoint resumes it, so it stays, commits and all.
+    expect(await auditLog.get('asks-peer')).not.toBeNull();
+    const left = (db.prepare('SELECT key FROM commits ORDER BY key').all() as Array<{ key: string }>).map((r) => r.key);
+    expect(left).toEqual(['c-broke', 'c-doubt', 'c-peer', 'c-reviewed', 'c-running']);
+  });
+
+  it('the size prune takes each run\'s commits with it, and skips a run held for a peer', async () => {
+    const db = new Database(':memory:');
+    const auditLog = createAuditLogStore(
+      createSQLiteCollection<AuditEntry>(db, 'audit_entries'),
+      createSQLiteCollection<ActivityEntry>(db, 'audit_activities'),
+    );
+    createSQLiteCollection(db, 'commits');
+    ensureCommitSchema(db);
+    const now = 1_800_000_000_000;
+    await auditLog.append(mkEntry({ run_id: 'first', started_at: now - 3_000 }));
+    await auditLog.append(mkEntry({ run_id: 'held', started_at: now - 2_000, commit_status: 'awaiting_peer' }));
+    db.prepare('INSERT INTO commits (key, data) VALUES (?, ?)').run('c1', JSON.stringify({ commit_id: 'c1', request_id: 'first', status: 'succeeded', dispatched_at: now }));
+    db.prepare('INSERT INTO commits (key, data) VALUES (?, ?)').run('c2', JSON.stringify({ commit_id: 'c2', request_id: 'held', status: 'succeeded', dispatched_at: now }));
+    // A quota so small that the size pass runs, with no reserve floor to stop it.
+    const retention = createAuditRetention({ db, auditLog, gate: mkGate(),
+      config: () => mkConfig({ retentionDays: null, quotaBytes: 10, pruneAtPct: 1, reservePct: 0 }), now: () => now });
+    await retention.run();
+    expect(await auditLog.get('first')).toBeNull();
+    expect(await auditLog.get('held')).not.toBeNull();
+    expect((db.prepare('SELECT key FROM commits ORDER BY key').all() as Array<{ key: string }>).map((r) => r.key)).toEqual(['c2']);
   });
 });

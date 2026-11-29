@@ -14,6 +14,8 @@ export interface StoredMailFollowUp {
   draft_content: MailDraftContent;
   owner_token_id: string;
   reply_notification_owner_token_id?: string;
+  /** D-408 slice 4 — the paired owner who turned on preparing replies in Chat; revoked, it stops. */
+  reply_preparation_owner_token_id?: string;
   replacement?: { request_id: string; failure_hash: string; content: MailDraftContent; draft_id?: string };
   reschedule?: { request_id: string; request_hash: string };
   task_link_request?: { request_id: string; request_hash: string };
@@ -27,7 +29,7 @@ export const followUpConflict = (): never => {
 const active = "'waiting','needs_attention','draft_ready'";
 interface Row {
   id: string; revision: number; thread_key: string; state: string;
-  check_at: number; ciphertext: string; updated_at: number; schedule_version: number; notify_on_reply: number;
+  check_at: number; ciphertext: string; updated_at: number; schedule_version: number; notify_on_reply: number; prepare_in_chat: number;
   task_key: string | null; task_link_version: number;
 }
 
@@ -49,6 +51,8 @@ export const createMailFollowUpStore = (db: Database.Database, codec: Preapprova
     db.exec('ALTER TABLE mail_follow_ups ADD COLUMN task_key TEXT');
   if (!(db.prepare('PRAGMA table_info(mail_follow_ups)').all() as { name: string }[]).some(column => column.name === 'task_link_version'))
     db.exec('ALTER TABLE mail_follow_ups ADD COLUMN task_link_version INTEGER NOT NULL DEFAULT 0');
+  if (!(db.prepare('PRAGMA table_info(mail_follow_ups)').all() as { name: string }[]).some(column => column.name === 'prepare_in_chat'))
+    db.exec('ALTER TABLE mail_follow_ups ADD COLUMN prepare_in_chat INTEGER NOT NULL DEFAULT 0 CHECK(prepare_in_chat IN (0,1))');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS mail_follow_up_task ON mail_follow_ups(task_key) WHERE task_key IS NOT NULL');
   const row = (id: string) => db.prepare('SELECT * FROM mail_follow_ups WHERE id=?').get(id) as Row | undefined;
   const decode = async (r: Row): Promise<StoredMailFollowUp> => {
@@ -57,6 +61,7 @@ export const createMailFollowUpStore = (db: Database.Database, codec: Preapprova
     if (value?.watch?.id !== r.id || value.watch.revision !== r.revision || value.watch.state !== r.state
       || value.watch.check_at !== r.check_at || value.watch.updated_at !== r.updated_at || value.thread_key !== r.thread_key
       || (value.watch.schedule_version ?? 0) !== r.schedule_version || Number(value.watch.notify_on_reply ?? false) !== r.notify_on_reply
+      || Number(value.watch.prepare_in_chat ?? false) !== r.prepare_in_chat
       || (value.watch.task_link_version ?? 0) !== r.task_link_version
       || (value.watch.task_ref ? !readMailFollowUpTaskRef(value.watch.task_ref) || taskKey(value.watch.task_ref) !== r.task_key : r.task_key !== null)) {
       throw new RpcError('storage_corrupt', 'This reply watch could not be read.', 500);
@@ -79,12 +84,13 @@ export const createMailFollowUpStore = (db: Database.Database, codec: Preapprova
       if (expected === null && (db.prepare(`SELECT count(*) AS n FROM mail_follow_ups WHERE state IN (${active})`).get() as { n: number }).n >= 256)
         throw new RpcError('limit_exceeded', 'Cancel an existing reply watch before starting another.', 409);
       writeRelated?.();
-      db.prepare(`INSERT INTO mail_follow_ups (id,revision,thread_key,state,check_at,ciphertext,updated_at,schedule_version,notify_on_reply,task_key,task_link_version)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,state=excluded.state,
+      db.prepare(`INSERT INTO mail_follow_ups (id,revision,thread_key,state,check_at,ciphertext,updated_at,schedule_version,notify_on_reply,task_key,task_link_version,prepare_in_chat)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,state=excluded.state,
         check_at=excluded.check_at,ciphertext=excluded.ciphertext,updated_at=excluded.updated_at,schedule_version=excluded.schedule_version,
-        notify_on_reply=excluded.notify_on_reply,task_key=excluded.task_key,task_link_version=excluded.task_link_version`)
+        notify_on_reply=excluded.notify_on_reply,task_key=excluded.task_key,task_link_version=excluded.task_link_version,prepare_in_chat=excluded.prepare_in_chat`)
         .run(value.watch.id, value.watch.revision, value.thread_key, value.watch.state, value.watch.check_at, ciphertext, value.watch.updated_at,
-          value.watch.schedule_version ?? 0, Number(value.watch.notify_on_reply ?? false), linkedTaskKey, value.watch.task_link_version ?? 0);
+          value.watch.schedule_version ?? 0, Number(value.watch.notify_on_reply ?? false), linkedTaskKey, value.watch.task_link_version ?? 0,
+          Number(value.watch.prepare_in_chat ?? false));
     };
   };
   return {

@@ -46,6 +46,7 @@ import {
   isInsecureSocketFromSecurePage,
   readPageProtocol,
 } from '../net/insecure-origin.js';
+import { STOPPED_MAC_SERVER_STEP } from './stopped-mac-server.js';
 
 /** Re-exported so the boot surface and its tests keep one import site; the
  *  definitions live in `net/insecure-origin.ts` because the shell's rpc error
@@ -281,7 +282,9 @@ export const readBrowserOnlineStatus = (
 interface StartupFailureCopy {
   readonly title: string;
   readonly summary: string;
-  readonly steps: readonly [string, string];
+  /** Two steps, and on the server-unreachable screen a temporary third
+   *  (`STOPPED_MAC_SERVER_STEP`). */
+  readonly steps: readonly [string, string, string?];
   readonly primary: string;
   readonly retryError: string;
 }
@@ -326,6 +329,7 @@ const failureCopy = (kind: StartupFailureKind): StartupFailureCopy => {
         steps: [
           'Check that your Recued server is switched on, and that this device can reach it.',
           'If you use a VPN or a private network, turn it back on, then try again.',
+          STOPPED_MAC_SERVER_STEP,
         ],
         primary: 'Try reaching the server again',
         retryError:
@@ -782,6 +786,7 @@ export const mountStartupFailureTriage = (
         <ol class="startup-failure-triage-steps">
           <li>${copy.steps[0]}</li>
           <li>${secondStep}</li>
+          ${copy.steps[2] === undefined ? '' : `<li>${copy.steps[2]}</li>`}
         </ol>
         <div class="startup-failure-triage-actions">
           <button type="button" class="startup-failure-triage-primary" ${STARTUP_FAILURE_TRIAGE_ACTION_ATTR} aria-describedby="${STARTUP_FAILURE_TRIAGE_SAFETY_ID} ${STARTUP_FAILURE_TRIAGE_CONTEXT_ID}" ${busy ? 'disabled' : ''}>${busy ? busyPrimaryCopy : copy.primary}</button>

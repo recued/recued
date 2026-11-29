@@ -137,7 +137,7 @@ interface Harness {
 }
 
 const buildHarness = (opts: { isVaultUnlocked?: () => boolean; isPaused?: () => boolean;
-  initialScan?: CalendarProvider['initialScan'] } = {}): Harness => {
+  isStorageHeld?: () => boolean; initialScan?: CalendarProvider['initialScan'] } = {}): Harness => {
   const db = new Database(':memory:');
   const bus = createWarehouseEventBus();
   const hooks: FakeProviderHooks = {
@@ -155,6 +155,7 @@ const buildHarness = (opts: { isVaultUnlocked?: () => boolean; isPaused?: () => 
       factories: [mkFactory('gcal', hooks, opts.initialScan), mkFactory('graph', hooks, opts.initialScan), mkFactory('caldav', hooks, opts.initialScan)],
       ...(opts.isVaultUnlocked ? { isVaultUnlocked: opts.isVaultUnlocked } : {}),
       ...(opts.isPaused ? { isPaused: opts.isPaused } : {}),
+      ...(opts.isStorageHeld ? { isStorageHeld: opts.isStorageHeld } : {}),
     },
   );
   const cleanup = () => { bus.dispose(); db.close(); };
@@ -294,6 +295,25 @@ describe('composeCalendarStack — pause gate (poll deferred while the server is
     expect(h.stack.listLive()).toHaveLength(1);
     expect(h.hooks.startSyncCount).toBe(0);
 
+    await h.stack.resumeSync();
+    expect(h.hooks.startSyncCount).toBe(1);
+
+    h.cleanup();
+  });
+});
+
+// D-403 — the disk at its floor holds the poll the same way: nothing new is stored, nothing deleted.
+describe('composeCalendarStack — disk hold (poll deferred while the disk is at its floor)', () => {
+  it('startAll does not arm the poll while the disk is full, and resumeSync arms it once there is room', async () => {
+    let full = true;
+    const h = buildHarness({ isVaultUnlocked: () => true, isStorageHeld: () => full });
+    enrollRow(h, 'work', 'gcal');
+
+    await h.stack.startAll();
+    expect(h.stack.listLive()).toHaveLength(1);
+    expect(h.hooks.startSyncCount).toBe(0);
+
+    full = false;
     await h.stack.resumeSync();
     expect(h.hooks.startSyncCount).toBe(1);
 

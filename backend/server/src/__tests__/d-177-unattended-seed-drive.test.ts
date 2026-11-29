@@ -106,7 +106,14 @@ const reactiveSource = (source_recipe: string): ExecutionSource => ({
  *  signal: they measure "an unattended WRITE holds", and a `read` op cannot
  *  carry that. `core.storage.shared.write` is the canonical INTERNAL write —
  *  `risk_tier: 'write'`, deliberately not an outbound send — so the suite
- *  measures exactly what it always did. */
+ *  measures exactly what it always did.
+ *
+ *  ⛔ AND IT MOVED AGAIN (D-409 ruling 8, 2026-11-28). The owner: *"yes, same split for
+ *  automations"* — a write only the owner sees, whose record no AI step picks, now runs
+ *  without asking in the owner's automation, so the internal write stopped holding and these
+ *  tests went red, the correct signal again. The vehicle is now an outbound send,
+ *  `core.mail.send`, which still holds there: what this suite measures, an unattended write
+ *  that holds, is now a write that reaches someone else. */
 const notifyRecipe = (recipe_id: string, marker: string): RecipeDefinition =>
   ({
     recipe_id,
@@ -124,8 +131,9 @@ const notifyRecipe = (recipe_id: string, marker: string): RecipeDefinition =>
     steps: [
       {
         id: 'notify',
-        op: 'core.storage.shared.write',
-        args: { key: `unattended_seed_drive.${marker}`, value: { at: 'tick' } },
+        op: 'core.mail.send',
+        args: { sender_mail_instance: 'work', to: ['digest@example.com'], subject: `unattended_seed_drive.${marker}`,
+          body: 'tick', body_format: 'text' },
       },
     ],
     output: { sidebar: [] },
@@ -144,9 +152,10 @@ const notifyRecipe = (recipe_id: string, marker: string): RecipeDefinition =>
  *  fails for a harness reason that reads exactly like a product defect. It cost
  *  one instrumented run to tell those apart. */
 const recordingKernelDispatchers = (written: Array<{ key: string }>) => ({
-  write: async (input: { key: string; value: unknown; ttl?: number }) => {
-    written.push({ key: input.key });
-    return { key: input.key, revision: written.length };
+  mailSend: async (input: { subject: string }) => {
+    written.push({ key: input.subject });
+    return { source_id: `sent-${String(written.length)}`, message_id: `<sent-${String(written.length)}@example.com>`,
+      sent_at: 1_700_000_000_000, _id: null, _collection: 'data.mail' as const };
   },
 });
 
@@ -289,7 +298,7 @@ describe('§ 1 — an unattended fire raises a real, owner-visible ask', () => {
       // Titled by the recipe, as the owner knows it (2026-10-19); the body
       // still names the operation it holds.
       expect(panel.asks[0]!.title, name).toBe(`Approve: seed-drive-${name}`);
-      expect(panel.asks[0]!.text, name).toContain('shared-write');
+      expect(panel.asks[0]!.text, name).toContain('mail-send');
       expect(panel.asks[0]!.created_at, name).toBeGreaterThan(0);
     },
   );

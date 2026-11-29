@@ -61,6 +61,7 @@ export const makeUploadHandlers = (
           declared_size: args.declared_size,
           mime_reported: args.mime_reported,
           ...(args.fingerprint !== undefined ? { fingerprint: args.fingerprint } : {}),
+          ...(args.file_update !== undefined ? { file_update: args.file_update } : {}),
         }),
       'upload.probe': async (args, ctx) =>
         service.probe({

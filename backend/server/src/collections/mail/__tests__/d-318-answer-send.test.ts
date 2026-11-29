@@ -75,12 +75,22 @@ describe('the marks of an automatic reply', () => {
 });
 
 describe('a Gmail send into a thread', () => {
-  const sender = () => {
+  /** `held`: the threads of the emails the mailbox holds, by Message-ID (D-408's search for a reply's thread). */
+  const sender = (held: Record<string, string> = {}) => {
     const bodies: Array<{ raw?: string; threadId?: string }> = [];
+    const searches: string[] = [];
     const fetcher: HttpFetcher = async (url, init) => {
       if (url.endsWith('/messages/send') && init?.method === 'POST') {
         bodies.push(JSON.parse(init.body!) as { raw?: string; threadId?: string });
         return { status: 200, ok: true, async json() { return { id: 'g1', threadId: 'thread-9' }; }, async text() { return ''; } };
+      }
+      const parsed = new URL(url);
+      if ((init?.method ?? 'GET') === 'GET' && parsed.pathname.endsWith('/users/me/messages')) {
+        const q = parsed.searchParams.get('q') ?? '';
+        searches.push(q);
+        const thread = held[q.replace(/^rfc822msgid:/u, '')];
+        return { status: 200, ok: true, async text() { return ''; },
+          async json() { return thread ? { messages: [{ id: 'm1', threadId: thread }] } : { resultSizeEstimate: 0 }; } };
       }
       return { status: 404, ok: false, async json() { return {}; }, async text() { return ''; } };
     };
@@ -96,16 +106,27 @@ describe('a Gmail send into a thread', () => {
       fetcher,
       scheduler: () => () => undefined,
     });
-    return { provider, bodies };
+    return { provider, bodies, searches };
   };
 
-  it('names the thread when asked to, and only then', async () => {
-    const { provider, bodies } = sender();
+  // ⚠ Amended by D-408 (2026-11-28): this was "names the thread when asked to, and only then". The owner: "apply
+  // the same fix to sending" — every reply now joins its email's thread in the sender's Gmail, as Gmail's own reply
+  // does. A thread asked for is still taken as given, with no search.
+  it('names the thread when asked to, with no search; a reply whose email the mailbox does not hold names none', async () => {
+    const { provider, bodies, searches } = sender();
     const sent = await provider.send!({ ...answer, thread_id: 'thread-9' });
     expect(sent.thread_id).toBe('thread-9');
     expect(bodies[0]!.threadId).toBe('thread-9');
+    expect(searches).toEqual([]);
     await provider.send!(answer);
     expect(Object.keys(bodies[1]!)).toEqual(['raw']);
+    expect(searches).toEqual(['rfc822msgid:req-1@owner.example']);
+  });
+
+  it('D-408 — a reply asked into no thread joins the one its email is in, there', async () => {
+    const { provider, bodies } = sender({ 'req-1@owner.example': 'thread-req', 'other@owner.example': 'thread-other' });
+    await provider.send!(answer);
+    expect(bodies[0]!.threadId).toBe('thread-req');
   });
 });
 

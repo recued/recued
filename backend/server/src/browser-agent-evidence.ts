@@ -95,7 +95,7 @@ export const projectBrowserAgentEvidence = <T>(input: T): T => {
         attention.note = 'browser_state contains a fresh observation after the attempted action. The action and result check retain their recorded statuses. Application acceptance is unverified.';
       }
       if (observation?.view_status === 'fresh' && !binding) {
-        attention.note = 'The condition failed. browser_observation is a fresh diagnostic view after the timeout; its read is not a completed planned step.';
+        attention.note = 'The batch stopped at the failed step. browser_observation shows a fresh diagnostic read performed outside the planned steps.';
       }
       if (binding) attention.note = 'Document refs are scoped to browser_binding.page. The requested URL is recorded separately. No planned step ran; browser_observation is diagnostic evidence.';
       if (navigation) attention.note = 'The batch entered a new document before the pending form steps were observed. Those steps did not run. browser_state records the new view without claiming application acceptance.';

@@ -15,6 +15,7 @@ export {
 
 export type {
   CanWriteOptions,
+  DiskRoom,
   GateConfig,
   GateInfo,
   StateChangeEvent,

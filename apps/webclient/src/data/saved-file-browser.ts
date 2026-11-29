@@ -59,6 +59,13 @@ export const createSavedFileBrowser = (list: SavedFileListCaller | undefined, ch
       if (!disposed && at === generation) { loading = false; changed(); }
     }
   };
+  const update = (selection: FileAttachmentSelection): void => {
+    // Keep the confirmed row even if a subsequent list read fails.
+    generation++; loading = false;
+    const fold = (text: string): string => text.replace(/[A-Z]/g, char => char.toLowerCase()); // SQLite lower().
+    files = files.map(file => file.file_id === selection.file_id ? selection : file)
+      .filter(file => !query || fold(file.filename).includes(fold(query)));
+  };
   return {
     snapshot,
     search: (text: string, showArchived: boolean) => load({ query: text.trim(), archived: showArchived }),
@@ -74,11 +81,10 @@ export const createSavedFileBrowser = (list: SavedFileListCaller | undefined, ch
       // Keep a confirmed name if the next list read fails. Retire pending reads;
       // the keyset cursor still safely resumes after its original time/id even
       // when a loaded row moves earlier in the server's modified_at order.
-      generation++; loading = false;
-      const fold = (text: string): string => text.replace(/[A-Z]/g, char => char.toLowerCase()); // SQLite lower().
-      files = files.map(file => file.file_id === id ? { ...file, filename } : file)
-        .filter(file => !query || fold(file.filename).includes(fold(query)));
+      const file = files.find(file => file.file_id === id);
+      if (file) update({ ...file, filename });
     },
+    update,
     remove(ids: ReadonlySet<string>) { files = files.filter(file => !ids.has(file.file_id)); },
     dispose() { disposed = true; generation++; },
   };

@@ -44,7 +44,7 @@ describe('D-341 slice B2 — the ask offers the trigger\'s pre-approval', () => 
     ]);
     // D-402 ruling 10 — every write of the recipe's version.
     expect(built.message.text).toContain('\n\n“Always allow for this webhook” stops asking about what "Receive Apple Health'
-      + ' readings" writes when its webhook runs it, until you end it on the webhook\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask.'
+      + ' readings" writes when its webhook runs it, until you turn it off on the webhook\'s page or under Contracts. Deleting, anything that needs your review and anything set to ask every time still ask.'
       + ' A change to the recipe asks you again.\n\nApprove?');
     expect(built.message.text).not.toContain("'Allow this session'");
     expect(built.handler.payload.session_grant).toBeUndefined();

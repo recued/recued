@@ -17,6 +17,7 @@ export interface WorkEntityTaskView {
   navigation_html?: string;
   reminder_html?: string;
   reply_watch_html?: string;
+  repeat_html?: string;
   copy?: WorkReaderCopyView;
   related?: { records: readonly NoteRelatedRecordView[]; more: boolean };
   dependency_summary?: string;
@@ -42,7 +43,8 @@ export const renderTaskReader = (view: WorkEntityTaskView, context: {
 }): string => {
   const task = view.entity;
   const blocked = context.busy || view.opening ? ' aria-disabled="true" aria-busy="true"' : '';
-  const warning = taskReaderWarning(task);
+  const skipped = task.repeat_series?.occurrence.status === 'skipped';
+  const warning = skipped ? '' : taskReaderWarning(task);
   const meta = (label: string, value: string) => `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;
   const records = view.related?.records.filter(record => record.kind !== 'task') ?? [];
   const dependencies = view.related?.records.filter(record => record.kind === 'task') ?? [];
@@ -69,13 +71,14 @@ export const renderTaskReader = (view: WorkEntityTaskView, context: {
       </div>` : ''}
       ${view.navigation_html ?? ''}
       <div class="work-entity-task-content work-entity-task-reader-content">
-        <p data-task-completion-status role="status" tabindex="-1">${e(context.completion?.notice ?? (task.done ? 'Task complete.' : 'Task unfinished.'))}</p>
+        <p data-task-completion-status role="status" tabindex="-1">${e(skipped ? 'Occurrence skipped.' : context.completion?.notice ?? (task.done ? 'Task complete.' : 'Task unfinished.'))}</p>
         ${warning ? `<p class="work-entity-note-warning" role="status">${e(warning)}</p>` : ''}
-        ${!view.can_edit && !warning ? '<p class="work-entity-note-meta">This task is read-only here.</p>' : ''}
+        ${!view.can_edit && !warning && !skipped ? '<p class="work-entity-note-meta">This task is read-only here.</p>' : ''}
         <dl class="work-entity-task-meta">${meta('Due date', taskDeadlineLabel(task))}${meta('Priority', task.priority ? task.priority[0]!.toUpperCase() + task.priority.slice(1) : 'Not set')}${meta('Source', context.source_label)}</dl>
         ${renderReaderCopyFallback(view.copy, 'task')}
         ${view.reminder_html ?? ''}
         ${view.reply_watch_html ?? ''}
+        ${view.repeat_html ?? ''}
         ${view.can_edit ? `<section aria-label="Change task due date">${renderTaskDueActions({ actionAttr: 'data-action', prefix: 'work-entity-task-due', hasDue: task.due_at != null, disabled: Boolean(context.busy || view.opening) })}<p class="work-entity-task-date-hint">Review and save date changes in the editor.</p></section>` : ''}
         ${records.length ? `<section aria-label="Related records"><h3>Related records</h3><ul class="work-entity-note-related">${records.map(record => `<li>
           ${record.state === 'ready' ? `<button type="button" class="work-entity-dialog-cancel" data-action="open-task-related" data-task-related-key="${e(record.key)}" data-task-focus="related-${e(record.key)}" aria-label="Open ${record.kind} ${e(record.label)}"${record.opening || context.busy || view.opening ? ' disabled' : ''}>${e(record.label)}${record.opening ? ' — Opening…' : ''}</button>` : `<span>${e(record.label)}</span>`}

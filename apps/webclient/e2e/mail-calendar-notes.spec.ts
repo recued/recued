@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { serializeSourceRecordAddress } from '../src/shell/route.js';
@@ -20,9 +21,11 @@ const boot = async (page: Page, kind: Kind, prepare?: (f: Fixture) => void) => {
   const f = await installTaskNoteSourceFixture(page); f.registerSource('other.note', 'note'); prepare?.(f);
   await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&settle_reads=1${serializeSourceRecordAddress(f.source(kind))}`);
   await page.waitForFunction(() => window.__app?.ready === true);
+  if (kind === 'mail') await openMailActions(page);
   await expect(detail(page, kind).getByRole('button', { name: 'Add note', exact: true })).toBeVisible(); return f;
 };
 const create = async (page: Page, kind: Kind) => {
+  if (kind === 'mail') await openMailActions(page);
   await detail(page, kind).getByRole('button', { name: 'Add note', exact: true }).click();
   await expect(editor(page)).toBeVisible(); await expect(editor(page).locator('[data-form-field="title"]')).toBeFocused();
 };
@@ -131,6 +134,7 @@ for (const kind of ['mail', 'calendar'] as const) test(`shares the ${kind} follo
   const f = await boot(page, kind);
   try {
     f.hold('work_entity.source.list', ''); const before = f.reads.filter(read => read.method === 'work_entity.source.list').length;
+    if (kind === 'mail') await openMailActions(page);
     await detail(page, kind).getByRole('button', { name: 'Add note', exact: true }).click(); await expect.poll(() => f.waiting()).toBe(true);
     await detail(page, kind).getByRole('button', { name: kind === 'mail' ? 'Create task' : 'Create follow-up task', exact: true }).evaluate((el: HTMLButtonElement) => el.click());
     expect(f.reads.filter(read => read.method === 'work_entity.source.list')).toHaveLength(before + 1);
@@ -205,7 +209,7 @@ test.describe('mail calendar event', () => {
     const f = await installMailCalendarEventFixture(page);
     await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&token=not-for-notes${serializeSourceRecordAddress(f.source())}`);
     await page.waitForFunction(() => window.__app?.ready === true);
-    await expect(action(page)).toBeVisible(); return f;
+    await openMailActions(page); await expect(action(page)).toBeVisible(); return f;
   };
   const dates = async (page: Page) => {
     await form(page).getByLabel('Starts', { exact: true }).fill('2026-11-20T09:00');
@@ -217,7 +221,7 @@ test.describe('mail calendar event', () => {
     const f = await bootMail(page);
     try {
       const before = f.message(); f.changeSubject('Fresh <review> & planning');
-      await action(page).click();
+      await openMailActions(page); await action(page).click();
       await expect(form(page).getByLabel('Title', { exact: true })).toBeFocused();
       await expect(form(page).getByLabel('Title', { exact: true })).toHaveValue('Fresh <review> & planning');
       await expect(form(page).getByLabel('Notes (optional)', { exact: true })).toHaveValue('Original email: ' + emailUrl(f));
@@ -237,7 +241,7 @@ test.describe('mail calendar event', () => {
       for (const key of ['guests', 'send_invitations', 'mail', 'origin', 'reply']) expect(f.requests[0]).not.toHaveProperty(key);
       const back = page.getByRole('link', { name: 'Back to email', exact: true });
       await expect(back).toHaveAttribute('href', serializeSourceRecordAddress(f.source())); await back.click();
-      await expect(action(page)).toBeVisible(); expect(new URL(page.url()).hash).toBe(serializeSourceRecordAddress(f.source()));
+      await openMailActions(page); await expect(action(page)).toBeVisible(); expect(new URL(page.url()).hash).toBe(serializeSourceRecordAddress(f.source()));
       expect(f.message().body).toBe(before.body); expect(f.writes).toEqual([]);
     } finally { await f.dispose(); }
   });
@@ -245,7 +249,7 @@ test.describe('mail calendar event', () => {
   test('invites only guests explicitly added to the reviewed event, without mail sending authority', async ({ page }) => {
     const f = await bootMail(page);
     try {
-      await action(page).click(); await dates(page);
+      await openMailActions(page); await action(page).click(); await dates(page);
       await expect(form(page)).not.toContainText('private@example.test');
       await form(page).getByLabel('Add guests', { exact: true }).fill('alex@example.test');
       await form(page).getByRole('button', { name: 'Add guest', exact: true }).click();
@@ -259,7 +263,7 @@ test.describe('mail calendar event', () => {
   test('recovers an untouched draft at the email and returns on confirmed Cancel', async ({ page }, info) => {
     const f = await bootMail(page);
     try {
-      await action(page).click();
+      await openMailActions(page); await action(page).click();
       await form(page).getByRole('heading', { name: 'Event from email', exact: true }).scrollIntoViewIfNeeded();
       await page.screenshot({ path: info.outputPath('mail-event-phone.png'), fullPage: true });
       await reload(page); await expect(form(page)).toHaveCount(0);
@@ -278,7 +282,7 @@ test.describe('mail calendar event', () => {
   test('checks a lost creation reply after reload without a second event or invitations', async ({ page }) => {
     const f = await bootMail(page);
     try {
-      await action(page).click(); await dates(page);
+      await openMailActions(page); await action(page).click(); await dates(page);
       await form(page).getByLabel('Add guests', { exact: true }).fill('alex@example.test');
       await form(page).getByRole('button', { name: 'Add guest', exact: true }).click(); f.loseNextReply();
       await form(page).getByRole('button', { name: 'Create and send invitations', exact: true }).click();
@@ -294,8 +298,8 @@ test.describe('mail calendar event', () => {
   test('preserves the existing event draft and guards a switch to another conversation message', async ({ page }) => {
     const f = await bootMail(page);
     try {
-      await action(page).click(); await form(page).getByLabel('Title', { exact: true }).fill('Keep my event');
-      const reads = f.calls.length; await action(page).click();
+      await openMailActions(page); await action(page).click(); await form(page).getByLabel('Title', { exact: true }).fill('Keep my event');
+      const reads = f.calls.length; await openMailActions(page); await action(page).click();
       await expect(form(page).getByLabel('Title', { exact: true })).toHaveValue('Keep my event');
       await expect(form(page).getByLabel('Title', { exact: true })).toBeFocused(); expect(f.calls).toHaveLength(reads);
       const other = page.locator('[data-recued-data-action="mail-message-toggle"][data-mail-record="mail-2"]');
@@ -309,7 +313,7 @@ test.describe('mail calendar event', () => {
   test('retires a delayed email check when a newer ordinary event draft owns the page', async ({ page }) => {
     const f = await bootMail(page);
     try {
-      f.holdRead(); await action(page).click(); await expect.poll(f.readPending).toBe(true);
+      f.holdRead(); await openMailActions(page); await action(page).click(); await expect.poll(f.readPending).toBe(true);
       await page.getByRole('combobox', { name: 'Collection', exact: true }).selectOption('calendar');
       await page.getByRole('button', { name: 'New event', exact: true }).click();
       const ordinary = page.getByRole('region', { name: 'New event', exact: true });
@@ -322,10 +326,10 @@ test.describe('mail calendar event', () => {
   test('permits retry after an interrupted read and refuses a replacement mailbox', async ({ page }) => {
     const f = await bootMail(page);
     try {
-      f.failReads(true); await action(page).click(); await expect(mail(page).getByRole('alert')).toContainText('interrupted');
-      await expect(form(page)).toHaveCount(0); f.failReads(false); await action(page).click(); await expect(form(page)).toBeVisible();
+      f.failReads(true); await openMailActions(page); await action(page).click(); await expect(mail(page).getByRole('alert')).toContainText('interrupted');
+      await expect(form(page)).toHaveCount(0); f.failReads(false); await openMailActions(page); await action(page).click(); await expect(form(page)).toBeVisible();
       await form(page).getByRole('button', { name: 'Cancel', exact: true }).click(); await form(page).getByRole('button', { name: 'Discard draft', exact: true }).click();
-      f.replaceMailbox(); await action(page).click(); await expect(mail(page).getByRole('alert')).toContainText('different identity');
+      f.replaceMailbox(); await openMailActions(page); await action(page).click(); await expect(mail(page).getByRole('alert')).toContainText('different identity');
       await expect(form(page)).toHaveCount(0); expect(f.requests).toEqual([]); expect(f.writes).toEqual([]);
     } finally { await f.dispose(); }
   });
@@ -333,7 +337,7 @@ test.describe('mail calendar event', () => {
   test('retains reviewed guests when invitations become unavailable and allows creating a personal event after clearing them', async ({ page }) => {
     const f = await bootMail(page);
     try {
-      await action(page).click(); await dates(page);
+      await openMailActions(page); await action(page).click(); await dates(page);
       await form(page).getByLabel('Add guests', { exact: true }).fill('alex@example.test');
       await form(page).getByRole('button', { name: 'Add guest', exact: true }).click();
       f.setInvitations(false); await form(page).getByRole('button', { name: 'Reload calendars', exact: true }).click();
@@ -348,14 +352,14 @@ test.describe('mail calendar event', () => {
   test('resumes an email event from the calendar agenda and cancels back to the exact email', async ({ page }) => {
     const f = await bootMail(page);
     try {
-      await action(page).click(); await dates(page); await reload(page);
+      await openMailActions(page); await action(page).click(); await dates(page); await reload(page);
       await expect(recoveries(page)).toBeVisible();
       await page.getByRole('combobox', { name: 'Collection', exact: true }).selectOption('calendar');
       await recoveries(page).getByRole('button', { name: 'Resume draft', exact: true }).click();
       await expect(form(page).getByLabel('Notes (optional)', { exact: true })).toHaveValue('Original email: ' + emailUrl(f));
       await form(page).getByRole('button', { name: 'Cancel', exact: true }).click();
       await form(page).getByRole('button', { name: 'Discard draft', exact: true }).click();
-      await expect(action(page)).toBeVisible();
+      await openMailActions(page); await expect(action(page)).toBeVisible();
       expect(new URL(page.url()).hash).toBe(serializeSourceRecordAddress(f.source()));
       expect(f.requests).toEqual([]); expect(f.writes).toEqual([]);
     } finally { await f.dispose(); }

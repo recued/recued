@@ -182,6 +182,7 @@ export const renderMailInboxFooter = (state: InboxState, action: string, disable
   : state.hasMore ? `<button type="button" class="data-button" ${action}="mail-inbox-more"${disabled ? ' disabled' : state.loading ? ' aria-disabled="true"' : ''}>${state.loading ? 'Loading messages…' : 'Load more messages'}</button>` : '';
 
 export const MAIL_INBOX_STYLES = `
+.mail-inbox-views { display: flex; flex-wrap: wrap; gap: 8px; }
 [data-mail-inbox] { margin-block: 12px; min-width: 0; }
 .mail-inbox-filters { display:flex; flex-wrap:wrap; align-items:end; gap:12px; margin:0; padding:12px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); min-width:0; }
 .mail-inbox-filters legend { max-width:100%; padding:0 4px; color:var(--fg-muted); font-size:12px; font-weight:600; overflow-wrap:anywhere; }

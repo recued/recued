@@ -10,7 +10,7 @@ import { zonedWallClockToEpochMs } from './ports/reception/processors/intake-des
 export type SavedTaskViewReader = (definition: SavedDataViewDefinition, time_zone: string, now: number) => Array<{ id: string; title: string }>;
 
 export const resolveAlertTaskFilter = (filters: TaskViewFilters, now: number, time_zone: string): TaskListFilter => {
-  if (filters.due === 'all' || filters.due === 'overdue') return resolveTaskListFilter(filters, now);
+  if (filters.completion === 'paused_repeats' || filters.due === 'all' || filters.due === 'overdue') return resolveTaskListFilter(filters, now);
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: time_zone, year: 'numeric', month: '2-digit', day: '2-digit',
   }).formatToParts(now);

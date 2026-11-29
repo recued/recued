@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { openMailOptions } from './helpers/mail-compose.js';
 import type { CollectionListQuery, MailConversationRequest, MailMessageRef, PreparePreapproval } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { createMailScheduledFollowUpFixture, prepareLinkedFollowUpDraft } from '../../../backend/server/src/__tests__/fixtures/mail-scheduled-follow-up-fixture.js';
@@ -59,11 +60,13 @@ const boot = async (page: Page, options: { linkedTask?: boolean; replacementOnly
   await page.waitForFunction(() => window.__app?.ready === true);
   if (linked) {
     await manager(page).getByRole('button', { name: 'Open saved draft', exact: true }).click();
+    await openMailOptions(replyEditor(page));
     await replyEditor(page).getByRole('checkbox', { name: 'Watch for a reply', exact: true }).check();
   }
   return { ...f, linked, requests };
 };
 const reviewSchedule = async (dialog: Locator) => {
+  await openMailOptions(dialog);
   await dialog.getByRole('button', { name: 'Schedule…', exact: true }).click();
   await dialog.locator('[data-mail-draft-time]').fill('2026-11-24T10:00');
   await dialog.getByRole('button', { name: 'Review scheduled send', exact: true }).click();
@@ -75,6 +78,7 @@ const schedule = async (page: Page) => {
   await editor(page).locator('[data-form-array-item="to"]').first().fill('alex@example.test');
   await editor(page).locator('[data-form-field="subject"]').fill('Scheduled renewal');
   await editor(page).getByRole('textbox', { name: 'Body', exact: true }).fill('Please confirm the revised renewal.');
+  await openMailOptions(editor(page));
   await editor(page).getByRole('checkbox', { name: 'Watch for a reply', exact: true }).check();
   await editor(page).getByRole('combobox', { name: 'Reply check interval', exact: true }).selectOption('172800000');
   await editor(page).getByRole('checkbox', { name: 'Notify me when a reply arrives', exact: true }).check();
@@ -103,6 +107,7 @@ test('the scheduled composer keeps its message, delivery choices and focus throu
     await recipient('bcc').fill('private@example.test');
     await subject.fill('Scheduled renewal');
     await body.fill('Please confirm the revised renewal.');
+    await openMailOptions(dialog);
     await watch.check();
     await interval.selectOption('3600000');
     await notify.check();

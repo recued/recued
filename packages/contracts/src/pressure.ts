@@ -32,9 +32,14 @@ export interface PressureSurfaceDetail {
   quota_bytes: number;
   /** `used_bytes / quota_bytes × 100`, rounded to 1 decimal. Pre-
    *  computed so the renderer doesn't have to divide. `0` when
-   *  `quota_bytes === 0` (defensive; never happens under normal
-   *  config). */
+   *  `quota_bytes === 0` (an unmeasured disk under `limit: 'disk'`). */
   pct: number;
+  /** D-403 — present on a surface with no quota of its own (the owner's mail and calendar
+   *  copies): `quota_bytes` is what it holds plus the room the disk has left above the floor
+   *  (0 when the disk could not be measured), and `state` follows the disk: `pressure_managed`
+   *  when it is low, `writes_blocked` at the floor, where the surface's sync holds. An older
+   *  server never sends it. */
+  limit?: 'disk';
   /** Unix-ms timestamp the surface entered its current non-`running`
    *  state. Preserved across daemon restart (server_state persistence).
    *  Omitted when state === 'running'. */
@@ -147,6 +152,14 @@ const STATE_LABEL: Readonly<Record<StorageState, string>> = {
   halted: 'Halted',
 };
 
+/** The same, for a surface the disk limits: its state is the disk's. */
+const DISK_STATE_LABEL: Readonly<Record<StorageState, string>> = {
+  running: 'OK',
+  pressure_managed: 'Disk nearly full',
+  writes_blocked: 'Held: disk full',
+  halted: 'Halted',
+};
+
 /** Coarse relative time — this column answers "recently or not", and a precise
  *  timestamp would be noise next to a percentage. */
 const relativeAge = (at: number, now: number): string => {
@@ -174,11 +187,20 @@ export const pressureSurfaceRows = (
     .sort((a, b) => (b.pct - a.pct) || a.surface.localeCompare(b.surface))
     .map((d) => ({
       surface: d.surface,
-      size: `${formatPressureBytes(d.used_bytes)} / ${formatPressureBytes(d.quota_bytes)}`,
+      // A surface with no quota of its own is measured against what the disk allows it.
+      size: d.limit !== 'disk'
+        ? `${formatPressureBytes(d.used_bytes)} / ${formatPressureBytes(d.quota_bytes)}`
+        // At the floor the ceiling is what it holds, which for an empty copy is 0: say the disk
+        // is full rather than read that 0 as an unmeasured disk.
+        : d.state === 'writes_blocked'
+          ? `${formatPressureBytes(d.used_bytes)}; no room left above the disk's floor`
+          : d.quota_bytes > 0
+            ? `${formatPressureBytes(d.used_bytes)} of ${formatPressureBytes(d.quota_bytes)} the disk allows`
+            : `${formatPressureBytes(d.used_bytes)}, no limit of its own`,
       pct: Math.max(0, Math.min(100, Math.round(d.pct))),
       pctLabel: `${Math.round(d.pct)}%`,
       state: d.state,
-      stateLabel: STATE_LABEL[d.state] ?? d.state,
+      stateLabel: (d.limit === 'disk' ? DISK_STATE_LABEL : STATE_LABEL)[d.state] ?? d.state,
       lastReclaim: d.last_reclaim
         ? `${relativeAge(d.last_reclaim.at, now)}`
           + ` · freed ${formatPressureBytes(d.last_reclaim.bytes_freed)}`

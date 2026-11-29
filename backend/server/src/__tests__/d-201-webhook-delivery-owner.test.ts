@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  handleWebhookDeliveryKeep,
   handleWebhookDeliveryRetentionPrune,
   handleWebhookDeliveryEventGet,
   handleWebhookDeliveryGet,
@@ -379,3 +380,57 @@ describe('D-201 Slices 5B2B1 / 5B2B2A owner delivery inspector', () => {
     expect(fixture.deliveryStore.listDeliveries(fixture.ingress.ingress_id)).toHaveLength(2);
   });
 });
+
+// D-201 (2026-11-28, the owner: "Add a 'Keep this delivery' action") — the owner keeps one delivery past
+// retention, as evidence, until they stop keeping it.
+describe('D-201 — keep this message', () => {
+  it('keeps a delivery past every retention pass, says so in its views, and lets it go once released', async () => {
+    const fixture = await makeFixture();
+    const kept = fixture.first.delivery.delivery_id;
+    const other = fixture.second.delivery.delivery_id;
+    fixture.setNow(2_100_000_000_050);
+    expect(await handleWebhookDeliveryKeep(fixture.deps, { ingress_id: fixture.ingress.ingress_id, delivery_id: kept, keep: true }, owner))
+      .toEqual({ delivery_id: kept, kept_at: 2_100_000_000_050 });
+    // Kept twice: the first time stands.
+    fixture.setNow(2_100_000_000_060);
+    expect(await handleWebhookDeliveryKeep(fixture.deps, { ingress_id: fixture.ingress.ingress_id, delivery_id: kept, keep: true }, owner))
+      .toEqual({ delivery_id: kept, kept_at: 2_100_000_000_050 });
+    const listed = await handleWebhookDeliveryList(fixture.deps, { ingress_id: fixture.ingress.ingress_id }, owner);
+    expect(listed.deliveries.find((d) => d.delivery_id === kept)?.kept_at).toBe(2_100_000_000_050);
+    expect(listed.deliveries.find((d) => d.delivery_id === other)).not.toHaveProperty('kept_at');
+    // Far past every window: the per-webhook prune and the store's own pass take the other, not this one.
+    fixture.setNow(2_100_000_010_000);
+    await handleWebhookDeliveryRetentionPrune(fixture.deps, { ingress_id: fixture.ingress.ingress_id }, owner);
+    fixture.deliveryStore.prune(2_100_000_010_000);
+    for (let i = 0; i < 10 && fixture.deliveryStore.pruneBatch(2_100_000_010_000, 1).more; i += 1) { /* drain */ }
+    const detail = await handleWebhookDeliveryGet(fixture.deps, { ingress_id: fixture.ingress.ingress_id, delivery_id: kept }, owner);
+    expect(detail.detail.delivery.kept_at).toBe(2_100_000_000_050);
+    expect(detail.detail.events).toHaveLength(1);
+    // What was sent is still there to read.
+    const event = await handleWebhookDeliveryEventGet(fixture.deps,
+      { ingress_id: fixture.ingress.ingress_id, delivery_id: kept, event_id: detail.detail.events[0]!.event_id }, owner);
+    expect(event.event.payload_retained).toBe(true);
+    await expect(handleWebhookDeliveryGet(fixture.deps, { ingress_id: fixture.ingress.ingress_id, delivery_id: other }, owner))
+      .rejects.toMatchObject({ code: 'not_found' });
+    // Released: the next pass takes it.
+    expect(await handleWebhookDeliveryKeep(fixture.deps, { ingress_id: fixture.ingress.ingress_id, delivery_id: kept, keep: false }, owner))
+      .toEqual({ delivery_id: kept, kept_at: null });
+    fixture.deliveryStore.prune(2_100_000_010_000);
+    await expect(handleWebhookDeliveryGet(fixture.deps, { ingress_id: fixture.ingress.ingress_id, delivery_id: kept }, owner))
+      .rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('⛔ only the owner, only a delivery of this webhook, and only true or false', async () => {
+    const fixture = await makeFixture();
+    const delivery_id = fixture.first.delivery.delivery_id;
+    await expect(handleWebhookDeliveryKeep(fixture.deps, { ingress_id: fixture.ingress.ingress_id, delivery_id, keep: true }, undefined))
+      .rejects.toMatchObject({ code: 'permission_denied' });
+    await expect(handleWebhookDeliveryKeep(fixture.deps, { ingress_id: fixture.otherIngress.ingress_id, delivery_id, keep: true }, owner))
+      .rejects.toMatchObject({ code: 'not_found' });
+    await expect(handleWebhookDeliveryKeep(fixture.deps,
+      { ingress_id: fixture.ingress.ingress_id, delivery_id, keep: 'yes' } as never, owner)).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(handleWebhookDeliveryKeep(fixture.deps,
+      { ingress_id: fixture.ingress.ingress_id, delivery_id, keep: true, until: 1 } as never, owner)).rejects.toBeDefined();
+  });
+});
+

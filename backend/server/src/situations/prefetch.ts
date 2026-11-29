@@ -5,6 +5,7 @@ import type { SituationAccess } from './access.js';
 import { situationItemForModel } from './model-projection.js';
 import { chatTurnTimeZoneOf } from '../chat-clock.js';
 import { ASSET_PROJECTION_CITATION_GUIDANCE, ASSET_COMPARISON_READ_GUIDANCE } from '../chat-source-citations.js';
+import { PEOPLE_HINT } from '../chat-people-hint.js';
 import { situationPrefetchSourceCapture } from './prefetch-source-citations.js';
 import { situationText } from './query.js';
 
@@ -18,14 +19,23 @@ export const SITUATION_PREFETCH_MAX_BYTES = SITUATION_CONTEXT_MAX_BYTES;
 const stripMarkers = (value: unknown): unknown => Array.isArray(value) ? value.map(stripMarkers)
   : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== '__entity').map(([key, item]) => [key, stripMarkers(item)])) : value;
 type PrefetchRow = SituationItem & { cluster_id: string; ambiguous?: boolean; citation_source?: Record<string, unknown> } & Record<string, unknown>;
+/** A row without the contacts it names by id; `who.value` still names each person. */
+const withoutContacts = (row: PrefetchRow): PrefetchRow => {
+  const { contacts: _contacts, ...who } = row.who;
+  return { ...row, who };
+};
 /** An asset's details give way before its item does: first to the names of
- * what they held, then entirely. A row is never dropped for its details. */
+ * what they held, then entirely. The contacts an item names by id (`who.contacts`)
+ * give way first at each step. A row is never dropped for its details or its contacts. */
 const leaner = (row: PrefetchRow): PrefetchRow[] => {
-  if (!row.details) return [row];
-  const { details, ...bare } = row;
-  const held = (['dates', 'readings', 'settings', 'attributes'] as const).filter(group => details[group] !== undefined);
-  return [row, { ...bare, details: { ...(details.class_id ? { class_id: details.class_id } : {}), status: details.status,
-    ...(held.length ? { left_out: held } : {}) } }, bare];
+  const shapes = (): PrefetchRow[] => {
+    if (!row.details) return [row];
+    const { details, ...bare } = row;
+    const held = (['dates', 'readings', 'settings', 'attributes'] as const).filter(group => details[group] !== undefined);
+    return [row, { ...bare, details: { ...(details.class_id ? { class_id: details.class_id } : {}), status: details.status,
+      ...(held.length ? { left_out: held } : {}) } }, bare];
+  };
+  return row.who.contacts?.length ? shapes().flatMap(shape => [shape, withoutContacts(shape)]) : shapes();
 };
 /** What a capped block leaves out, as the tool's `omitted` and `partial` say it:
  * a model given a block stops looking (D-167), so three rows of seven would
@@ -39,29 +49,33 @@ const coverage = (shown: number, matched: number, partial: boolean): string => {
 const PREFETCH_HEADER = 'Matching situations already on file, with values and source references. Reasons and verdicts explain relevance; set aside matches irrelevant to the request. '
   + 'An ambiguous name has several records: ask which one before acting. Unknown is not outside. '
   + 'A record’s holder does not identify the speaker. Apply personal travel-document constraints only when the traveller is established by the request or supplied context; otherwise ask who is travelling.\n';
+/** Whether a row names one of the owner's contacts by id (`who.contacts`, `situationItemForModel`). */
+const namesContacts = (row: Record<string, unknown>): boolean => ((row.who as { contacts?: unknown[] } | undefined)?.contacts?.length ?? 0) > 0;
+/** 2026-11-27 — a block naming a contact by id says how to read them, as a `work.read` naming a person does
+ * (`PEOPLE_HINT`): given only the name, the model searched it and beside a namesake asked which one. */
 const headerFor = (rows: readonly Record<string, unknown>[]): string => PREFETCH_HEADER
   + (rows.some(row => row.citation_source) ? 'The citation_source in each JSON row covers only /details in that row. '
-    + ASSET_COMPARISON_READ_GUIDANCE + ' ' + ASSET_PROJECTION_CITATION_GUIDANCE + '\n' : '');
+    + ASSET_COMPARISON_READ_GUIDANCE + ' ' + ASSET_PROJECTION_CITATION_GUIDANCE + '\n' : '')
+  + (rows.some(namesContacts) ? `${PEOPLE_HINT}\n` : '');
 const lineOf = (row: unknown): string => JSON.stringify(stripMarkers(row));
+const rowsBytes = (rows: readonly Record<string, unknown>[]): number =>
+  rows.reduce<number>((sum, row) => sum + Buffer.byteLength(lineOf(row), 'utf8') + 1, 0);
 /** The bytes of a block showing every one of `rows`, counted as the renderer counts them. */
 const blockBytes = (rows: readonly Record<string, unknown>[], matched: number, partial: boolean): number =>
-  Buffer.byteLength(headerFor(rows) + coverage(rows.length, matched, partial), 'utf8')
-  + rows.reduce<number>((sum, row) => sum + Buffer.byteLength(lineOf(row), 'utf8') + 1, 0);
+  Buffer.byteLength(headerFor(rows) + coverage(rows.length, matched, partial), 'utf8') + rowsBytes(rows);
 export const renderSituationPrefetch = (payload: readonly Record<string, unknown>[], matched: number, partial: boolean): string => {
   if (!payload.length) return '';
   // Keep the original data selection before spending bytes on source metadata.
   // Aliases can expand: repeat the calculation on the actual protected rows.
+  // Each row is counted with the header it brings: a row naming a contact adds the people line.
   const kept: Array<{ row: Record<string, unknown>; source: unknown }> = [];
-  let bytes = Buffer.byteLength(PREFETCH_HEADER, 'utf8');
   for (const original of payload) {
     const { citation_source: source, ...row } = original;
-    const size = Buffer.byteLength(lineOf(row), 'utf8') + 1;
-    if (bytes + size > SITUATION_PREFETCH_MAX_BYTES) continue;
-    kept.push({ row, source }); bytes += size;
+    const candidate = [...kept.map(entry => entry.row), row];
+    if (Buffer.byteLength(headerFor(candidate), 'utf8') + rowsBytes(candidate) > SITUATION_PREFETCH_MAX_BYTES) continue;
+    kept.push({ row, source });
   }
-  while (kept.length && bytes + Buffer.byteLength(coverage(kept.length, matched, partial), 'utf8') > SITUATION_PREFETCH_MAX_BYTES) {
-    bytes -= Buffer.byteLength(lineOf(kept.pop()!.row), 'utf8') + 1;
-  }
+  while (kept.length && blockBytes(kept.map(entry => entry.row), matched, partial) > SITUATION_PREFETCH_MAX_BYTES) kept.pop();
   const rows = kept.map(entry => entry.row);
   for (const [index, entry] of kept.entries()) {
     if (!entry.source) continue;
@@ -73,19 +87,29 @@ export const renderSituationPrefetch = (payload: readonly Record<string, unknown
 };
 const refKeyOf = (ref: SituationRef): string => JSON.stringify([ref.collection, ref.id]);
 const wordsOf = (value: string): string[] => value.toLocaleLowerCase('en').match(/[\p{L}\p{N}]+/gu) ?? [];
-/** The records "Add records" names by the id their items carry: it sends a task as `{"kind":"task","id":"<id>"}`,
- * and the lookup keys its item `{"collection":"task","id":"<id>"}`. */
-const PICKED_RECORD_COLLECTIONS: ReadonlySet<string> = new Set(['task', 'note']);
-/** D-406 follow-up (2026-11-22) — a task or note the owner picked settles its own name, as a picked contact does
- * (`createSituationPickSettlement`). The message names the pick by its id, as a JSON string (the references block
- * "Add records" adds). Another record of the same title is its namesake, reached through the pick's own title: it
- * is left out, unless the owner's words reach it another way, by a word outside that title in the name of a person
- * or place on it; one the lookup did not bring, which shows nothing to check, is left out of its ambiguity and its
- * count. Measured live: beside a namesake, both rows `ambiguous` under "ask which one before acting" cost about 30%
- * more reasoning and 3 s a turn, and once in 24 turns a read of the namesake too. */
+/** The work records "Add records" can add that are situation items, keyed by the id it sends. A project is none. */
+const PICKED_WORK_COLLECTIONS: ReadonlySet<string> = new Set(['task', 'note', 'commitment', 'booking']);
+/** Whether a message names a record as only a pick puts it there: by the id the lookup keys it by, as JSON strings.
+ * "Add records" sends a task, note, commitment or booking as `{"kind":"task","id":"<id>"}`, and the lookup keys its
+ * item `{"collection":"task","id":"<id>"}`. It sends an event as `{"kind":"calendar","slug":"<calendar>",
+ * "record_id":"<id>"}` ("Chat about this" as `"calendar":"<calendar>"` and `"record_id":"<id>"`), and the lookup
+ * keys its item `{"collection":"calendar","id":"<calendar>:<id>"}`, an id `cal:` and 32 hex digits. */
+const namesRecord = (message: string) => (ref: SituationRef): boolean => {
+  if (PICKED_WORK_COLLECTIONS.has(ref.collection)) return message.includes(JSON.stringify(ref.id));
+  if (ref.collection !== 'calendar') return false;
+  const colon = ref.id.indexOf(':');
+  return colon > 0 && message.includes(JSON.stringify(ref.id.slice(colon + 1))) && message.includes(JSON.stringify(ref.id.slice(0, colon)));
+};
+/** D-406 follow-up (2026-11-22; events, commitments and bookings 2026-11-27) — a task, note, commitment, booking or
+ * event the owner picked settles its own name, as a picked contact does (`createSituationPickSettlement`). The message names the pick by its id (`namesRecord`).
+ * Another record of the same title is its namesake, reached through the pick's own title. It is left out, unless the
+ * owner's words reach it another way, by a word outside that title in the name of a person or place on it. One the
+ * lookup did not bring, which shows nothing to check, is left out of its ambiguity and its count. Measured live:
+ * beside a namesake, both rows `ambiguous` under "ask which one before acting" cost about 30% more reasoning and 3 s
+ * a turn for a task or note, about 40% for an event, and once in 24 turns a read of the namesake too. */
 const pickedRecordNamesakes = (message: string, result: Pick<SituationResult, 'clusters' | 'ambiguous'>,
   personName?: (id: string) => string | undefined): { picked: (ref: SituationRef) => boolean; namesakes: ReadonlySet<string> } => {
-  const picked = (ref: SituationRef): boolean => PICKED_RECORD_COLLECTIONS.has(ref.collection) && message.includes(JSON.stringify(ref.id));
+  const picked = namesRecord(message);
   const items = result.clusters.flatMap(cluster => cluster.items);
   const byKey = new Map(items.map(item => [refKeyOf(item.ref), item]));
   const titleOf = (item: SituationItem): string => (item.what.value ?? '').toLocaleLowerCase('en');
@@ -143,7 +167,8 @@ export const createSituationPrefetch = (deps: {
       // left out, and an ambiguity only between them is none. Before, the pick's own title brought both people's
       // birthdays, each `ambiguous`, under "ask which one before acting" (`chat-picked-contacts.ts`).
       const settles = deps.settledByPick?.(message) ?? null;
-      // D-406 follow-up (2026-11-22) — so does a task or note the owner picked (`pickedRecordNamesakes`).
+      // D-406 follow-up (2026-11-22; events, commitments and bookings 2026-11-27) — so does a task, note,
+      // commitment, booking or event the owner picked (`pickedRecordNamesakes`).
       const { picked, namesakes } = pickedRecordNamesakes(message, result, deps.personName);
       const settledAway = (item: SituationItem): boolean => namesakes.has(refKeyOf(item.ref))
         || settles !== null && Boolean(item.who.value?.length) && item.who.value!.every(settles);

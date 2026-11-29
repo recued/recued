@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import type { WorkEntity, WorkEntityUpsertRpcRequest } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskCalendarFixture } from './helpers/task-calendar-fixture.js';
+import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 
 installFullAppHooks();
 
@@ -224,6 +225,158 @@ const open = async (page: Page, kind: Kind) => {
   if (kind === 'project') await page.getByRole('button', { name: 'Edit project', exact: true }).click();
   await expect(editor(page, kind)).toBeVisible();
 };
+
+test('desktop New Project restores a named parent and contact from a draft and saves the exact links and date', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const fixture = await installTaskNoteSourceFixture(page, { searchable: true });
+  try {
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&settle_reads=1#data/project`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    await page.getByRole('button', { name: '+ New Project', exact: true }).press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'New Project', exact: true });
+    const projectTitle = dialog.getByRole('textbox', { name: 'Title', exact: true });
+    const description = dialog.getByRole('textbox', { name: 'Description', exact: true });
+    const state = dialog.getByRole('combobox', { name: 'State', exact: true });
+    const target = dialog.getByLabel('Target completion at', { exact: true });
+    const parent = dialog.getByRole('combobox', { name: 'Parent project', exact: true });
+    const addContact = dialog.locator('[data-form-array-add="related_contacts"]');
+    const contact = dialog.getByRole('combobox', { name: 'Related contacts 1', exact: true });
+    const save = dialog.getByRole('button', { name: 'Save', exact: true });
+    const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+    for (const control of [projectTitle, description, state, target, parent, addContact, save, cancel]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+
+    const name = 'Coordinate the partner launch';
+    const brief = 'Confirm the dates and owners with the launch team.';
+    const completion = '2030-10-30T09:45';
+    const parentLabel = `${fixture.project().title} · Recued`;
+    await projectTitle.fill(name);
+    await description.fill(brief);
+    await state.selectOption('paused');
+    await target.fill(completion);
+    await parent.fill('Launch');
+    await dialog.getByRole('option', { name: parentLabel, exact: true }).click();
+    await expect(parent).toHaveValue(parentLabel);
+    await addContact.click();
+    await contact.fill('Riley');
+    await dialog.getByRole('option').filter({ hasText: fixture.person.email }).click();
+    await expect(contact).toHaveValue(fixture.person.name!);
+
+    await reload(page);
+    const panel = recovery(page, 'project');
+    await expect(panel.getByRole('heading', { name, exact: true })).toBeVisible();
+    expect(fixture.writes).toEqual([]);
+    await panel.getByRole('button', { name: 'Resume draft', exact: true }).click();
+    await expect(description).toHaveValue(brief);
+    await expect(state).toHaveValue('paused');
+    await expect(target).toHaveValue(completion);
+    await expect(parent).toHaveValue(parentLabel);
+    await expect(contact).toHaveValue(fixture.person.name!);
+
+    await save.press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(panel).toHaveCount(0);
+    const row = page.getByRole('button', { name: /^Coordinate the partner launch/ });
+    await expect(row).toBeVisible();
+    const expected = {
+      title: name, description: brief, state: 'paused', source_id: 'recued.project',
+      target_completion_at: Date.parse('2030-10-30T16:45:00Z'),
+      parent_project_id: fixture.project().id, related_contact_ids: [fixture.person.email],
+    };
+    expect(fixture.writes).toEqual([{ method: 'work_entity.upsert', args: expect.objectContaining({ kind: 'project', ...expected }) }]);
+    expect(fixture.project((await row.getAttribute('data-entity-id'))!)).toMatchObject(expected);
+  } finally { fixture.dispose(); }
+});
+
+test('desktop Edit Project changes the named parent and confirms a recovered removal on the same project', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  let unchangedReply: WorkEntity | undefined;
+  const fixture = await installTaskNoteSourceFixture(page, {
+    searchable: true,
+    caller(method, args) {
+      if (method !== 'work_entity.upsert' || args.clear_parent_project !== true || !unchangedReply) return undefined;
+      const entity = unchangedReply;
+      unchangedReply = undefined;
+      return { result: { entity } };
+    },
+  });
+  try {
+    const previous = fixture.seedProject('previous-parent', { title: 'Company launch' });
+    const next = fixture.seedProject('next-parent', { title: 'Partner launch' });
+    const completion = '2030-10-30T09:45';
+    const unchanged = {
+      description: 'Confirm the dates and owners with the launch team.',
+      state: 'paused' as const,
+      target_completion_at: Date.parse('2030-10-30T16:45:00Z'),
+      related_contact_ids: [fixture.person.contact_id!],
+    };
+    const project = fixture.updateProject('project-one', { ...unchanged, parent_project_id: previous.id });
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&settle_reads=1#data/project`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    await open(page, 'project');
+    const dialog = page.getByRole('dialog', { name: 'Edit Project', exact: true });
+    const projectTitle = dialog.getByRole('textbox', { name: 'Title', exact: true });
+    const description = dialog.getByRole('textbox', { name: 'Description', exact: true });
+    const state = dialog.getByRole('combobox', { name: 'State', exact: true });
+    const target = dialog.getByLabel('Target completion at', { exact: true });
+    const parent = dialog.getByRole('combobox', { name: 'Parent project', exact: true });
+    const contact = dialog.getByRole('combobox', { name: 'Related contacts 1', exact: true });
+    const save = dialog.getByRole('button', { name: 'Save', exact: true });
+    const back = dialog.getByRole('button', { name: 'Back to project', exact: true });
+    await expect(parent).toHaveValue(`${previous.title} · Recued`);
+    await expect(contact).toHaveValue(fixture.person.name!);
+    for (const control of [projectTitle, description, state, target, parent, contact, save, back]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+
+    const nextLabel = `${next.title} · Recued`;
+    await parent.fill('launch');
+    const replacement = dialog.getByRole('option', { name: nextLabel, exact: true });
+    await expect(replacement).toBeVisible();
+    await expect(dialog.getByRole('option', { name: `${project.title} · Recued`, exact: true })).toHaveCount(0);
+    await replacement.click();
+    await expect(parent).toHaveValue(nextLabel);
+    await save.press('Enter');
+    await expect(dialog).toHaveCount(0);
+    const overview = page.locator('[data-project-overview="project-one"]');
+    await expect(overview.getByRole('heading', { name: project.title, exact: true })).toBeVisible();
+    const update = { method: 'work_entity.upsert', args: { kind: 'project', id: project.id, parent_project_id: next.id } };
+    expect(fixture.writes).toEqual([update]);
+    expect(fixture.project()).toMatchObject({ id: project.id, parent_project_id: next.id, ...unchanged });
+
+    await overview.getByRole('button', { name: 'Edit project', exact: true }).click();
+    await expect(parent).toHaveValue(nextLabel);
+    await dialog.locator('[data-form-row="parent_project"]').getByRole('button', { name: 'Clear selection', exact: true }).click();
+    await expect(parent).toHaveValue('');
+    await reload(page);
+    const panel = recovery(page, 'project');
+    await panel.getByRole('button', { name: 'Resume draft', exact: true }).click();
+    await expect(parent).toHaveValue('');
+    await expect(description).toHaveValue(unchanged.description);
+    await expect(state).toHaveValue(unchanged.state);
+    await expect(target).toHaveValue(completion);
+    await expect(contact).toHaveValue(fixture.person.name!);
+    expect(fixture.writes).toEqual([update]);
+    expect(fixture.project().parent_project_id).toBe(next.id);
+
+    const clear = { method: 'work_entity.upsert', args: { kind: 'project', id: project.id, clear_parent_project: true } };
+    unchangedReply = { ...fixture.project(), _kind: 'project' };
+    await save.press('Enter');
+    await expect(dialog.getByRole('alert')).toContainText('The source did not confirm the project changes. Your draft is still here.');
+    await expect(parent).toHaveValue('');
+    expect(fixture.writes).toEqual([update, clear]);
+    expect(fixture.project().parent_project_id).toBe(next.id);
+
+    await save.press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(overview.getByRole('heading', { name: project.title, exact: true })).toBeVisible();
+    await expect(panel).toHaveCount(0);
+    expect(fixture.writes).toEqual([update, clear, clear]);
+    expect(fixture.project()).not.toHaveProperty('parent_project_id');
+    expect(fixture.project()).toMatchObject({ id: project.id, title: project.title, ...unchanged });
+  } finally { fixture.dispose(); }
+});
 
 for (const kind of ['task', 'project'] as const) {
   test(`recovers a new ${kind} after immediate reload with text, dates and related records, then clears only a confirmed save`, async ({ page }, testInfo) => {

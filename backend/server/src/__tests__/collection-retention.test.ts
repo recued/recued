@@ -274,3 +274,36 @@ describe('works without an audit log', () => {
     expect(result.pruned_count).toBe(1);
   });
 });
+
+// D-403 slice 4 — the owner's purge of a mailbox's copies from before a date: the same steps as an
+// age-based prune, at the owner's cutoff, whatever the configured retention.
+describe('runBefore (the owner\'s cutoff)', () => {
+  it('prunes the rows from before the cutoff, through the hooks, even with retention off', async () => {
+    cfg = { retentionDays: 0 };
+    const seen: { before?: number; pruned?: readonly string[] } = {};
+    const owned = createCollectionRetention({ table, platform: 'mail', slug: 'work', config: () => cfg, auditLog, now: () => NOW,
+      beforePrune: (cutoff) => { seen.before = cutoff; }, onPruned: (ids) => { seen.pruned = ids; } });
+    table.upsert(mkRecord({ record_id: 'old', received_at: NOW - 400 * MS_PER_DAY }));
+    table.upsert(mkRecord({ record_id: 'newer', received_at: NOW - 10 * MS_PER_DAY }));
+    const result = await owned.runBefore(NOW - 100 * MS_PER_DAY);
+    expect(result.pruned_count).toBe(1);
+    expect(seen).toEqual({ before: NOW - 100 * MS_PER_DAY, pruned: ['old'] });
+    expect(table.get('old')).toBeNull();
+    expect(table.get('newer')).not.toBeNull();
+  });
+
+  it('refuses a cutoff that is not a time', async () => {
+    await expect(retention.runBefore(Number.NaN)).rejects.toThrow(RangeError);
+    await expect(retention.runBefore(0)).rejects.toThrow(RangeError);
+  });
+
+  it('waits for a prune already running, then runs its own', async () => {
+    table.upsert(mkRecord({ record_id: 'old', received_at: NOW - 400 * MS_PER_DAY }));
+    table.upsert(mkRecord({ record_id: 'middling', received_at: NOW - 3 * MS_PER_DAY }));
+    const age = retention.run();
+    const owner = retention.runBefore(NOW - MS_PER_DAY);
+    expect((await age).pruned_count).toBe(1);
+    expect((await owner).pruned_count).toBe(1);
+    expect(table.get('middling')).toBeNull();
+  });
+});

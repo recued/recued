@@ -758,7 +758,8 @@ describe('D-335 - core.dom.click and core.dom.write by ref', () => {
       .resolves.toEqual({ pressed: 'Enter', sent: true, moved: true, ...landed,
         page_observation: { state: 'unavailable', requested_page: landed.page, reason: 'missing_html' } });
     expect(requests(dispatch)).toEqual([expect.objectContaining({ action: 'press', args: { page: '7:ABC123', ref: 'e3', key: 'Enter' },
-      expects_output_keys: ['pressed', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed', 'sent', 'acted_on'] })]);
+      expects_output_keys: ['pressed', 'page', 'url', 'title', 'moved', 'challenge', 'problem', 'failed', 'sent', 'acted_on',
+        'selected_text', 'focused'] })]);
   });
 
   it('slice U — a key by selector, as Press a key on a web page passes body for a shortcut of the whole page', async () => {
@@ -772,9 +773,8 @@ describe('D-335 - core.dom.click and core.dom.write by ref', () => {
   it.each([
     [{ target: TARGET_A, page: '7:ABC123', ref: 'e3', key: 'Hyper+a' }, "'key' is a key to press"],
     [{ target: TARGET_A, selector: '#q', key: 'Enter' }, 'presses a key only on a page named by its handle'],
-    // Press a key on a web page with neither its ref nor a selector.
-    [{ target: TARGET_A, page: '7:ABC123', ref: '', selector: '', key: 'Enter' }, "needs the element: a 'selector', or a 'ref' with its 'page'"],
-  ])('slice U — a key it cannot press, or one with no page, is refused before any Bridge is asked (%#)', async (input, message) => {
+    [{ target: TARGET_A, page: '7:ABC123', ref: '', selector: '' }, "needs the element: a 'selector', or a 'ref' with its 'page'"],
+  ])('refuses unsupported keys, unbound presses and clicks without a target before asking the Bridge (%#)', async (input, message) => {
     const { adapter, dispatch } = setupAdapter({ manifest: click.manifest });
     const err = await expectIngredientCode(() => adapter(click.call(input)), 'DOM_SELECTOR_MISSING');
     expect(err.message).toContain(message);

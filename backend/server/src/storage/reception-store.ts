@@ -111,6 +111,10 @@ export const ensureReceptionSchema = (db: Database.Database): void => {
     CREATE INDEX IF NOT EXISTS idx_access_outcome
       ON public_endpoint_access_log (outcome, accessed_at)
       WHERE outcome IN ('rejected', 'invalid_token', 'rate_limited');
+    -- D-403 slice 5 — every visit by when it came, across every endpoint: Storage's count and the owner's
+    -- purge by date (\`storage/visits-purge.ts\`). The two above lead with an endpoint or an outcome.
+    CREATE INDEX IF NOT EXISTS idx_access_accessed_at
+      ON public_endpoint_access_log (accessed_at);
   `);
 
   // D-210 A.8 slice 4c — `reception_booking_request` (D-149 § A.5.2) is DROPPED.

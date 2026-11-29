@@ -101,7 +101,7 @@ webhook_port = 0
     }
     expect(warnings.filter((line) => line.startsWith('[config] '))).toEqual([
       "[config] IGNORED — runtime.log.level was removed: nothing read it; no setting filters the server's log by level",
-      "[config] IGNORED — runtime.collection.mail.default.quota_bytes was removed: nothing read it; each mail account's own quota_bytes decides, 512 MiB when unset",
+      '[config] IGNORED — runtime.collection.mail.default.quota_bytes was removed: nothing read it; mail copies take what the disk allows, down to "storage.disk_floor_bytes"',
       '[config] IGNORED — runtime.collection.webhook.max_body_bytes was removed: nothing read it; the webhook collection it configured was removed',
     ]);
   });

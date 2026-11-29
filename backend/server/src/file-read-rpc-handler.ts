@@ -15,7 +15,7 @@
  *  chat orchestrator — same read, separate dispatcher, no shared rpc envelope. */
 
 import type Database from 'better-sqlite3';
-import { RpcError, isFileCloudCapture, type HandlerSlice, type ServerRpcRegistry, type FileContentReadRequest, type FileContentReadResponse } from '@recued/contracts';
+import { RpcError, isFileCloudCapture, isFileOlderVersionScope, type HandlerSlice, type ServerRpcRegistry, type FileContentReadRequest, type FileContentReadResponse } from '@recued/contracts';
 import type { WsClient } from './ws-server.js';
 import { handleFileRead, type FileReadDeps } from './collections/file/file-read-handler.js';
 import { createCloudFileAttachments, type CloudFileAttachmentDeps } from './cloud-file-attachments.js';
@@ -24,6 +24,7 @@ import { parseWatchedFileRecordId } from './collections/file/watched-folder-coll
 import { createFolderFileAttachments, watchedFileSelection } from './folder-file-attachments.js';
 import { previewFile, type PreviewSelection } from './file-preview.js';
 import { createFilePreviewConversions, type FilePreviewConversionDeps } from './file-preview-conversion.js';
+import type { FileUsage } from './storage/file-usage.js';
 
 export interface FileReadRpcDeps {
   /** Lazy resolver for the shared file-read deps (collection registry + blob
@@ -37,6 +38,9 @@ export interface FileReadRpcDeps {
   conversions?: FilePreviewConversionDeps;
   changed?: (session: string, file: string, deleted: boolean) => void;
   deleted?: (file: string) => void;
+  /** D-403 — what besides a conversation uses a file (`storage/file-usage.ts`): named in the usage
+   *  preview, and a delete is refused while one is work in flight. Absent ⇒ conversations only. */
+  fileUsage?: Pick<FileUsage, 'heldBy'>;
 }
 
 /** Require a registered paired client. The owner-trusted read runs WITHOUT the
@@ -71,7 +75,7 @@ export const handleDataFileRead = async (
   return handleFileRead(fileReadDeps, args);
 };
 
-type FileReadRpcMethods = 'data.file.attachments.preview' | 'data.file.attachments.convert' | 'data.file.attachments.sources' | 'data.file.attachments.remote.list' | 'data.file.attachments.remote.get' | 'data.file.attachments.import' | 'data.file.read' | 'data.file.usage' | 'data.file.rename' | 'data.file.mutate' | 'data.file.attachments.list' | 'data.file.attachments.get' | 'data.file.attachments.conversation';
+type FileReadRpcMethods = 'data.file.attachments.preview' | 'data.file.attachments.convert' | 'data.file.attachments.sources' | 'data.file.attachments.remote.list' | 'data.file.attachments.remote.get' | 'data.file.attachments.import' | 'data.file.read' | 'data.file.usage' | 'data.file.rename' | 'data.file.mutate' | 'data.file.versions.restore' | 'data.file.attachments.list' | 'data.file.attachments.get' | 'data.file.attachments.conversation';
 
 export const makeFileReadRpcHandlers = (
   deps: FileReadRpcDeps | undefined,
@@ -132,7 +136,7 @@ export const makeFileReadRpcHandlers = (
   };
   const conversions = deps.conversions ? createFilePreviewConversions(deps.conversions, select) : undefined;
   return {
-    methods: ['data.file.attachments.preview', 'data.file.attachments.convert', 'data.file.attachments.sources', 'data.file.attachments.remote.list', 'data.file.attachments.remote.get', 'data.file.attachments.import', 'data.file.read', 'data.file.usage', 'data.file.rename', 'data.file.mutate', 'data.file.attachments.list', 'data.file.attachments.get', 'data.file.attachments.conversation'],
+    methods: ['data.file.attachments.preview', 'data.file.attachments.convert', 'data.file.attachments.sources', 'data.file.attachments.remote.list', 'data.file.attachments.remote.get', 'data.file.attachments.import', 'data.file.read', 'data.file.usage', 'data.file.rename', 'data.file.mutate', 'data.file.versions.restore', 'data.file.attachments.list', 'data.file.attachments.get', 'data.file.attachments.conversation'],
     handlers: {
       'data.file.attachments.preview': async (args, client) => {
         requireRegisteredClient(client);
@@ -175,7 +179,24 @@ export const makeFileReadRpcHandlers = (
       },
       'data.file.usage': async (args, client) => {
         requireRegisteredClient(client);
-        return retainedFiles().attachmentLifecycle!.preview(requireFileId(args.record_id));
+        const id = requireFileId(args?.record_id);
+        if (args.delete_scope !== undefined && !isFileOlderVersionScope(args.delete_scope))
+          throw new RpcError('bad_request', 'Choose which older versions to review.', 400);
+        const preview = retainedFiles().attachmentLifecycle!.preview(id, args.delete_scope);
+        // D-403 — what else uses the whole file. A delete of older versions only is not asked about it.
+        if (!deps.fileUsage || args.delete_scope !== undefined) return preview;
+        const held_by = await deps.fileUsage.heldBy(preview.record_id);
+        return held_by.length === 0 ? preview
+          : { ...preview, held_by, ...(held_by.some((held) => held.blocks) ? { in_use: true } : {}) };
+      },
+      'data.file.versions.restore': async (args, client) => {
+        requireRegisteredClient(client);
+        requireFileId(args?.record_id); requireFileId(args?.version_id);
+        if (typeof args.revision !== 'string' || !/^[a-f0-9]{64}$/.test(args.revision))
+          throw new RpcError('bad_request', 'Review the current file before restoring an older version.', 400);
+        const files = retainedFiles();
+        if (!files.restoreLibraryVersion) throw new RpcError('not_configured', 'Restoring library versions is unavailable.', 503);
+        return files.restoreLibraryVersion(args);
       },
       'data.file.rename': async (args, client) => {
         requireRegisteredClient(client);
@@ -196,22 +217,37 @@ export const makeFileReadRpcHandlers = (
       },
       'data.file.mutate': async (args, client) => {
         requireRegisteredClient(client);
-        requireFileId(args.record_id);
-        if (!args.revision || typeof args.revision !== 'string' || !['archive', 'restore', 'delete'].includes(args.action)) {
+        requireFileId(args?.record_id);
+        if (!args.revision || typeof args.revision !== 'string' || !['archive', 'restore', 'delete'].includes(args.action)
+          || (args.delete_scope !== undefined && (args.action !== 'delete' || !isFileOlderVersionScope(args.delete_scope)))) {
           throw new RpcError('bad_request', 'Review the file usage and choose an action.', 400);
         }
-        const { replayed, ...result } = retainedFiles().mutateLifecycle!(args);
+        const files = retainedFiles();
+        // D-403 — read again as the delete runs: a send not done yet, a run waiting for the owner, or a
+        // check that could not run, and the file stays.
+        if (args.action === 'delete' && !args.delete_scope && deps.fileUsage) {
+          const blocking = (await deps.fileUsage.heldBy(args.record_id, { fresh: true })).find((held) => held.blocks);
+          if (blocking) {
+            throw new RpcError('bad_request', blocking.label.startsWith('Could not check')
+              ? `${blocking.label}, so the file was not deleted. Try again in a moment.`
+              : `The file was not deleted while this still needs it: ${blocking.label}.`, 409);
+          }
+        }
+        const { replayed, affected_attachments, ...result } = files.mutateLifecycle!(args);
         if (replayed) return result;
-        if (args.action === 'delete') {
+        if (args.action === 'delete' && !args.delete_scope) {
           try { deps.deleted?.(result.record_id); } catch { console.error('File deletion cascade failed after commit.'); }
         }
-        for (const session of retainedFiles().attachmentLifecycle!.sessions(result.record_id)) {
-          try { deps.changed?.(session, result.record_id, args.action === 'delete'); }
+        const changes = affected_attachments ?? files.attachmentLifecycle!.sessions(result.record_id)
+          .map(session_id => ({ session_id, version_id: result.record_id }));
+        for (const { session_id, version_id } of changes) {
+          try { deps.changed?.(session_id, version_id, args.action === 'delete'); }
           catch { console.error('File lifecycle notification failed after commit.'); }
         }
         await deps.getFileReadDeps()?.auditLog?.logActivity({ activity_id: '', timestamp: Date.now(),
-          action: args.action === 'delete' ? 'collection_record_deleted' : 'collection_record_updated', target: result.record_id,
-          detail: JSON.stringify({ operation: args.action, message_count: result.message_count, queued_count: result.queued_count }) })
+          action: args.action === 'delete' && !args.delete_scope ? 'collection_record_deleted' : 'collection_record_updated', target: result.record_id,
+          detail: JSON.stringify(args.delete_scope ? { operation: 'delete_versions', scope: args.delete_scope }
+            : { operation: args.action, message_count: result.message_count, queued_count: result.queued_count }) })
           .catch(() => { console.error('File lifecycle audit write failed after commit.'); });
         return result;
       },

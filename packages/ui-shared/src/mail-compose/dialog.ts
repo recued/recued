@@ -94,10 +94,11 @@ export interface MailComposeDialogProps {
    *  that has not wired an inventory read still shows what is attached. */
   attachments?: readonly MailComposeAttachment[];
   /** Host-owned async rewrite state. Omitted keeps the controls idle. */
-  aiAssist?: Omit<AiAssistSidebarProps, 'submitting'>;
+  aiAssist?: Omit<AiAssistSidebarProps, 'submitting' | 'hasBody'>;
   /** The host is resolving an attachment choice. Sending and AI rewriting stay
    * locked until the chosen ids are reflected in the draft. */
   attachmentBusy?: boolean;
+  newerReplyNotice?: boolean;
   savedDraft?: {
     status: string; scheduling: boolean; runAt: string; busyLabel?: string;
     sendIfNoReply?: boolean;
@@ -117,7 +118,13 @@ export interface MailComposeDialogProps {
   discardConfirm?: boolean;
   discardError?: string;
   copyRecipientsOpen?: boolean;
-  replySubject?: string;
+  optionsOpen?: boolean;
+  originalEmail?: {
+    open: boolean;
+    message?: { from: string; subject: string; body?: string | null; body_truncated?: boolean };
+    status?: string;
+    canRetry?: boolean;
+  };
   recovery?: { message: string; locked: boolean; approvalsHref: string; historyHref: string };
   replyWatch?: { show?: boolean; available: boolean; scheduled?: boolean; enabled: boolean; afterMs: number; notifyOnReply: boolean; pendingHref?: string;
     waitingFor?: { selected: string; recipients: string[]; problem?: string };
@@ -137,10 +144,12 @@ export const renderMailComposeDialog = (
 ): string => {
   const definition = stripDialogOwnedFields(props.definition);
   const recipientNames = new Set(['to', 'cc', 'bcc']);
-  const fields = (names: 'to' | 'copies' | 'message'): string => renderForm({
+  const fields = (names: 'to' | 'copies' | 'subject' | 'message'): string => renderForm({
     kind: definition.kind,
     fields: definition.fields.filter(field => names === 'to' ? field.name === 'to'
-      : names === 'copies' ? field.name === 'cc' || field.name === 'bcc' : !recipientNames.has(field.name)),
+      : names === 'copies' ? field.name === 'cc' || field.name === 'bcc'
+      : names === 'subject' ? field.name === 'subject'
+      : !recipientNames.has(field.name) && (!props.originalEmail || field.name !== 'subject')),
   }, { values: props.state.values as unknown as Record<string, unknown>, errors: props.state.errors });
   const copyRecipientsOpen = props.copyRecipientsOpen ?? Boolean(props.state.values.cc.length || props.state.values.bcc.length);
   const copyCount = [...props.state.values.cc, ...props.state.values.bcc].filter(value => value.trim()).length;
@@ -222,6 +231,21 @@ export const renderMailComposeDialog = (
     props.state.submitting === true ? ' aria-disabled="true" disabled' : '';
   const fieldsLocked = props.state.submitting || props.recovery?.locked || props.discardConfirm;
   const fieldsAttr = fieldsLocked ? ' disabled' : '';
+  const original = props.originalEmail;
+  const sourceMessage = original?.message;
+  const originalEmail = original ? `
+    <details class="mail-compose-original" data-mail-compose-original${original.open ? ' open' : ''}>
+      <summary data-mail-compose-disclosure="original-email">View original email</summary>
+      <div class="mail-compose-original-content">
+        ${sourceMessage ? `
+          <p class="mail-compose-reply-context">${e(sourceMessage.from)}</p>
+          <p><strong>${e(sourceMessage.subject || '(No subject)')}</strong></p>
+          <p class="mail-compose-original-body">${e(sourceMessage.body ?? 'The original email text is unavailable.') || '(Empty email)'}</p>
+          ${sourceMessage.body_truncated ? '<p class="mail-compose-reply-context">Showing part of the original email.</p>' : ''}` : ''}
+        ${original.status ? `<p role="status">${e(original.status)}</p>` : ''}
+        ${original.canRetry ? `<button type="button" data-action="retry-mail-reply-original"${fieldsAttr}>Retry loading original email</button>` : ''}
+      </div>
+    </details>` : '';
   const { savedDraft, replyWatch } = props;
   const schedule = savedDraft?.scheduling ? savedDraft : undefined;
   // datetime-local uses the browser clock. Show the dispatch time on the server
@@ -229,19 +253,8 @@ export const renderMailComposeDialog = (
   const picked = schedule ? Date.parse(schedule.runAt) : NaN;
   const serverTime = Number.isFinite(picked) ? describePickedInstantOnServer(picked, schedule?.serverTimeZone) : null;
   const task = replyWatch?.taskTracking;
-  const delivery = `
-    ${sendUnavailable}
-    ${schedule ? `<fieldset class="mail-compose-options"${submittingAttr}>
-      <legend>Before sending</legend>
-      <label class="mail-compose-option-field">Send at
-        <input type="datetime-local" data-mail-draft-time value="${e(schedule.runAt)}"${submittingAttr}>
-      </label>
-      ${serverTime === null ? '' : `<p data-mail-draft-server-time>${e(serverTime)}</p>`}
-      ${schedule.sendIfNoReply !== undefined ? `<label class="mail-compose-option-check">
-        <input type="checkbox" data-mail-schedule-condition${schedule.sendIfNoReply ? ' checked' : ''}${submittingAttr}>
-        <span>Skip if they’ve replied</span>
-      </label>` : ''}
-    </fieldset>` : ''}
+  const options = `
+    ${savedDraft && !schedule ? `<button type="button" data-action="schedule-mail-draft"${submittingAttr}>${renderActionIcon('schedule')}<span>Schedule…</span></button>` : ''}
     ${replyWatch && (replyWatch.show || replyWatch.available || replyWatch.enabled || replyWatch.pendingHref) ? `<fieldset class="mail-compose-options"${submittingAttr}>
       <legend>After sending</legend>
       <label class="mail-compose-option-check">
@@ -280,15 +293,30 @@ export const renderMailComposeDialog = (
       <p>${e(task.message ?? 'Moves the task link to the new reply watch once Recued verifies the exact sent email.')}</p>` : ''}
       ${replyWatch.taskTrackingStatus ? `<p role="status">${e(replyWatch.taskTrackingStatus)}</p>` : ''}
     </fieldset>` : ''}
-    ${savedDraft ? `<div class="mail-compose-draft-actions">
-      <button type="button" data-action="save-mail-draft"${draftAttr}>${renderActionIcon('save')}<span>Save draft</span></button>
-      <button type="button" data-action="save-mail-draft-to-mailbox"${mailboxAttr} title="${
+    ${savedDraft && !schedule ? `<button type="button" data-action="save-mail-draft-to-mailbox"${mailboxAttr} title="${
         cannotSaveToMailbox
           ? 'This mailbox cannot keep drafts in its own Drafts folder.'
           : 'Save a copy into this account&#39;s Drafts folder so you can finish it in your mail app.'
-      }">${renderActionIcon('mailbox')}<span>${savedDraft.mailboxStatus ?? 'Save to mailbox'}</span></button>
-    </div>
-    <p role="status" data-mail-draft-status>${e(savedDraft.status)}</p>` : ''}
+      }">${renderActionIcon('mailbox')}<span>${savedDraft.mailboxStatus ?? 'Save to mailbox'}</span></button>` : ''}
+  `.trim();
+  const delivery = `
+    ${sendUnavailable}
+    ${schedule ? `<fieldset class="mail-compose-options"${submittingAttr}>
+      <legend>Before sending</legend>
+      <label class="mail-compose-option-field">Send at
+        <input type="datetime-local" data-mail-draft-time value="${e(schedule.runAt)}"${submittingAttr}>
+      </label>
+      ${serverTime === null ? '' : `<p data-mail-draft-server-time>${e(serverTime)}</p>`}
+      ${schedule.sendIfNoReply !== undefined ? `<label class="mail-compose-option-check">
+        <input type="checkbox" data-mail-schedule-condition${schedule.sendIfNoReply ? ' checked' : ''}${submittingAttr}>
+        <span>Skip if they’ve replied</span>
+      </label>` : ''}
+    </fieldset>` : ''}
+    ${schedule ? options : options ? `<details class="mail-compose-more" data-mail-compose-more${props.optionsOpen ? ' open' : ''}>
+      <summary data-mail-compose-disclosure="options"><span>Mail options</span>${replyWatch?.enabled ? '<small>Reply watch on</small>' : ''}</summary>
+      <div class="mail-compose-more-content">${options}</div>
+    </details>` : ''}
+    ${savedDraft ? `<p role="status" data-mail-draft-status>${e(savedDraft.status)}</p>` : ''}
     ${submitError}
   `.trim();
   return `
@@ -306,7 +334,10 @@ export const renderMailComposeDialog = (
         data-mode="${e(props.state.mode)}"
       >
         <header class="mail-compose-header">
-          <h2 class="mail-compose-title" id="mail-compose-title">${e(dialogTitle(props.state))}</h2>
+          <div class="mail-compose-heading">
+            <h2 class="mail-compose-title" id="mail-compose-title">${e(dialogTitle(props.state))}</h2>
+            ${props.newerReplyNotice ? '<p role="status" class="mail-compose-reply-context">This conversation has a newer synced email. The draft still replies to the selected email.</p>' : ''}
+          </div>
           <button
             type="button"
             class="mail-compose-close"
@@ -322,13 +353,19 @@ export const renderMailComposeDialog = (
                 ${props.recovery.locked ? `<p><a href="${e(props.recovery.approvalsHref)}">Open Approvals</a> · <a href="${e(props.recovery.historyHref)}">Recipe run history</a></p>` : ''}</div>` : ''}
               <fieldset class="mail-compose-fields" aria-label="Message details"${fieldsAttr}>
                 ${senderPicker}
-                ${props.replySubject ? `<p class="mail-compose-reply-context">Replying to <strong>${e(props.replySubject)}</strong></p>` : ''}
                 ${fields('to')}
                 <details class="mail-compose-copy-recipients" data-mail-compose-copy-recipients${copyRecipientsOpen || props.state.errors.cc || props.state.errors.bcc ? ' open' : ''}>
                   <summary>Cc and Bcc${copyCount ? ` (${copyCount})` : ''}</summary>
                   ${fields('copies')}
                 </details>
+                ${original ? fields('subject') + originalEmail : ''}
                 ${fields('message')}
+                ${renderAiAssistSidebar({
+                  submitting: props.state.submitting || props.recovery?.locked || attachmentBusy || props.discardConfirm === true,
+                  mode: props.state.mode,
+                  ...props.aiAssist,
+                  hasBody: props.state.values.body.trim().length > 0,
+                })}
                 ${props.state.original_attachments_omitted ? '<p role="status" class="mail-compose-reply-context">Original attachments are not added automatically. Add any files you want to forward below.</p>' : ''}
                 ${renderMailComposeAttachmentPicker({
                   attachment_ids: props.state.values.attachments,
@@ -339,23 +376,18 @@ export const renderMailComposeDialog = (
             </div>
             <div class="mail-compose-side">
               ${delivery.length === 0 ? '' : `<fieldset class="mail-compose-delivery" aria-label="Delivery and drafts"${fieldsAttr}>${delivery}</fieldset>`}
-              ${renderAiAssistSidebar({
-                submitting: props.state.submitting || props.recovery?.locked || attachmentBusy || props.discardConfirm === true,
-                mode: props.state.mode,
-                ...props.aiAssist,
-              })}
             </div>
           </form>
         </div>
         <footer class="mail-compose-actions">
           ${schedule ? `<button type="button" data-action="back-from-mail-schedule"${fieldsAttr}>Back to message</button>` : ''}
           <button type="button" class="mail-compose-cancel" data-action="close-mail-compose"${closeLockAttr || fieldsAttr}>Cancel</button>
+          ${savedDraft && !schedule ? `<button type="button" data-action="save-mail-draft"${draftAttr}>${renderActionIcon('save')}<span>Save draft</span></button>` : ''}
           ${schedule
             ? `<button type="button" class="mail-compose-submit" data-action="schedule-mail-draft"${submittingAttr}>
                 ${renderActionIcon('schedule')}<span>${e(schedule.busyLabel ?? 'Review scheduled send')}</span>
               </button>`
-            : `${savedDraft ? `<button type="button" data-action="schedule-mail-draft"${submittingAttr}>${renderActionIcon('schedule')}<span>Schedule…</span></button>` : ''}
-              <button type="button" class="mail-compose-submit" data-action="submit-mail-compose"${submittingAttr}>
+            : `<button type="button" class="mail-compose-submit" data-action="submit-mail-compose"${submittingAttr}>
                 ${renderActionIcon('send')}<span>${e(submitLabel)}</span>
               </button>`}
         </footer>

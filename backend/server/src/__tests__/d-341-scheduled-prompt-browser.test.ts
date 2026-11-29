@@ -151,7 +151,7 @@ describe('D-341 slice B5 — "Always allow browser actions for this scheduled pr
     const [ask] = await f.open();
     expect(ask!.options.map((option) => option.label)).toEqual(['Approve', ALWAYS, 'Deny']);
     expect(ask!.message.text).toContain(`“${ALWAYS}” stops asking about its browser actions, on any site, when it runs on`
-      + ' its schedule, up to 100 a run, until you end it on the scheduled prompt\'s page or under Contracts. Sites you'
+      + ' its schedule, up to 100 a run, until you turn it off on the scheduled prompt\'s page or under Contracts. Sites you'
       + ' blocked, putting your files into a page and sign-in codes still ask. Its AI decides what it does. A change to its'
       + ' prompt asks you again.');
     expect([...f.rows.values()][0]!.preflight_context?.trigger_preapproval).toEqual({
@@ -168,7 +168,7 @@ describe('D-341 slice B5 — "Always allow browser actions for this scheduled pr
     const [view] = await f.granter.list('test');
     expect(view).toMatchObject({ state: 'live', write_labels: ['Act in your browser, on any site'],
       description: 'Morning bills, when it runs on its schedule, may do this without asking: act in your browser, on any site.'
-        + ' Its AI decides what it does. Up to 100 times a run, until you end it.' });
+        + ' Its AI decides what it does. Up to 100 times a run, until you turn it off.' });
   });
 
   it('under it, any of its runs\' browser actions run without asking, on any recipe and element, each use audited', async () => {

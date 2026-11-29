@@ -44,6 +44,9 @@ export const installTaskNoteSourceFixture = async (page: Page, opts: { searchabl
     if (method === 'contact.source.list') return { result: { sources: [] } };
     if (method === 'contact.contributions') return { result: { contributions: [] } };
     if (method === 'data.timeline') return { result: { entries: [] } };
+    // An older server, without Chats linked to mail threads (D-408): a question about an email passage opens a new
+    // Chat, as it did before. `mail-work.spec.ts` drives the linked path against the real service.
+    if (method.startsWith('mail.work.')) return { error: { code: 'unknown_method', message: 'Following work is unavailable in the fixture.' } };
     if (!method.startsWith('collection.')) return undefined;
     calls.push({ method, args: structuredClone(args) });
     const slug = String(args.slug ?? ''), entry = callKey(method, slug);

@@ -53,6 +53,60 @@ test('edits and saves into the reader, retaining a timed due date down to millis
   } finally { f.dispose(); }
 });
 
+test('sets a task to repeat, advances it from Today, and resumes a paused series after skipping', async ({ page }) => {
+  const f = await installTaskReaderFixture(page, { taskRepeats: true });
+  const title = 'Review customer follow-ups';
+  f.update({ title, body: 'Review overdue requests.', due_at: Date.parse('2026-10-30T17:00:00Z') });
+  try {
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple#data/task/task-one`);
+    await reader(page).getByRole('button', { name: 'Edit', exact: true }).click();
+    const frequency = editor(page).getByRole('combobox', { name: 'Repeat', exact: true });
+    const mode = editor(page).getByRole('combobox', { name: 'Create the next task', exact: true });
+    await expect(frequency).toHaveValue('none');
+    await expect(mode).toBeHidden();
+    await frequency.selectOption('weekly');
+    await mode.selectOption('after_completion');
+    await editor(page).getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(reader(page).getByText('Repeat schedule · Every week', { exact: true })).toBeVisible();
+    expect(f.writes.at(-1)?.args.repeat).toEqual({
+      frequency: 'weekly', mode: 'after_completion', time_zone: 'America/Los_Angeles',
+    });
+
+    await page.evaluate(() => { location.hash = '#today'; });
+    await page.getByRole('button', { name: `Complete ${title}`, exact: true }).click();
+    await expect(page.locator('[data-today-task-notice]')).toHaveText(`Completed “${title}”.`);
+    expect(f.task().done).toBe(true);
+    const next = f.tasks().find(task => task.title === title && !task.done)!;
+    expect(next.due_at).toBe(Date.parse('2026-11-06T18:00:00Z'));
+    await page.getByRole('link', { name: title, exact: true }).click();
+    await expect(reader(page)).toHaveAttribute('data-task-id', next.id);
+    const details = reader(page).locator('details[data-task-section="repeat"]');
+    await details.locator('summary').press('Enter');
+    await expect(details).toContainText('Completed');
+    await details.getByRole('button', { name: 'Pause repeat' }).click();
+    await expect(details.getByRole('button', { name: 'Resume repeat' })).toBeFocused();
+    await details.getByRole('button', { name: 'Skip this occurrence' }).click();
+    await expect(reader(page).locator('[data-task-completion-status]')).toHaveText('Occurrence skipped.');
+    await expect(reader(page).getByRole('button', { name: 'Complete', exact: true })).toHaveCount(0);
+    expect(f.tasks().filter(task => task.title === title && !task.done)).toEqual([]);
+
+    await reader(page).getByRole('button', { name: 'Close', exact: true }).click();
+    const filter = page.getByRole('button', { name: 'Task filters', exact: true });
+    if (await filter.isVisible()) await filter.click();
+    await page.getByRole('combobox', { name: 'Task status' }).selectOption('paused_repeats');
+    await page.getByRole('button', { name: new RegExp(title) }).click();
+    await expect(reader(page)).toHaveAttribute('data-task-id', next.id);
+    await details.locator('summary').press('Enter');
+    await details.getByRole('button', { name: 'Resume repeat' }).click();
+    await expect(details.getByRole('button', { name: 'Pause repeat' })).toBeFocused();
+    const resumed = f.tasks().filter(task => task.title === title && !task.done);
+    expect(resumed.map(task => task.due_at)).toEqual([Date.parse('2026-11-13T18:00:00Z')]);
+    await expect(details).toContainText('Skipped');
+    await details.getByRole('link', { name: /Nov 13, 2026/ }).click();
+    await expect(reader(page)).toHaveAttribute('data-task-id', resumed[0]!.id);
+  } finally { f.dispose(); }
+});
+
 test('Cancel keeps or discards edits back to the reader, while reload can resume an unfinished edit', async ({ page }) => {
   const f = await boot(page);
   try {

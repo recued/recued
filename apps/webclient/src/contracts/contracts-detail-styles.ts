@@ -74,8 +74,10 @@ export const CONTRACTS_DETAIL_STYLES = `
 [data-recued-contracts-detail].contracts-workspace .cg-axis-note { max-width: 70ch; font-size: 12px; line-height: 1.5; }
 [data-recued-contracts-detail].contracts-workspace .cg-filter-bar { gap: 10px; padding: 0 0 12px; }
 [data-recued-contracts-detail].contracts-workspace .cg-summary { margin-top: 4px; }
-[data-recued-contract-grants][data-grant-view="ops"] :is(.cg-ops-sidebar, .cg-ops-overview) { display: contents; }
-[data-recued-contract-grants][data-grant-view="ops"] .cg-ops-navigation { display: none; }
+[data-recued-contract-grants] :is(.cg-grant-sidebar, .cg-grant-overview),
+[data-recued-contract-grants][data-grant-view="recipes"] .cg-filter-results { display: contents; }
+[data-recued-contract-grants][data-grant-view="ops"] .cg-ops-navigation,
+[data-recued-contract-grants][data-grant-view="recipes"] .cg-filter-bar { display: none; }
 [data-recued-contracts-detail].contracts-workspace > details > summary { min-height: 44px; padding: 10px 0; font-weight: 600; cursor: pointer; }
 @media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
   [data-recued-contracts-detail].contracts-workspace .contracts-detail-head:has(.contracts-sphere-access, .contracts-door) {
@@ -215,13 +217,13 @@ export const CONTRACTS_DETAIL_STYLES = `
     grid-template-columns: minmax(0, 1fr);
   }
   [data-recued-contracts-connect] [data-recued-contracts-snippet]:not([data-selected="true"]) { display: none; }
-  [data-recued-contract-grants][data-grant-view="ops"] {
+  [data-recued-contract-grants]:is([data-grant-view="ops"], [data-grant-view="recipes"]) {
     display: grid;
     grid-template-columns: minmax(0, 248px) minmax(0, 1fr);
     align-items: start;
     gap: 20px;
   }
-  [data-recued-contract-grants][data-grant-view="ops"] .cg-ops-sidebar {
+  [data-recued-contract-grants] .cg-grant-sidebar {
     display: grid;
     gap: 12px;
     padding: 14px;
@@ -229,14 +231,14 @@ export const CONTRACTS_DETAIL_STYLES = `
     border-radius: var(--wc-radius-lg, 10px);
     background: var(--surface-subtle);
   }
-  [data-recued-contracts-detail].contracts-workspace .cg-ops-sidebar .cg-filter-bar {
+  [data-recued-contracts-detail].contracts-workspace .cg-grant-sidebar .cg-filter-bar {
     position: static;
     display: grid;
     gap: 4px;
     padding: 0;
     background: transparent;
   }
-  [data-recued-contract-grants][data-grant-view="ops"] .cg-filter-status { margin-inline-start: 0; }
+  [data-recued-contract-grants] .cg-grant-sidebar .cg-filter-status { margin-inline-start: 0; }
   [data-recued-contract-grants][data-grant-view="ops"] .cg-ops-navigation { display: grid; gap: 6px; }
   [data-recued-contract-grants][data-grant-view="ops"] .cg-ops-navigation button {
     padding: 6px 10px;
@@ -253,14 +255,23 @@ export const CONTRACTS_DETAIL_STYLES = `
     border-color: var(--border-strong);
     background: var(--surface-sunk);
   }
-  [data-recued-contract-grants][data-grant-view="ops"] .cg-ops-overview { display: grid; gap: 8px; }
-  [data-recued-contracts-detail].contracts-workspace .cg-ops-overview > :is(.cg-summary, .cg-axis-note) { margin: 0; }
-  [data-recued-contracts-detail].contracts-workspace [data-grant-view="ops"] .cg-kind:first-child { margin-top: 0; }
-  [data-recued-contract-grants][data-grant-view="ops"]
-    :is(.cg-filter-results, .cg-kind-name[tabindex], .cg-op-ingredient-name[tabindex]) { scroll-margin-block-start: 12px; }
+  [data-recued-contract-grants] .cg-grant-overview { display: grid; gap: 8px; }
+  [data-recued-contracts-detail].contracts-workspace .cg-grant-overview > :is(.cg-summary, .cg-axis-note) { margin: 0; }
+  [data-recued-contract-grants][data-grant-view="recipes"] .cg-filter-results { display: block; }
+  [data-recued-contracts-detail].contracts-workspace .cg-filter-results > .cg-kind:first-child { margin-top: 0; }
+  [data-recued-contract-grants] :is(.cg-filter-results, .cg-kind-name[tabindex], .cg-op-ingredient-name[tabindex]) {
+    scroll-margin-block-start: 12px;
+  }
+  [data-recued-contract-grants] .cg-recipe-publisher > h3 {
+    margin: 0 0 6px;
+    font-size: 13px;
+    font-weight: 650;
+    overflow-wrap: anywhere;
+  }
+  [data-recued-contract-grants] .cg-recipe-publisher .cg-cell-name { font-family: inherit; }
 }
 @media (min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine) {
-  [data-recued-contract-grants][data-grant-view="ops"] .cg-ops-sidebar:not(:has(.cg-error)) {
+  [data-recued-contract-grants] .cg-grant-sidebar:not(:has(.cg-error)) {
     position: sticky;
     inset-block-start: 12px;
   }

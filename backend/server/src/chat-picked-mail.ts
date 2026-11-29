@@ -17,6 +17,8 @@ export interface PickedMailRead {
 interface PickedTurn {
   readonly picker_target: string;
   readonly execution_source: { readonly channel: string; readonly actor?: string };
+  /** D-408 slice 7b — a messenger turn from the connection's enrolled owner. */
+  readonly messenger_owner?: true;
   readonly mail_refs?: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>;
   readonly calendar_refs?: ReadonlyArray<{ readonly slug: string; readonly record_id: string }>;
   readonly mail_work?: unknown;
@@ -30,8 +32,11 @@ interface PickedTurn {
  *  ⛔ Never for another picker's model: a turn sent to a peer would carry the owner's mail or calendar to it. Nor
  *  for a mail-work investigation (it rereads its own seeds), a retry, a continuation or a turn opening with held
  *  results: none is the message the owner picked them for. */
-const readsPicks = (turn: PickedTurn): boolean => turn.picker_target === 'self' && turn.execution_source.channel === 'chat'
-  && turn.execution_source.actor === 'user_self' && !turn.mail_work && !turn.retry_of_plan_id
+const readsPicks = (turn: PickedTurn): boolean => turn.picker_target === 'self'
+  && (turn.execution_source.channel === 'chat' && turn.execution_source.actor === 'user_self'
+    // D-408 slice 7b — or the connection's enrolled owner on Telegram or Slack, replying to a notice about an email.
+    || turn.execution_source.channel === 'messenger' && turn.messenger_owner === true)
+  && !turn.mail_work && !turn.retry_of_plan_id
   && turn.continuation_of_turn_id === undefined && turn.held_results === undefined;
 
 /** The reads a turn makes before its first round for the emails its message names (`readsPicks`), none otherwise. */

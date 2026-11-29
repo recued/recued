@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
+import { openMailOptions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installMailFollowUpFixture } from './helpers/mail-follow-up-fixture.js';
 
@@ -23,6 +24,7 @@ const boot = async (page: Page, holdContext = false) => {
   await page.goto(`${HARNESS_URL}?journey=verification&review_clock=browser&server_profiles=multiple#mail/reply-watch/${watch.id}`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await watchDialog(page).getByRole('button', { name: 'Open saved draft', exact: true }).click();
+  await openMailOptions(editor(page));
   await editor(page).getByRole('checkbox', { name: 'Watch for a reply', exact: true }).check();
   return { ...f, watch, taskFixture: f.taskFixture, compose: f.compose };
 };

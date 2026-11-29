@@ -58,12 +58,28 @@ export interface GateConfig {
   surface: string;
 }
 
+/** D-403 — the room the disk leaves a surface that has no quota of its own (the owner's mail and
+ *  calendar copies): *"the storage should be as much as the user or system allows"*. */
+export interface DiskRoom {
+  /** Bytes the disk takes before its floor: the free space less the floor, never below 0. `null`
+   *  when the disk could not be measured, which leaves the gate open, as the update's own disk
+   *  check does. */
+  headroom: number | null;
+  /** `low` once the headroom is under the warning band, `full` at the floor. */
+  level: 'ok' | 'low' | 'full';
+}
+
 /** Effective thresholds derived from a `GateConfig` + live usage. */
 export interface GateInfo {
   surface: string;
   state: StorageState;
   used: number;
+  /** On a surface limited by the disk (`limit: 'disk'`): what it holds plus the room the disk has
+   *  left, or 0 when the disk could not be measured. */
   quota: number;
+  /** Present on a surface with no quota of its own: its quota is what the disk allows, and its
+   *  state follows the disk: `low` ⇒ `pressure_managed`, `full` ⇒ `writes_blocked` (D-403). */
+  limit?: 'disk';
   reserve: number;
   /** `quota - reserve` — bytes available for user content. */
   available: number;

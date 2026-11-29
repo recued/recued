@@ -33,8 +33,11 @@ import {
   browserPassBrowserOfRow,
   describeBrowserPass,
   describeWriteRule,
+  TRIGGER_PREAPPROVAL_TURN_OFF,
+  describeTriggerPreapprovalReach,
   triggerPreapprovalAiNote,
   triggerPreapprovalTerms,
+  triggerPreapprovalTurnOffConfirm,
   triggerPreapprovalWhen,
   WRITE_RULE_MAX_USES,
   WRITE_RULE_TTL_MS,
@@ -168,7 +171,7 @@ const PROMPT_PREAPPROVAL_IDLE: Readonly<Record<string, string>> = {
 };
 
 /** "Once a run · used 4 times · until you end it", or why it covers nothing now. */
-const triggerPreapprovalLine = (row: TriggerPreapprovalView): string =>
+export const triggerPreapprovalLine = (row: TriggerPreapprovalView): string =>
   (row.trigger.kind === 'prompt_schedule' ? PROMPT_PREAPPROVAL_IDLE : TRIGGER_PREAPPROVAL_IDLE)[row.state]
     ?? triggerPreapprovalTerms(row);
 
@@ -466,19 +469,22 @@ export const mountWriteRulesPanel = (opts: MountWriteRulesPanelOptions): WriteRu
     const info = el('div', 'wr-card-info');
     info.appendChild(el('div', 'wr-card-heading', row.write_labels.join('; ')));
     info.appendChild(el('div', 'wr-evidence', `${row.recipe_name}, ${triggerPreapprovalWhen(row.trigger.kind, 'it')}`));
+    // D-409 slice 4 — whom they reach; absent from a server before it.
+    const reach = describeTriggerPreapprovalReach(row.reach, row.trigger.kind);
+    if (reach !== undefined) info.appendChild(el('div', 'wr-evidence', reach));
     // `?? []`: a server from before ruling 8 sends no `ai_steps`.
     if ((row.ai_steps ?? []).length > 0) info.appendChild(el('div', 'wr-evidence', triggerPreapprovalAiNote(row.writes)));
     info.appendChild(el('div', 'wr-evidence', triggerPreapprovalLine(row)));
     card.appendChild(info);
     const actions = el('div', 'wr-actions');
     if (mode.kind === 'ending-trigger' && mode.id === row.id) {
-      actions.appendChild(el('span', 'wr-confirm-prompt', 'It asks again from now on.'));
-      actions.appendChild(button(WRITE_RULES_CONFIRM_ATTR, 'wr-danger', 'End it', () => {
+      actions.appendChild(el('span', 'wr-confirm-prompt', triggerPreapprovalTurnOffConfirm(row.trigger.kind)));
+      actions.appendChild(button(WRITE_RULES_CONFIRM_ATTR, 'wr-danger', TRIGGER_PREAPPROVAL_TURN_OFF, () => {
         void act(row.id, () => opts.triggers!.revoke({ id: row.id }));
       }));
       actions.appendChild(cancel());
     } else {
-      actions.appendChild(button(TRIGGER_PREAPPROVAL_END_ATTR, 'wr-secondary', busy === row.id ? 'Working…' : 'End it', () => {
+      actions.appendChild(button(TRIGGER_PREAPPROVAL_END_ATTR, 'wr-secondary', busy === row.id ? 'Working…' : TRIGGER_PREAPPROVAL_TURN_OFF, () => {
         mode = { kind: 'ending-trigger', id: row.id };
         actionError = null;
         render();

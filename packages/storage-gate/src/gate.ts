@@ -14,6 +14,7 @@ import {
   MAX_RESERVE_FRACTION,
   MIN_RESERVE_BYTES,
   type CanWriteOptions,
+  type DiskRoom,
   type GateConfig,
   type GateInfo,
   type StateChangeEvent,
@@ -50,16 +51,35 @@ export interface CreateGateOptions extends GateConfig {
    *  ⚠ A provider that throws or returns a non-finite/negative value falls back
    *  to the internal counter rather than corrupting the gate. */
   usageProvider?: () => number;
+  /** D-403 — NO QUOTA OF ITS OWN: the disk's room is the limit. When supplied, `quota` and
+   *  `reservePct` are not used (nor patched by `reconfigure`): the quota is what the surface holds
+   *  plus the room the disk has left, and the state follows the disk's level, so the surface
+   *  grows as far as the disk allows and no further. Read on every `info()`, like a usage
+   *  provider, so a disk that fills from elsewhere shows without a write here. Must be cheap: the
+   *  probe behind it is cached. A room that throws reads as unmeasured, which leaves the gate open. */
+  room?: () => DiskRoom;
 }
 
 const DEFAULT_PRESSURE_RATIO = 0.8;
 
 export const createStorageGate = (opts: CreateGateOptions): StorageGate => {
-  let quota = assertPositive(opts.quota, 'quota');
-  let reservePct = assertPct(opts.reservePct, 'reservePct');
+  const room = opts.room;
+  let quota = room ? 0 : assertPositive(opts.quota, 'quota');
+  let reservePct = room ? 0 : assertPct(opts.reservePct, 'reservePct');
   let pressureRatio = clampRatio(opts.pressureRatio ?? DEFAULT_PRESSURE_RATIO);
   const surface = opts.surface;
   const now = opts.now ?? (() => Date.now());
+
+  /** The disk's room now; unmeasured when the probe throws or answers nonsense. */
+  const roomNow = (): DiskRoom => {
+    try {
+      const value = room!();
+      const headroom = value.headroom === null || (Number.isFinite(value.headroom) && value.headroom >= 0) ? value.headroom : null;
+      return { headroom, level: value.level === 'low' || value.level === 'full' ? value.level : 'ok' };
+    } catch {
+      return { headroom: null, level: 'ok' };
+    }
+  };
 
   const usageProvider = opts.usageProvider;
   let used = 0;
@@ -84,6 +104,13 @@ export const createStorageGate = (opts: CreateGateOptions): StorageGate => {
   };
 
   const computeThresholds = () => {
+    if (room) {
+      // The surface may grow by the disk's room: its ceiling is what it holds plus that. An
+      // unmeasured disk has no ceiling to show (0, which every reader takes as "no quota").
+      const { headroom } = roomNow();
+      const ceiling = headroom === null ? 0 : currentUsed() + headroom;
+      return { reserve: 0, available: ceiling, pressureAt: ceiling, blockedAt: ceiling };
+    }
     // ⛔ The floor is CLAMPED so it can never consume the whole quota. Without
     //    this, any quota at or below MIN_RESERVE_BYTES computed
     //    `available = 0`, and the gate blocks on `used >= blockedAt` — so an
@@ -102,7 +129,8 @@ export const createStorageGate = (opts: CreateGateOptions): StorageGate => {
       surface,
       state,
       used: currentUsed(),
-      quota,
+      quota: room ? t.blockedAt : quota,
+      ...(room ? { limit: 'disk' as const } : {}),
       reserve: t.reserve,
       available: t.available,
       pressureAt: t.pressureAt,
@@ -119,12 +147,18 @@ export const createStorageGate = (opts: CreateGateOptions): StorageGate => {
 
   const recomputeState = () => {
     if (state === 'halted') return; // halt overrides everything
-    const t = computeThresholds();
     let next: StorageState;
-    const u = currentUsed();
-    if (u >= t.blockedAt) next = 'writes_blocked';
-    else if (u >= t.pressureAt) next = 'pressure_managed';
-    else next = 'running';
+    if (room) {
+      // The disk decides, never a ratio of a quota this surface does not have.
+      const { level } = roomNow();
+      next = level === 'full' ? 'writes_blocked' : level === 'low' ? 'pressure_managed' : 'running';
+    } else {
+      const t = computeThresholds();
+      const u = currentUsed();
+      if (u >= t.blockedAt) next = 'writes_blocked';
+      else if (u >= t.pressureAt) next = 'pressure_managed';
+      else next = 'running';
+    }
     if (next !== state) {
       const previous = state;
       state = next;
@@ -171,6 +205,14 @@ export const createStorageGate = (opts: CreateGateOptions): StorageGate => {
     }
 
     const reserveClass = !!options.reserve;
+    if (room) {
+      // At the floor nothing more is stored; below it, a write the disk has no room for is
+      // refused. An unmeasured disk takes the write: the probe failing is not the disk filling.
+      const { headroom, level } = roomNow();
+      if (level === 'full') return { ok: false, reason: 'writes_blocked', info };
+      if (headroom !== null && bytes > headroom) return { ok: false, reason: 'storage_pressure', info };
+      return { ok: true, info };
+    }
     const ceiling = reserveClass ? info.quota : info.blockedAt;
     const projected = currentUsed() + bytes;
 
@@ -187,8 +229,9 @@ export const createStorageGate = (opts: CreateGateOptions): StorageGate => {
   };
 
   const reconfigure = (patch: Partial<Pick<GateConfig, 'quota' | 'reservePct' | 'pressureRatio'>>) => {
-    if (patch.quota !== undefined) quota = assertPositive(patch.quota, 'quota');
-    if (patch.reservePct !== undefined) reservePct = assertPct(patch.reservePct, 'reservePct');
+    // A disk-limited surface has no quota or reserve of its own to patch.
+    if (patch.quota !== undefined && !room) quota = assertPositive(patch.quota, 'quota');
+    if (patch.reservePct !== undefined && !room) reservePct = assertPct(patch.reservePct, 'reservePct');
     if (patch.pressureRatio !== undefined) pressureRatio = clampRatio(patch.pressureRatio);
     recomputeState();
   };
@@ -225,7 +268,7 @@ export const createStorageGate = (opts: CreateGateOptions): StorageGate => {
     // makes `info().state` agree with `info().used`. Surfaces without a
     // provider keep the previous behaviour exactly: no recompute on read.
     info: () => {
-      if (usageProvider) recomputeState();
+      if (usageProvider || room) recomputeState();
       return buildInfo();
     },
     setUsed,

@@ -33,6 +33,7 @@ import {
   type SourceTopTierKind,
 } from './source-primitive.js';
 import type { BookingHistorySummary } from './work-entities.js';
+import type { ReceptionRecordOpenResult } from './reception-record.js';
 
 /** Reception review destinations include every Source-routed top-tier kind
  * plus the canonical `form_response` terminal, which deliberately creates no
@@ -225,6 +226,9 @@ export interface InboxItem {
   /** Lifecycle — `pending` / `requires_review` are open; `dismissed` /
    *  `expired` are the subview (D10). */
   status: ReceptionInboxStatus;
+  /** 2026-11-28 — a turned-away request the owner keeps ("Keep this request"): when they kept it. The
+   *  cleanup never takes it. Absent when not kept, and on every open item. */
+  kept_at?: number;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -316,6 +320,89 @@ export interface ReceptionInboxRejectResult {
   status: 'dismissed';
 }
 
+/** 2026-11-28 (the owner: "Build all four, with cleanup off by default") — `reception.inbox.keep`: keep one
+ *  turned-away request past the cleanup (D10's `auto_cleanup_days`), as evidence, or stop keeping it. */
+export interface ReceptionInboxKeepInput {
+  hold_id: string;
+  keep: boolean;
+}
+
+export interface ReceptionInboxKeepResult {
+  hold_id: string;
+  /** When it was kept (the first time, if kept twice); null once it is no longer kept. */
+  kept_at: number | null;
+}
+
+/** One turned-away request in `reception.inbox.export` (the owner: "For export, one JSON file fine"). */
+export interface ReceptionInboxExportItem {
+  hold_id: string;
+  status: 'dismissed' | 'expired';
+  top_tier_kind: ReceptionInboxTopTierKind;
+  reason?: string;
+  dismissed_at: number;
+  kept_at?: number;
+  /** What the request pointed at, as stored: a form post's or booking request's id, or another record's. */
+  record_ref: string;
+  /** What the visitor sent, opened as `reception.record.open` opens it. Null with `details_note` when the
+   *  request pointed at no form post or booking request (a drop, an approval, a quote), or it could not be
+   *  opened. */
+  details: ReceptionRecordOpenResult | null;
+  /** A drop: what the visitor sent with the file, and the file as Data → Files holds it (2026-11-28). */
+  drop?: ReceptionInboxExportDrop;
+  /** Why neither `details` nor `drop` is there: the request pointed at no form post, booking request or
+   *  drop (an approval, a quote), or what it pointed at could not be opened. */
+  details_note?: 'not_a_form_post' | 'unreadable';
+}
+
+/** A drop in the export. The file's bytes stay in Data → Files: the export names the file, and Data → Files
+ *  downloads it. */
+export interface ReceptionInboxExportDrop {
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  received_at: number;
+  visitor_email: string | null;
+  visitor_name: string | null;
+  visitor_note: string | null;
+  /** The file in Data → Files, when the drop link made one. */
+  file_record_id: string | null;
+}
+
+/** `reception.inbox.export` — every turned-away request, newest first, in one file. Owner only. */
+export interface ReceptionInboxExportResult {
+  exported_at: number;
+  items: ReceptionInboxExportItem[];
+}
+
+/** 2026-11-28 — `reception.inbox.remove`: the owner removes one turned-away request. The owner: *"if an inbox
+ *  file is already becoming a data->file, then it should not be removed along with the purge. though we can
+ *  offer per entry removal to remove the linked file together? that way user can clean up the linked files
+ *  on entries that don't matter anymore when purge is off"*. `preview: true` says what would go and changes
+ *  nothing. A request the owner keeps is refused (`request_kept`): stop keeping it first. */
+export interface ReceptionInboxRemoveInput {
+  hold_id: string;
+  preview?: boolean;
+}
+
+/** Why what the visitor sent stays when its request goes: something was made from it (`used`), another
+ *  turned-away request points at it (`another_request`), or a request still waiting for the owner names it
+ *  (`waiting`). */
+export type ReceptionInboxDetailsStay = 'used' | 'another_request' | 'waiting';
+
+export interface ReceptionInboxRemoveResult {
+  hold_id: string;
+  /** True once the request is gone; false on a preview. */
+  removed: boolean;
+  /** What the visitor sent that Recued holds: a form post's or booking request's answers (`form_post`), or
+   *  a drop's sealed email, name and note (`drop`). `goes`: deleted with the request (on a preview, would
+   *  be). Null when the request points at nothing the visitor sent (an approval, a quote). */
+  details: { kind: 'form_post' | 'drop'; goes: boolean; stays_because?: ReceptionInboxDetailsStay } | null;
+  /** A drop's file in Data → Files. ⛔ This method never deletes it: once there it is the owner's file, and
+   *  Data → Files' own delete (`data.file.usage`, then `data.file.mutate`) takes it, with its checks, when the
+   *  owner chooses "Remove the request and its file". */
+  file: { record_id: string; filename: string } | null;
+}
+
 // ────────────────────────────────────────────────────────────────
 // Closed error set
 // ────────────────────────────────────────────────────────────────
@@ -354,6 +441,10 @@ export type ReceptionInboxRpcErrorCode =
   | 'server_paused'
   /** The rejection was not accepted; no dismissal history was written. */
   | 'decision_not_recorded'
+  /** 2026-11-28 — this server's inbox store cannot keep a turned-away request (`reception.inbox.keep`). */
+  | 'not_configured'
+  /** 2026-11-28 — `reception.inbox.remove` of a request the owner keeps: stop keeping it first. */
+  | 'request_kept'
   /** Malformed request shape. */
   | 'bad_request';
 
@@ -376,6 +467,8 @@ const RECEPTION_INBOX_RPC_ERROR_CODE_MAP: Readonly<
   attachment_unscanned: true,
   attachment_flagged: true,
   server_paused: true,
+  not_configured: true,
+  request_kept: true,
   bad_request: true,
 };
 
@@ -420,13 +513,28 @@ export interface ReceptionInboxRpcRegistry {
     request: ReceptionInboxRejectInput;
     response: ReceptionInboxRejectResult;
   };
+  'reception.inbox.keep': {
+    request: ReceptionInboxKeepInput;
+    response: ReceptionInboxKeepResult;
+  };
+  'reception.inbox.export': {
+    request: Record<string, never> | undefined;
+    response: ReceptionInboxExportResult;
+  };
+  'reception.inbox.remove': {
+    request: ReceptionInboxRemoveInput;
+    response: ReceptionInboxRemoveResult;
+  };
 }
 
-/** The three method names, for the slice's `methods` tuple + the
+/** The method names, for the slice's `methods` tuple + the
  *  integration step's `ServerRpcRegistry` / `SERVER_RPC_METHOD_SET`
  *  fold. */
 export const RECEPTION_INBOX_RPC_METHODS = [
   'reception.inbox.list',
   'reception.inbox.approve',
   'reception.inbox.reject',
+  'reception.inbox.keep',
+  'reception.inbox.export',
+  'reception.inbox.remove',
 ] as const satisfies ReadonlyArray<keyof ReceptionInboxRpcRegistry>;

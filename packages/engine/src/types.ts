@@ -873,6 +873,10 @@ export interface ExecutionContext {
    *  tests, legacy direct rpc) ⇒ `resolveTrustCeiling` falls back to its flat
    *  defaults — behavior-preserving by construction. */
   contract_snapshot?: ContractSnapshot;
+  /** D-409 — the steps whose write an AI step decided, in a run the owner started by hand
+   *  (`aiDecidedWriteSteps`, host-computed once per run). The catalog gateway gives such a step the AI's
+   *  ceiling, as the commit gateway's probe does. Absent ⇒ none. */
+  ai_decided_write_steps?: ReadonlySet<string>;
   /** D-182 §6/§10 step 7 — the run's intent-burst correlation id, threaded from
    *  the host alongside `execution_source`. Feeds `deriveOriginUnit` (with
    *  `run_id`) to compute a call's `origin_unit_id` for the audit: an `mcp`

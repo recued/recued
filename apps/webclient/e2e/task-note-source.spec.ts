@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { serializeSourceRecordAddress } from '../src/shell/route.js';
@@ -176,7 +177,7 @@ test('calendar edits are protected on both the local return and browser Back', a
 for (const kind of ['mail', 'calendar'] as const) test(`a task created from email retains its email return after visiting a ${kind} link`, async ({ page }) => {
   const f = await boot(page);
   try {
-    await link(page).click(); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
+    await link(page).click(); await openMailActions(page); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
     const form = page.locator('.work-entity-dialog[data-kind="task"][data-mode="create"]');
     if (kind === 'calendar') await form.getByLabel('Notes', { exact: true }).fill((await form.getByLabel('Notes', { exact: true }).inputValue()) + `\nEvent: ${sourceUrl(f, 'calendar')}`);
     await form.getByRole('button', { name: 'Save', exact: true }).click();

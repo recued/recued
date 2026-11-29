@@ -1919,6 +1919,28 @@ describe('GraphCalProvider — rsvpEvent', () => {
     expect(result).toEqual({ removed: true, source_id: 'evt-rsvp', response_status: 'declined' });
   });
 
+  it('declines without a reply when asked: sendResponse false, and the invitation still leaves the calendar', async () => {
+    const store = seedStore();
+    const bodies: unknown[] = [];
+    const fetcher: HttpFetcher = async (url, init) => {
+      if (url.endsWith('/me/calendars/cal-1/events/evt-rsvp/decline') && init?.method === 'POST') {
+        bodies.push(JSON.parse(String(init.body)));
+        return mkJson(202, '');
+      }
+      if (url.endsWith('/me/calendars/cal-1/events/evt-rsvp') && (init?.method ?? 'GET') === 'GET') {
+        return mkJson(404, { error: { code: 'ErrorItemNotFound' } });
+      }
+      return mkJson(404, { error: 'unmapped', url });
+    };
+    const provider = createGraphCalProvider({
+      slug: 'work', config: mkConfig(), accountStore: store, providerConfig, fetcher, scheduler: () => () => undefined,
+    });
+    cleanup.push(() => provider.close());
+    const result = await provider.rsvpEvent({ calendar_id: 'cal-1', source_id: 'evt-rsvp', response: 'declined', send_reply: false });
+    expect(bodies).toEqual([{ sendResponse: false }]);
+    expect(result).toEqual({ removed: true, source_id: 'evt-rsvp', response_status: 'declined' });
+  });
+
   it('POSTs /tentativelyAccept for response=tentative', async () => {
     const store = seedStore();
     let hit = false;

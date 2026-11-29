@@ -31,6 +31,8 @@ export interface MailFollowUpCallers {
   getDeliveryReport?(args: { id: string }): Promise<MailFollowUpReplyTarget>;
   getReply(args: { id: string }): Promise<MailFollowUpReplyTarget>;
   setReplyNotification(args: MailFollowUpReplyNotification): Promise<MailFollowUp>;
+  /** D-408 slice 4 — absent on a client wired without it: the option is not offered. */
+  setReplyPreparation?(args: import('@recued/contracts').MailFollowUpReplyPreparation): Promise<MailFollowUp>;
   list(args?: MailFollowUpList): Promise<MailFollowUpPage>;
 }
 const active = (watch: MailFollowUp): boolean => ['waiting', 'needs_attention', 'draft_ready'].includes(watch.state);
@@ -94,6 +96,12 @@ export const createMailFollowUpSurface = (options: {
   const focusReplyPreference = (s: Session): void => {
     (s.body.querySelector<HTMLInputElement>('.mail-watch-reply-notification input') ?? s.footer.querySelector<HTMLButtonElement>('button'))?.focus();
   };
+  const focusReplyPreparation = (s: Session): void => {
+    (s.body.querySelector<HTMLInputElement>('.mail-watch-reply-preparation input') ?? s.footer.querySelector<HTMLButtonElement>('button'))?.focus();
+  };
+  /** D-408 slice 4 — what the option does, under it: unticked, nothing runs. */
+  const PREPARATION_LABEL = 'Prepare a reply in Chat when they reply';
+  const PREPARATION_HINT = 'When a reply arrives, AI reads it and proposes an answer in this conversation\u2019s Chat. Nothing is sent.';
   const schedule = (s: Session): void => {
     if (s.timer) clearTimeout(s.timer);
     if (!owns(s) || s.editing || s.suspended || s.busy) return;
@@ -151,6 +159,18 @@ export const createMailFollowUpSurface = (options: {
         } catch (cause) { if (owns(s)) { renderWatch(s); focusReplyPreference(s); } throw cause; }
       }));
       label.append(toggle, 'Notify me when a reply arrives'); s.body.append(label);
+    }
+    if (options.callers.setReplyPreparation && (active(watch) || watch.prepare_in_chat)) {
+      const label = doc.createElement('label'); label.className = 'mail-watch-reply-preparation';
+      const toggle = doc.createElement('input'); toggle.type = 'checkbox'; toggle.checked = watch.prepare_in_chat === true;
+      toggle.addEventListener('change', () => void run(s, async () => {
+        try {
+          const updated = await options.callers.setReplyPreparation!({ id: watch.id, expected_revision: watch.revision, enabled: toggle.checked });
+          if (owns(s)) { s.watch = updated; renderWatch(s); focusReplyPreparation(s); }
+        } catch (cause) { if (owns(s)) { renderWatch(s); focusReplyPreparation(s); } throw cause; }
+      }));
+      const hint = doc.createElement('small'); hint.textContent = PREPARATION_HINT;
+      label.append(toggle, PREPARATION_LABEL, hint); s.body.append(label);
     }
     if (watch.state === 'delivery_failed' && watch.delivery_failure && options.callers.createReplacement) actions.append(button(watch.replacement_draft_id ? 'Open replacement draft' : 'Draft replacement', () => void prepareReplacement(s)));
     if (watch.state === 'delivery_failed' && watch.delivery_failure && options.openReceivedReply) actions.append(button('Open delivery report', () => void openReport(s)));
@@ -319,6 +339,14 @@ export const createMailFollowUpSurface = (options: {
     const notify = doc.createElement('input'); notify.type = 'checkbox'; notify.checked = pending?.notify_on_reply === true; notify.disabled = !!pending;
     notify.addEventListener('change', () => { s.dirty = true; });
     notifyLabel.append(notify, 'Notify me when a reply arrives'); s.body.append(notifyLabel);
+    let prepare: HTMLInputElement | undefined;
+    if (options.callers.setReplyPreparation) {
+      const label = doc.createElement('label'); label.className = 'mail-watch-reply-preparation';
+      prepare = doc.createElement('input'); prepare.type = 'checkbox'; prepare.checked = pending?.prepare_in_chat === true; prepare.disabled = !!pending;
+      prepare.addEventListener('change', () => { s.dirty = true; });
+      const hint = doc.createElement('small'); hint.textContent = PREPARATION_HINT;
+      label.append(prepare, PREPARATION_LABEL, hint); s.body.append(label);
+    }
     let responder: HTMLSelectElement | undefined;
     if (s.recipients?.length) {
       const label = doc.createElement('label'); label.textContent = 'Waiting for'; responder = doc.createElement('select');
@@ -332,13 +360,21 @@ export const createMailFollowUpSurface = (options: {
       if (s.busy) return;
       if (!pendingStarts.has(key) && (chosenAt === null || chosenAt <= now())) { error(s, 'Choose a future check time.'); time.focus(); return; }
       const request = pendingStarts.get(key) ?? { creation_id: doc.defaultView!.crypto.randomUUID(), mail_ref: s.ref!, check_at: chosenAt!, ...(notify.checked ? { notify_on_reply: true } : {}),
+        ...(prepare?.checked ? { prepare_in_chat: true } : {}),
         ...(responder?.value ? { waiting_for: { address: responder.value, recipients: s.recipients!.slice() } } : {}) };
       pendingStarts.set(key, request); s.dirty = true;
       void run(s, async () => {
         try {
           const watch = await options.callers.start(request);
           pendingStarts.delete(key);
-          if (owns(s)) { s.watch = watch; renderWatch(s); }
+          if (owns(s)) {
+            s.watch = watch; renderWatch(s);
+            // An older server keeps the watch and drops an option it does not know: say so rather than imply it is on.
+            if (request.prepare_in_chat && !watch.prepare_in_chat) {
+              const note = doc.createElement('p'); note.setAttribute('role', 'status');
+              note.textContent = 'The watch is started. This server cannot prepare replies in Chat yet: update Recued to use it.'; s.body.append(note);
+            }
+          }
         } catch (cause) {
           if (owns(s)) {
             if (['bad_request', 'resource_changed'].includes(classifyRpcError(cause).code ?? '')) pendingStarts.delete(key);

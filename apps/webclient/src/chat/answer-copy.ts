@@ -188,10 +188,10 @@ export const createAnswerCopy = (doc: Document, root: HTMLElement) => {
 
 export const ANSWER_COPY_STYLES = `
 .chat-answer-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-top:8px; font-size:12px; color:var(--muted); }
-.chat-answer-copy { font:inherit; color:var(--fg); background:var(--surface); border:1px solid var(--border); border-radius:6px; min-height:36px; padding:4px 10px; cursor:pointer; }
-.chat-answer-copy:hover { border-color:var(--accent); }
-.chat-answer-copy:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-.chat-answer-copy[aria-disabled=true] { cursor:wait; opacity:.65; }
+:is(.chat-answer-copy,.chat-answer-branch) { font:inherit; color:var(--fg); background:var(--surface); border:1px solid var(--border); border-radius:6px; min-height:36px; padding:4px 10px; cursor:pointer; }
+:is(.chat-answer-copy,.chat-answer-branch):hover { border-color:var(--accent); }
+:is(.chat-answer-copy,.chat-answer-branch):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+:is(.chat-answer-copy,.chat-answer-branch)[aria-disabled=true] { cursor:wait; opacity:.65; }
 .chat-answer-actions [data-copy-quiet] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
-@media (max-width:640px), (pointer:coarse) { .chat-answer-copy { min-height:44px; } }
+@media (max-width:640px), (pointer:coarse) { :is(.chat-answer-copy,.chat-answer-branch) { min-height:44px; } }
 `;

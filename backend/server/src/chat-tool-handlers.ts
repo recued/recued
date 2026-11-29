@@ -129,6 +129,7 @@ import {
   // reads now carry, alongside the CRM trio's `crm_freshness`.
   collectionSourceFreshnessFanOut,
   type CollectionHealth,
+  type CollectionRecord,
   type CollectionSourceFreshnessEntry,
   type ExecutionSource,
   type ChatConfidenceEnvelope,
@@ -229,6 +230,7 @@ import {
 import { chainRequestKeyOf, chainRequestOf } from './chain-evidence.js';
 import { RUN_INGREDIENT_RECIPE } from './run-ingredient-recipe.js';
 import { createMailReadHandler } from './mail-read-tool.js';
+import { LINKED_MAIL_LAST_ANSWER_STATE_KEY, LINKED_MAIL_THREADS_STATE_KEY, type ReadLinkedMailThreads } from './chat-linked-mail.js';
 import { checkContactWrite, contactAskLabels, createContactWriteHandler } from './contact-write-tool.js';
 import { checkEpisodeRecord, createEpisodeRecordHandler } from './episode-record-tool.js';
 import { crmChangeRefusal, crmContactChangeCheck } from './named-in-part.js';
@@ -1775,6 +1777,17 @@ const collectionSearchSpellingHint = (
 const mailboxAddresses = (collections: readonly Collection[]) =>
   collections.map((c) => ({ collection_slug: c.slug, ...mailboxAddressOf(c) }));
 
+const mailListMatch = (slug: string, record: Pick<CollectionRecord, 'record_id' | 'hot_fields' | 'received_at' | 'body_inline'>, timeZone?: string) => ({
+  collection_slug: slug,
+  record_id: record.record_id,
+  hot_fields: record.hot_fields,
+  received_at: record.received_at,
+  ...mailEvidenceMetadata(slug, record.record_id, record.received_at, timeZone),
+  ...(typeof record.body_inline === 'string' && record.body_inline.length > 0
+    ? { preview: record.body_inline.slice(0, LIST_PREVIEW_CHARS) }
+    : {}),
+});
+
 const createMailSearchHandler =
   (deps: ChatToolHandlerDeps): Tier1Handler =>
   async (raw, ctx) => {
@@ -1789,6 +1802,44 @@ const createMailSearchHandler =
     const args = asObject(raw);
     if (!args) return invalidArgs('args must be an object');
     const limit = clampLimit(args.limit);
+    if (args.linked_thread !== undefined) {
+      if (args.linked_thread !== true || Object.keys(args).some(key => key !== 'linked_thread' && key !== 'limit')) {
+        return invalidArgs('Use linked_thread: true with an optional limit.');
+      }
+      const resolve = ctx.turn_state?.get(LINKED_MAIL_THREADS_STATE_KEY) as ReadLinkedMailThreads | undefined;
+      const threads = ctx.channel === 'internal_function_call' && ctx.execution_source?.channel === 'chat'
+        && isOwnersOwnCall(ctx.execution_source) ? await resolve?.() : undefined;
+      if (!isCollectionReadGrantedForDispatch(deps, ctx, 'mail')) {
+        return { ok: true, result: { matches: [], hint: collectionReadFencedHint('mail', isOwnersOwnCall(ctx.execution_source)) },
+          ...ownerSwitchFix('data.mail', ctx.execution_source) };
+      }
+      const searched = new Set<Collection>();
+      const matches = (threads ?? []).flatMap(thread => {
+        const mailbox = registry.get('mail', thread.slug);
+        if (!mailbox) return [];
+        searched.add(mailbox);
+        const seed = thread.thread_id === null ? mailbox.get(thread.seed_record_id) : null;
+        const records = thread.thread_id === null ? (seed ? [seed] : []) : mailbox.list({
+          platform: 'mail', slug: thread.slug, filters: { thread_id: thread.thread_id }, limit: limit + 1,
+        });
+        return records.map(record => mailListMatch(thread.slug, record, ctx.time_zone));
+      }).sort((a, b) => b.received_at - a.received_at || a.record_id.localeCompare(b.record_id));
+      const collections = [...searched];
+      // D-408 — mail received after this Chat's last answer is what is new to it.
+      const lastAnswerAt = ctx.turn_state?.get(LINKED_MAIL_LAST_ANSWER_STATE_KEY);
+      const since = typeof lastAnswerAt === 'number' ? lastAnswerAt : undefined;
+      const listed = matches.slice(0, limit).map(match => since !== undefined && match.received_at > since
+        ? { ...match, new_since_last_answer: true } : match);
+      return { ok: true, result: {
+        matches: listed,
+        ...(since !== undefined ? { new_since_last_answer_count: matches.filter(match => match.received_at > since).length } : {}),
+        more_matches: matches.length > limit,
+        collections: collections.map(mailbox => mailbox.slug),
+        mailbox_addresses: mailboxAddresses(collections),
+        source_freshness: mailFreshness(collections),
+        ...(collections.length === 0 ? { status: 'unavailable', hint: 'This Chat’s linked mail is unavailable.' } : {}),
+      } };
+    }
     const query = typeof args.query === 'string' ? args.query.trim() : '';
     const since = typeof args.since === 'number' ? args.since : undefined;
     const until = typeof args.until === 'number' ? args.until : undefined;
@@ -1926,16 +1977,7 @@ const createMailSearchHandler =
           };
           const neighbours = [...side({ next: nextN + 1 }, nextN), ...side({ prev: prevN + 1 }, prevN)];
           for (const r of neighbours) {
-            aggregated.push({
-              collection_slug: c.slug,
-              record_id: r.record_id,
-              hot_fields: r.hot_fields,
-              received_at: r.received_at,
-              ...mailEvidenceMetadata(c.slug, r.record_id, r.received_at, ctx?.time_zone),
-              ...(typeof r.body_inline === 'string' && r.body_inline.length > 0
-                ? { preview: r.body_inline.slice(0, LIST_PREVIEW_CHARS) }
-                : {}),
-            });
+            aggregated.push(mailListMatch(c.slug, r, ctx?.time_zone));
           }
         }
         return {

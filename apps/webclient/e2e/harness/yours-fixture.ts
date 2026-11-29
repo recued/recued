@@ -1,5 +1,6 @@
 import { ASSET_DOCUMENT_DETAILS_ATTRIBUTE, type Asset, type AssetClassPreset, type AssetRule, type Commitment, type ContactRecord, type Episode, type EpisodeInput, type FileAttachmentSelection, type Link, type Occasion, type ProactiveProposal, type ProactiveSuppression, type ProactiveToday, type SituationAgendaStatus, type SituationCluster, type SituationDeliveryStatus, type YoursAssetSummary, type YoursCommand, type YoursReadRequest, type YoursSnapshot } from '@recued/contracts';
 import type { ChatQueuedTurn } from '@recued/contracts';
+import { compareSavedAssetReading } from '../../../../backend/server/src/asset-reading-comparison.js';
 
 /** UI fixture only. The independent server drive uses the real SQLite stores. */
 declare global {
@@ -168,6 +169,16 @@ export const createYoursFixture = () => {
     assets.set('guitar', make('guitar', { name: 'Learn guitar', class_id: 'pursuit' }));
   }
   if (demo) assets.set('passport', make('passport', { name: 'Ana’s passport', class_id: 'passport', holder_contact: 'ana', dates: { expires_on: '2027-04-17' }, rules: [structuredClone(rule)] }));
+  const bodyReview = new URLSearchParams(location.search).has('yours_body_review');
+  const bodyMissingReading = new URLSearchParams(location.search).has('yours_body_missing_reading');
+  const bodyReviewAt = Date.now() - (bodyMissingReading ? 3 * 86_400_000 : 0);
+  if (bodyReview) assets.set('sample-body', make('sample-body', {
+    name: 'Sample Body', class_id: 'body', audience: 'owner', dates: { birth_date: '1994-02-03' },
+    readings: { height: { value: 169, unit: 'cm', as_of: bodyReviewAt, evidence: [] },
+      weight: { value: 65, unit: 'kg', as_of: bodyReviewAt, evidence: [] },
+      ...(bodyMissingReading ? { body_fat: null } : {}) },
+    settings: { values_on_request: true, chat_conversation: { session_id: 'old-body-chat', sent: [] } },
+  }));
   // `&yours_provenance=1` — facts from several sources, and a condition a recipe
   // reported with its evidence (D-325 §15.3).
   const provenance = demo && new URLSearchParams(location.search).has('yours_provenance');
@@ -180,6 +191,7 @@ export const createYoursFixture = () => {
       holder_contact: { kind: 'owner', ref: 'paired-owner', at: time }, 'observations.flickering': { kind: 'observation', ref: 'recipe:fixture/porch#hash', at: time } },
   } satisfies Partial<Asset>);
   const ruleFields = new URLSearchParams(location.search).has('yours_rule_fields');
+  const compareReadings = new URLSearchParams(location.search).has('yours_reading_comparisons');
   if (demo && ruleFields) {
     const passport = assets.get('passport')!;
     assets.set('passport', { ...passport, dates: { ...passport.dates, issued_on: null, last_serviced_on: null },
@@ -286,6 +298,7 @@ export const createYoursFixture = () => {
       rule: { ...rule, id: 'habit_flowers', title: 'Buy flowers', enabled: false, consequence: 'routine', expiry_policy: 'strict_expire', when: { kind: 'expiry', field: 'next_on', offset: { amount: 2, unit: 'days' } }, schedule: { before: [{ amount: 1, unit: 'weeks' }], on_day: true } } } });
   }
   let failures = new URLSearchParams(location.search).has('yours_fail_once') ? 1 : 0;
+  let failRule = new URLSearchParams(location.search).has('yours_fail_rule_once');
   let proposalToFail = new URLSearchParams(location.search).get('yours_fail_proposal_once');
   let withdrawProposalRead = new URLSearchParams(location.search).has('yours_fail_confirmation_once');
   let proposalReadUnavailable = false;
@@ -455,21 +468,29 @@ export const createYoursFixture = () => {
         due_on: '2027-04-17', question: false, commitment, current_ask_id: null, later_until: null, closes_by_proof: true,
         renewal: { field: 'expires_on', current: '2027-04-17' } });
     }
+    const comparisonAsset = compareReadings && input.asset_id === 'passport' ? selected[0] : undefined;
+    const comparisonRule = comparisonAsset?.rules.find(rule => rule.id === 'meter_service');
+    const comparison = comparisonAsset && comparisonRule?.when.kind === 'objective' ? {
+      asset_id: comparisonAsset.id, rules: [{ rule_id: comparisonRule.id,
+        comparison: compareSavedAssetReading(comparisonAsset.readings[comparisonRule.when.field], comparisonRule.when, Date.now()) }],
+    } : undefined;
     return { assets: selected, related_assets: [...related.values()], total_assets: ordered.length, classes,
       proposals: input.asset_id ? [] : input.occasion_id ? [...proposals.values()].filter(row => row.subject?.collection === 'occasion' && row.subject.id === input.occasion_id)
         : [...proposals.values()].filter(row => !input.proposal_kind || row.kind === input.proposal_kind), total_proposals: proposals.size, matching_proposals: [...proposals.values()].filter(row => !input.proposal_kind || row.kind === input.proposal_kind).length,
       ...(input.asset_filter && !legacyFilters ? { asset_filter: { kind: input.asset_filter, unavailable } } : {}),
       ...(input.asset_sphere && !legacySpheres ? { asset_sphere: input.asset_sphere } : {}),
       ...(input.include_asset_summaries === true && !new URLSearchParams(location.search).has('yours_without_asset_summaries') ? { asset_summaries: selected.map(summaryFor) } : {}),
-      ...(input.asset_id === 'passport' && new URLSearchParams(location.search).has('yours_reading_comparisons') ? {
-        reading_comparisons: { asset_id: 'passport', rules: [{ rule_id: 'meter_service', comparison: { kind: 'compared' as const,
-          value: 9000, target: 10000, unit: 'km', observed_at: time, relation: 'below' as const, difference: '1000' } }] },
+      ...(comparison ? { reading_comparisons: comparison } : {}),
+      ...(bodyReview && input.asset_id === 'sample-body' && input.include_reading_trends ? {
+        reading_trends: { asset_id: input.asset_id, readings: [{ field: 'weight', unit: 'kg', points: [
+          { at: bodyReviewAt - 86_400_000, value: 64 }, { at: bodyReviewAt, value: 65 },
+        ] }] },
       } : {}),
       occurrences: occurrences.map(item => ({ ...item, later_until: laterReminders.get(item.id) ?? item.later_until })),
       // `&yours_proof=1` — a mailbox takes forwarded proof (D-325 §5.3).
       ...(new URLSearchParams(location.search).has('yours_proof') ? { proof_addresses: ['ana+done@example.test'] } : {}),
       occasions: occasionPage,
-      ...(occasionWorkspace ? { occasion_next: true as const, occasion_alert: true as const, occasion_calendar_events: true as const,
+      ...(occasionWorkspace ? { occasion_next: true as const, occasion_alert: true as const, occasion_privacy: true as const, occasion_calendar_events: true as const,
         occasion_events: (occasions.get('clinic-follow-up')?.source_next_on ?? '') >= '2026-11-24'
           ? { 'clinic-follow-up': { name: occasionCalendar.name } } : {} } : {}),
       episodes: episodePage,
@@ -568,6 +589,10 @@ export const createYoursFixture = () => {
     if (input.action === 'asset.update') factWrites.push(structuredClone(input));
     if (input.action === 'navigation.open') navigationOpens.push(structuredClone(input));
     if (input.action === 'rule.save' || input.action === 'proposal.edit' || input.action === 'class.save') ruleWrites.push(structuredClone(input));
+    if (input.action === 'rule.save' && failRule) {
+      failRule = false;
+      return { error: { code: 'unavailable', message: 'The rule was not saved. Try again.' } };
+    }
     if (input.action === 'household.telegram') householdTelegram = input.connection_name === null ? null : {
       connection_name: input.connection_name, connection_enrolled_at: input.connection_enrolled_at!, recipient: '-100123', selected_at: time };
     if (input.action === 'household.home_assistant') householdHA = input.connection_name === null ? null : {

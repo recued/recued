@@ -87,6 +87,8 @@ import {
   type ChatPlanProposal,
   type ChatPlanRecord,
   type ChatSession,
+  type ChatSessionBranchRequest,
+  type ChatSessionBranchResult,
   type ChatSessionChangedField,
   CHAT_HISTORY_WINDOW_MAX,
   CHAT_HISTORY_WINDOW,
@@ -122,7 +124,7 @@ import type { WsClient } from './ws-server.js';
 import type { ChatBroadcastEmitter } from './chat-orchestrator.js';
 import type { ChatOrchestrator } from './chat-orchestrator.js';
 import type { ChatSessionBusyRegistry } from './chat-session-busy.js';
-import type { ChatStore } from './storage/chat-store.js';
+import { ChatVaultLockedError, type ChatStore } from './storage/chat-store.js';
 import type { ChatConnectionMcpStore } from './storage/chat-connection-mcp-store.js';
 import type { ChatInboundTokenStore } from './storage/chat-inbound-token-store.js';
 import { PEER_HANDLE_CONFLICT_PREFIX } from './storage/chat-inbound-token-store.js';
@@ -378,6 +380,7 @@ type ChatMethods =
   | 'chat.messages.search'
   | 'chat.session.get'
   | 'chat.session.create'
+  | 'chat.session.branch'
   | 'chat.session.rename'
   | 'chat.session.delete'
   | 'chat.session.mark_seen'
@@ -687,6 +690,7 @@ export const handleSessionGet = async (
     has_more_after?: boolean;
     newest_cursor?: ChatHistoryCursor;
     quoted_replies_available?: boolean;
+    branching_available?: true;
   }
 > => {
   const safe = ensureRecordArgs('chat.session.get', args);
@@ -752,13 +756,17 @@ export const handleSessionGet = async (
   // rather than "unknown". That is the opposite of `busy_session_ids`, where
   // absence means the server cannot answer, and the difference is worth
   // stating: here the un-windowed read IS the complete answer.
+  const capabilities = {
+    quoted_replies_available: true,
+    ...(deps.store.branchSession && deps.store.canBranchFromSession?.(session) ? { branching_available: true as const } : {}),
+  };
   return page === null
-    ? { ...session, messages, plans, quoted_replies_available: true }
+    ? { ...session, messages, plans, ...capabilities }
     : {
         ...session,
         messages,
         plans,
-        quoted_replies_available: true,
+        ...capabilities,
         has_more: page.has_more,
         ...(page.oldest ? { oldest_cursor: page.oldest } : {}),
         ...(page.has_more_after !== undefined ? { has_more_after: page.has_more_after } : {}),
@@ -899,6 +907,35 @@ export const handleSessionCreate = async (
   return { session_id };
 };
 
+export const handleSessionBranch = async (
+  deps: ChatRpcDeps,
+  args: ChatSessionBranchRequest,
+): Promise<ChatSessionBranchResult> => {
+  const method = 'chat.session.branch';
+  const safe = ensureRecordArgs(method, args);
+  const session_id = ensureNonEmptyString(method, 'session_id', safe.session_id);
+  const message_id = ensureNonEmptyString(method, 'message_id', safe.message_id);
+  const creation_id = safe.creation_id;
+  if (session_id.length > 512 || message_id.length > 512 || typeof creation_id !== 'string'
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(creation_id)) {
+    throw new RpcError('bad_request', 'Invalid answer or branch creation ID.', 400);
+  }
+  if (!deps.store.branchSession) throw new RpcError('not_configured', 'Chat branching is unavailable.', 501);
+  try {
+    const branch = await deps.store.branchSession({ session_id, message_id, creation_id }, deps.now?.());
+    if (branch.created) {
+      await safeLogActivity(deps.auditLog, 'chat_session_created', branch.session_id,
+        JSON.stringify({ branched_from: { session_id, message_id } }));
+    }
+    return { session_id: branch.session_id };
+  } catch (error) {
+    if (error instanceof ChatVaultLockedError) {
+      throw new RpcError('vault_locked', 'Unlock the server vault to branch this chat.', 409);
+    }
+    throw error;
+  }
+};
+
 export const handleSessionRename = async (
   deps: ChatRpcDeps,
   args: ChatSessionRenameRequest,
@@ -926,6 +963,40 @@ export const handleSessionRename = async (
   return { session_id, title };
 };
 
+/** What one conversation's delete needs of the chat deps. */
+export type ChatSessionDeleteDeps = Pick<ChatRpcDeps, 'store' | 'orchestrator' | 'deleteSessionExecutionCases'
+  | 'deleteSessionChainEvidence' | 'dropSessionPiiLedger' | 'auditLog'>;
+
+/** The owner's delete of one conversation, as `chat.session.delete` runs it: its schedule and queued
+ *  turns, its execution cases and chain evidence, the row (its messages, their prompts and every row
+ *  bound to it cascade with it), and its PII alias ledger. False when it was already gone. D-403's
+ *  purge of conversations runs the same delete for each one it takes, with `audit: false`: the purge
+ *  records itself once, not once a conversation. */
+export const deleteChatSession = async (
+  deps: ChatSessionDeleteDeps,
+  session_id: string,
+  opts: { audit?: boolean } = {},
+): Promise<boolean> => {
+  const audit = opts.audit !== false;
+  const messageCount = audit ? (await deps.store.listMessages(session_id)).length : 0;
+  await deps.orchestrator.promptSchedules?.beforeDeleteSession(session_id);
+  await deps.deleteSessionExecutionCases?.(session_id);
+  deps.deleteSessionChainEvidence?.(session_id);
+  if (!deps.store.deleteSession(session_id)) return false;
+  // D-167 P5 S4 — purge the session's PII alias ledger (RAM-only). The
+  // session's encrypted rows are gone; its alias mapping must not linger.
+  deps.dropSessionPiiLedger?.(session_id);
+  if (audit) {
+    await safeLogActivity(
+      deps.auditLog,
+      'chat_session_deleted',
+      session_id,
+      JSON.stringify({ message_count_deleted: messageCount }),
+    );
+  }
+  return true;
+};
+
 export const handleSessionDelete = async (
   deps: ChatRpcDeps,
   args: { session_id: string },
@@ -936,27 +1007,12 @@ export const handleSessionDelete = async (
     'session_id',
     safe.session_id,
   );
-  const session = ensureSession(deps, session_id);
-  const messageCount = (await deps.store.listMessages(session_id)).length;
-  await deps.orchestrator.promptSchedules?.beforeDeleteSession(session_id);
-  await deps.deleteSessionExecutionCases?.(session_id);
-  deps.deleteSessionChainEvidence?.(session_id);
-  const deleted = deps.store.deleteSession(session_id);
-  if (!deleted) {
+  ensureSession(deps, session_id);
+  if (!await deleteChatSession(deps, session_id)) {
     // Race: session vanished between ensureSession + delete; surface
     // as 404 so the caller knows the post-state.
     throw new RpcError('not_found', `chat: session ${session_id} not found`, 404);
   }
-  void session;
-  // D-167 P5 S4 — purge the session's PII alias ledger (RAM-only). The
-  // session's encrypted rows are gone; its alias mapping must not linger.
-  deps.dropSessionPiiLedger?.(session_id);
-  await safeLogActivity(
-    deps.auditLog,
-    'chat_session_deleted',
-    session_id,
-    JSON.stringify({ message_count_deleted: messageCount }),
-  );
   return { ok: true };
 };
 
@@ -3632,6 +3688,7 @@ export const makeChatHandlers = (
       'chat.messages.search',
       'chat.session.get',
       'chat.session.create',
+      'chat.session.branch',
       'chat.session.rename',
       'chat.session.delete',
       'chat.session.export',
@@ -3784,6 +3841,12 @@ export const makeChatHandlers = (
         handleSessionGet(deps, args),
       'chat.session.create': async (args) =>
         handleSessionCreate(deps, args as { title?: string } | void),
+      'chat.session.branch': async (args, client) => {
+        if (!client?.instance_id || client.client_kind !== 'webclient') {
+          throw new RpcError('unauthorized', 'Branching a chat requires a paired webclient.', 401);
+        }
+        return handleSessionBranch(deps, args);
+      },
       'chat.session.rename': async (args, client) => {
         if (!client?.instance_id) throw new RpcError('unauthorized', 'Renaming a chat requires a paired client.', 401);
         return handleSessionRename(deps, args);

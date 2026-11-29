@@ -1,6 +1,8 @@
 /** D-265: the canonical message commit creates an outbound obligation in the
  * SAME transaction. A separate worker sends it, without holding the AI queue. */
 import { createHash, randomUUID } from 'node:crypto';
+import { messengerReplyDraftLine } from './chat-reply-draft-messenger-line.js';
+import { chatMailReplyDraftOf } from '@recued/contracts';
 import { messengerInstallOfferLines } from './install-offers/messenger-lines.js';
 import type Database from 'better-sqlite3';
 import { RpcError, type ChatDeliverySnapshot, type ChatDeliveryListRequest, type ChatDeliveryState,
@@ -55,11 +57,19 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
    *  links an answer's install offers end with. Absent or null: the names and
    *  where to look. */
   publicBaseUrl?: () => string | null;
+  /** D-408 — whether a mailbox can take a copy of a draft (its grant lets Recued write there), so a reply draft's line
+   *  names the mailbox only when Save will put one there. Absent ⇒ no: the line promises Recued only. */
+  mailboxTakesDrafts?: (slug: string) => boolean;
   /** D-188 — true while the owner's pause holds: no reply is sent to a messenger until Resume
    *  (the emergency stop: nothing leaves). The pending replies keep their order. Absent ⇒ never
    *  paused. */
   isPaused?: () => boolean }) => {
   const { db, store, getKey } = options;
+  /** D-408 — whether the mailbox a reply draft names can take Save's copy (`mailboxTakesDrafts`). */
+  const takesDrafts = (draft: unknown): boolean => {
+    const slug = chatMailReplyDraftOf(draft)?.slug;
+    return slug !== undefined && options.mailboxTakesDrafts?.(slug) === true;
+  };
   const queue = createChatTurnQueueStore(db, getKey);
   db.exec(`
     CREATE TABLE IF NOT EXISTS chat_messenger_bindings (
@@ -224,7 +234,11 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
     const text = message.role === 'user' ? `${quote}Owner (via webclient)\n${message.content}`
       : (message.content || (files.length ? 'Assistant attached a file.' : ''))
         // D-323 — the answer's install offers, as plain lines (ruling P5).
-        + messengerInstallOfferLines(message.install_offers, options.publicBaseUrl?.() ?? null);
+        + messengerInstallOfferLines(message.install_offers, options.publicBaseUrl?.() ?? null)
+        // D-408 slice 7 — a reply draft says where it is saved and sent; the stored text stays the reply.
+        + (message.role === 'assistant'
+          ? messengerReplyDraftLine(message.mail_reply_draft, job.session_id, options.publicBaseUrl?.() ?? null,
+            bound.vendor === 'slack' ? 'thread' : 'message', takesDrafts(message.mail_reply_draft)) : '');
     const parts: Array<{ kind: Chunk['kind']; text: string }> = existing.length ? []
       : splitMessengerText(text).map(text => ({ kind: 'text', text }));
     parts.push(...files.map(file => ({ kind: 'attachment' as const, text: JSON.stringify(file) })));
@@ -557,7 +571,9 @@ export const createChatMessengerBridge = (options: { db: Database.Database; stor
       const notice = db.prepare(`SELECT message_id FROM chat_notice_receipts
         WHERE session_id = ? AND vendor = ? AND vendor_message_id = ? LIMIT 1`).get(session, vendor, id) as { message_id: string } | undefined;
       const noticed = notice ? await readMessage(session, notice.message_id) : undefined;
-      return noticed?.role === 'notice' ? { message_id: noticed.id, role: noticed.role, text: noticeQuoteText(noticed) } : undefined;
+      return noticed?.role === 'notice' ? { message_id: noticed.id, role: noticed.role, text: noticeQuoteText(noticed),
+        // D-408 slice 7b — the email the notice is about, for the enrolled owner's reply to read.
+        ...(noticed.mail_refs?.length ? { mail_refs: noticed.mail_refs } : {}) } : undefined;
     },
     kick: pump,
     close() { closed = true; clearInterval(timer); },

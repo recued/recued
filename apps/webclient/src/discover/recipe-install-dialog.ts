@@ -35,6 +35,7 @@ import {
   resolveInstallAudienceSelection,
   type InstallGrantPickerModel,
 } from '../settings/install-grant-picker.js';
+import { readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
 import { wireFocusTrap, type FocusTrapHandle } from '@recued/ui-shared';
 import type {
   InstallAccessTier,
@@ -54,6 +55,8 @@ export const RECIPE_DIALOG_DEP_TOGGLE_ATTR =
   'data-recued-recipe-dialog-dep-toggle';
 const RECIPE_DIALOG_DEP_GRANT_CONTROL_ATTR =
   'data-recued-recipe-dialog-dep-grant-control';
+const RECIPE_DIALOG_DESKTOP_MEDIA =
+  '(min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine)';
 
 export interface RecipeDialogRecipe {
   recipe_id: string;
@@ -70,6 +73,8 @@ export interface DialogInstallOutcome {
 export interface MountRecipeInstallDialogOptions {
   host: HTMLElement;
   document?: Document;
+  /** The Discover catalogue scroller to return to after a desktop review. */
+  scrollRoot?: HTMLElement;
   /** Install one dependency pack by slug, granting its `requires[]`. The
    *  owner's {Access × Audience} pick rides along when it has grantable ops. */
   installPack: (
@@ -134,6 +139,7 @@ export const mountRecipeInstallDialog = (
     throw new Error('mountRecipeInstallDialog: no document available — pass opts.document');
   }
   const kindLabel = opts.serviceKindLabel ?? ((k: string) => k);
+  const desktop = doc.defaultView?.matchMedia?.(RECIPE_DIALOG_DESKTOP_MEDIA);
 
   let recipe: RecipeDialogRecipe | null = null;
   let deps: readonly ResolvedDep[] = [];
@@ -146,10 +152,12 @@ export const mountRecipeInstallDialog = (
   let error: string | null = null;
   let disposed = false;
   let renderedBox: HTMLElement | null = null;
+  let renderedReview: HTMLElement | null = null;
+  let returnScroll: ListScrollPosition | undefined;
   let focusTrap: FocusTrapHandle | null = null;
 
   type FocusSnapshot =
-    | { readonly kind: 'install' | 'cancel' }
+    | { readonly kind: 'dialog' | 'review' | 'install' | 'cancel' }
     | { readonly kind: 'dep-toggle'; readonly pack: string }
     | {
         readonly kind: 'grant-access' | 'grant-scope';
@@ -180,6 +188,8 @@ export const mountRecipeInstallDialog = (
   const captureFocus = (): FocusSnapshot | null => {
     const active = doc.activeElement as HTMLElement | null | undefined;
     if (active === null || active === undefined) return null;
+    if (active === renderedBox) return { kind: 'dialog' };
+    if (active === renderedReview) return { kind: 'review' };
     if (hasAttr(active, RECIPE_DIALOG_INSTALL_ATTR)) {
       return { kind: 'install' };
     }
@@ -217,8 +227,18 @@ export const mountRecipeInstallDialog = (
     return null;
   };
 
+  const revealControl = (element: HTMLElement): void => {
+    const target = element.closest('label') ?? element;
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  };
+
   const restoreFocus = (snapshot: FocusSnapshot | null): void => {
     if (snapshot === null || renderedBox === null) return;
+    if (snapshot.kind === 'dialog' || snapshot.kind === 'review') {
+      const target = snapshot.kind === 'review' && desktop?.matches ? renderedReview : renderedBox;
+      target?.focus({ preventScroll: true });
+      return;
+    }
     let replacement: HTMLElement | null = null;
     walkElements(renderedBox, (element) => {
       if (replacement !== null) return;
@@ -276,7 +296,11 @@ export const mountRecipeInstallDialog = (
         replacement = element;
       }
     });
-    (replacement as HTMLElement | null)?.focus?.({ preventScroll: true });
+    const target = replacement as HTMLElement | null;
+    target?.focus?.({ preventScroll: true });
+    if (desktop?.matches && target?.closest('.recipe-dialog-dependency-pane')) {
+      revealControl(target);
+    }
   };
 
   // Per-dep grant state (§7.1/§7.2). `grantModels` is derived once per open()
@@ -330,11 +354,13 @@ export const mountRecipeInstallDialog = (
   /** Missing + known (roster-resolved) deps are the co-installable set. */
   const coInstallable = (): ResolvedDep[] => deps.filter((d) => !d.installed && d.known);
 
-  const render = (): void => {
-    const focusBeforeRender = captureFocus();
+  const render = (opening = false): void => {
+    const focusBeforeRender = opening ? null : captureFocus();
+    const reviewScroll = opening ? 0 : renderedReview?.scrollTop ?? 0;
     root.hidden = recipe === null;
     clear(root);
     renderedBox = null;
+    renderedReview = null;
     if (recipe === null) return;
 
     const box = doc.createElement('div');
@@ -345,42 +371,60 @@ export const mountRecipeInstallDialog = (
     box.setAttribute('tabindex', '-1');
     renderedBox = box;
 
+    const review = doc.createElement('div');
+    review.className = 'recipe-dialog-review';
+    review.setAttribute('role', 'region');
+    review.setAttribute('aria-label', 'Recipe installation review');
+    if (desktop?.matches) review.setAttribute('tabindex', '0');
+    renderedReview = review;
+    const dependencyPane = doc.createElement('div');
+    dependencyPane.className = 'recipe-dialog-dependency-pane';
+    review.appendChild(dependencyPane);
+
     const h = doc.createElement('h2');
     h.className = 'recipe-dialog-title';
     h.textContent = `Install ${recipe.name}`;
-    box.appendChild(h);
+    dependencyPane.appendChild(h);
 
     const meta = doc.createElement('p');
     meta.className = 'recipe-dialog-meta';
     meta.textContent = `${recipe.publisher_id} · v${recipe.version}`;
-    box.appendChild(meta);
+    dependencyPane.appendChild(meta);
 
     const intro = doc.createElement('p');
     intro.className = 'recipe-dialog-intro';
     intro.textContent =
       'Install this Recipe along with the Packs it needs.';
-    box.appendChild(intro);
+    dependencyPane.appendChild(intro);
 
     // ── Dependencies ────────────────────────────────────────────────
     const depsHead = doc.createElement('h3');
     depsHead.className = 'recipe-dialog-section-title';
     depsHead.textContent = 'This Recipe uses these Packs';
-    box.appendChild(depsHead);
+    dependencyPane.appendChild(depsHead);
 
     const list = doc.createElement('div');
     list.className = 'recipe-dialog-deps';
     for (const dep of deps) {
       list.appendChild(renderDepRow(dep));
     }
-    box.appendChild(list);
+    dependencyPane.appendChild(list);
 
+    const decision = doc.createElement('div');
+    decision.className = 'recipe-dialog-decision';
+    const n = coInstallable().filter((d) => selected.has(d.pack)).length;
+    const summary = doc.createElement('p');
+    summary.className = 'recipe-dialog-selection';
+    summary.setAttribute('role', 'status');
+    summary.textContent = `${n} ${n === 1 ? 'Pack' : 'Packs'} selected`;
+    decision.appendChild(summary);
     if (error !== null) {
       const err = doc.createElement('p');
       err.setAttribute(RECIPE_DIALOG_ERROR_ATTR, '');
       err.setAttribute('role', 'alert');
       err.className = 'recipe-dialog-error';
       err.textContent = error;
-      box.appendChild(err);
+      decision.appendChild(err);
     }
 
     // ── Actions ─────────────────────────────────────────────────────
@@ -406,7 +450,6 @@ export const mountRecipeInstallDialog = (
       install.setAttribute('aria-disabled', 'true');
       install.setAttribute('aria-busy', 'true');
     }
-    const n = coInstallable().filter((d) => selected.has(d.pack)).length;
     install.textContent = busy
       ? 'Installing…'
       : n === 0
@@ -416,9 +459,12 @@ export const mountRecipeInstallDialog = (
 
     foot.appendChild(cancel);
     foot.appendChild(install);
-    box.appendChild(foot);
+    decision.appendChild(foot);
+    review.appendChild(decision);
+    box.appendChild(review);
 
     root.appendChild(box);
+    if (desktop?.matches) review.scrollTop = reviewScroll;
     restoreFocus(focusBeforeRender);
   };
 
@@ -473,7 +519,7 @@ export const mountRecipeInstallDialog = (
     status.textContent = dep.installed
       ? 'installed'
       : dep.known
-        ? 'will install'
+        ? selected.has(dep.pack) ? 'will install' : 'skipped'
         : 'install from its page';
     head.appendChild(status);
     row.appendChild(head);
@@ -533,6 +579,8 @@ export const mountRecipeInstallDialog = (
     if (busy) return;
     focusTrap?.release();
     focusTrap = null;
+    const scrollRoot = opts.scrollRoot;
+    returnScroll = desktop?.matches && scrollRoot ? readListScroll(scrollRoot) : undefined;
     recipe = r;
     deps = d;
     // Default: co-install every missing, roster-known pack.
@@ -551,7 +599,7 @@ export const mountRecipeInstallDialog = (
       : undefined;
     busy = false;
     error = null;
-    render();
+    render(true);
     focusTrap = wireFocusTrap({
       document: doc,
       getContainer: () => renderedBox,
@@ -562,7 +610,9 @@ export const mountRecipeInstallDialog = (
   const close = (): void => {
     const returnRecipeId = recipe?.recipe_id ?? null;
     const trap = focusTrap;
+    const scroll = returnScroll;
     focusTrap = null;
+    returnScroll = undefined;
     recipe = null;
     deps = [];
     programsBefore = undefined;
@@ -575,6 +625,12 @@ export const mountRecipeInstallDialog = (
     render();
     trap?.release();
     if (returnRecipeId !== null) opts.returnFocus?.(returnRecipeId);
+    const scrollRoot = opts.scrollRoot;
+    if (scrollRoot !== undefined && scroll !== undefined) {
+      restoreListScroll(scrollRoot, scroll);
+      const active = doc.activeElement as HTMLElement | null;
+      if (active !== null && scrollRoot.contains(active)) revealControl(active);
+    }
   };
 
   const togglePack = (slug: string): void => {
@@ -603,6 +659,19 @@ export const mountRecipeInstallDialog = (
     if (!busy) clickCancel();
   };
   docEvents.addEventListener?.('keydown', onDocumentKeydown);
+
+  const onLayoutChange = (): void => {
+    if (renderedReview === null || renderedBox === null) return;
+    const active = doc.activeElement as HTMLElement | null;
+    if (desktop?.matches) renderedReview.setAttribute('tabindex', '0');
+    else renderedReview.removeAttribute('tabindex');
+    if (active === doc.body || (active === renderedReview && !desktop?.matches)) {
+      renderedBox.focus({ preventScroll: true });
+    } else if (active !== null && renderedBox.contains(active)) {
+      revealControl(active);
+    }
+  };
+  desktop?.addEventListener?.('change', onLayoutChange);
 
   const clickInstall = async (): Promise<void> => {
     if (busy || recipe === null) return;
@@ -690,6 +759,7 @@ export const mountRecipeInstallDialog = (
       focusTrap?.release();
       focusTrap = null;
       docEvents.removeEventListener?.('keydown', onDocumentKeydown);
+      desktop?.removeEventListener?.('change', onLayoutChange);
       try {
         opts.host.removeChild(root);
       } catch {
@@ -716,6 +786,13 @@ export const RECIPE_DIALOG_STYLES = `
   box-shadow: 0 28px 80px rgba(0,0,0,.34), 0 3px 10px rgba(0,0,0,.16);
 }
 [${RECIPE_DIALOG_ATTR}] .recipe-dialog-box > * { min-width: 0; max-width: 100%; }
+[${RECIPE_DIALOG_ATTR}] :is(.recipe-dialog-review, .recipe-dialog-dependency-pane, .recipe-dialog-decision) {
+  display: contents;
+}
+[${RECIPE_DIALOG_ATTR}] :is(.recipe-dialog-dependency-pane, .recipe-dialog-decision) > * {
+  min-width: 0; max-width: 100%;
+}
+[${RECIPE_DIALOG_ATTR}] .recipe-dialog-selection { display: none; }
 [${RECIPE_DIALOG_ATTR}] .recipe-dialog-title {
   margin: 0; font-size: 22px; font-weight: 720; line-height: 1.2;
   letter-spacing: -.02em; overflow-wrap: anywhere;
@@ -825,5 +902,43 @@ export const RECIPE_DIALOG_STYLES = `
   [${RECIPE_DIALOG_ATTR}] [data-recued-install-grant-picker] :is(
     .igp-access-list, .igp-scope-list
   ) { grid-template-columns: minmax(0, 1fr); }
+}
+@media ${RECIPE_DIALOG_DESKTOP_MEDIA} {
+  [${RECIPE_DIALOG_ATTR}] { overflow: clip; padding: 24px 32px; }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-box {
+    max-width: 1024px; max-height: calc(100dvh - 48px);
+    grid-template-rows: minmax(0, 1fr); overflow: clip;
+  }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-review {
+    display: grid; grid-template-columns: minmax(0, 1fr) 312px;
+    align-items: start; gap: 20px; min-height: 0;
+    overflow: hidden auto; overscroll-behavior: contain;
+    padding: 2px; scrollbar-gutter: stable; scroll-padding-block: 8px;
+  }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-review:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: -2px;
+  }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-dependency-pane {
+    display: grid; gap: 12px; min-width: 0;
+  }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-dep-status { color: var(--fg-muted); }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-decision {
+    position: sticky; inset-block-start: 2px;
+    display: flex; flex-direction: column; gap: 10px;
+    padding: 14px; border: 1px solid var(--border);
+    border-radius: 10px; background: var(--surface-subtle);
+  }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-selection {
+    display: block; margin: 0; color: var(--fg-muted);
+    font-size: 13px; font-weight: 650;
+  }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-foot {
+    display: grid; grid-template-columns: auto minmax(0, 1fr);
+    margin: 0; padding: 0; border: 0;
+  }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-foot .recipe-dialog-btn {
+    min-height: 44px; overflow-wrap: anywhere;
+  }
+  [${RECIPE_DIALOG_ATTR}] .recipe-dialog-decision > [${RECIPE_DIALOG_ERROR_ATTR}] { order: 1; }
 }
 `;

@@ -43,6 +43,9 @@ export function cmdHelp(version: string): void {
     archive export <file>               Write an encrypted backup of this server
     archive import <file> [--dry-run]   Restore one (server stopped), or only check it
     archive inspect <file>              Print a backup's manifest
+    compact [--keep-old]                Give the space deleted items freed inside
+                                        the database back to the disk. Server
+                                        must be stopped; nothing is deleted.
 
   Diagnosis:
     doctor                              Explain why an install will not start or

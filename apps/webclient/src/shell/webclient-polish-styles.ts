@@ -1390,8 +1390,10 @@ export const WEBCLIENT_POLISH_STYLES = `
     border-radius: 12px;
     background: var(--surface);
   }
-  [data-recued-webclient-shell] [data-recued-webclient-content] .packs-catalogue-toolbar > .packs-surface-installed-toggle {
+  [data-recued-webclient-shell] [data-recued-webclient-content] .packs-catalogue-toolbar > .packs-catalogue-actions {
     margin: 0;
+  }
+  [data-recued-webclient-shell] [data-recued-webclient-content] .packs-catalogue-actions .packs-surface-installed-toggle {
     min-height: var(--wc-control-h, 40px);
   }
   [data-recued-webclient-shell] [data-recued-webclient-content] .packs-catalogue-toolbar > .discover-controls {

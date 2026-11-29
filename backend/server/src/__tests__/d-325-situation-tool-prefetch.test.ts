@@ -743,7 +743,7 @@ describe('D-406 follow-up: a contact the owner picked settles its own name in th
   });
 });
 
-describe('D-406 follow-up: a task or note the owner picked settles its own name in the lookup', () => {
+describe('D-406 follow-up: a task, note, commitment, booking or event the owner picked settles its own name in the lookup', () => {
   // Both, each `ambiguous`, under "ask which one before acting": what a task or note added in "Add records" brought
   // beside one of the same title, measured live 2026-11-22 (about 30% more reasoning and 3 s a turn than beside none).
   const record = (collection: string, id: string, title: string, patch: Partial<SituationFact> = {}): SituationFact => ({ ref: { collection, id },
@@ -753,7 +753,7 @@ describe('D-406 follow-up: a task or note the owner picked settles its own name 
     const store = createContactStore(db);
     const facts = make(name => store.upsertManual({ email: `${name.toLowerCase().replace(/\W+/gu, '.')}@example.test`, name }, at).contact_id!);
     const query = createSituationQuery({ now: () => at, namedPeople: createSituationNamedPeople(store),
-      sources: ['task', 'note', 'calendar'].map(collection => ({ id: collection, collection, verb_op: 'core.work-entity.read',
+      sources: ['task', 'note', 'commitment', 'booking', 'calendar'].map(collection => ({ id: collection, collection, verb_op: 'core.work-entity.read',
         read: () => facts.filter(item => item.ref.collection === collection) })),
       sourceForCollection: collection => ({ verb_op: 'core.work-entity.read', collection }) });
     const access = createSituationAccess({ contracts, query, now: () => at, isVaultUnlocked: () => true });
@@ -763,7 +763,8 @@ describe('D-406 follow-up: a task or note the owner picked settles its own name 
     return async (text: string) => {
       const result = context(text); await clockStill(() => lookup.prompt!(result.ctx));
       const rows = result.parts.flatMap(part => part.payload) as Array<{ ref: { id: string }; ambiguous?: boolean }>;
-      return { rows: rows.map(row => `${row.ref.id.slice(0, 8)}${row.ambiguous === true ? ' ambiguous' : ''}`).sort(),
+      // A row by its id's first 8 characters, an event's (`<calendar>:cal:<hex>`) after its last colon.
+      return { rows: rows.map(row => `${row.ref.id.replace(/^.*:/u, '').slice(0, 8)}${row.ambiguous === true ? ' ambiguous' : ''}`).sort(),
         block: result.parts.map(part => part.render(part.payload)).join('\n') };
     };
   };
@@ -773,6 +774,15 @@ describe('D-406 follow-up: a task or note the owner picked settles its own name 
       records: records.map(({ kind, id: recordId, title }) => ({ record: { kind, id: recordId, source_id: `recued.${kind}`, source_record_id: null,
         created_at: at }, title })) })}`;
   const task = (n: number) => ({ kind: 'task', id: id(n), title: 'Studio move checklist' });
+  // An event, as the lookup keys it and as the webclient sends it: "Add records" (`selectedRecordsWire`) and "Chat
+  // about this" (`recordChatMessage`), their words cut to a sentence.
+  const event = (hex: string): string => `bench-cal:cal:${hex.repeat(32)}`;
+  const addEvent = (question: string, hex: string, slug = 'bench-cal'): string => `${question}\n\nUse the exact owner-selected `
+    + `saved-record references below as context.\n${JSON.stringify({ kind: 'recued.records_question', version: 1, records: [{ record: { kind: 'calendar',
+      slug, record_id: `cal:${hex.repeat(32)}`, source_id: `event-${hex}`, received_at: at }, title: 'Lease review' }] })}`;
+  const chatAboutEvent = (question: string, hex: string): string => `${question}\n\nRead the current saved event in the exact calendar `
+    + `referenced below before answering about it.\n${JSON.stringify({ kind: 'recued.calendar_question', version: 1, event: { calendar: 'bench-cal',
+      source_id: `event-${hex}`, record_id: `cal:${hex.repeat(32)}` } })}`;
 
   it('the title alone brings both, each ambiguous, as before', async () => {
     const ask = seed(() => [record('task', id(1), 'Studio move checklist'), record('task', id(2), 'Studio move checklist')]);
@@ -833,6 +843,26 @@ describe('D-406 follow-up: a task or note the owner picked settles its own name 
         record('note', id(3), 'Marta Berg birthday', { people: [berg], updated_at: at + 1 })];
     });
     expect((await ask(addRecords('When should I do this?', { kind: 'task', id: id(1), title: 'Call Marta' }))).rows).toEqual(['00000003 ambiguous']);
+  });
+
+  it('a commitment or a booking added in "Add records" brings itself alone', async () => {
+    // "Add records" offers both since 2026-11-20 (`LINK_KINDS`), each sent by its work id as a task is.
+    const ask = seed(() => [record('booking', id(5), 'Dentist'), record('booking', id(6), 'Dentist'),
+      record('commitment', id(7), 'Send the signed lease'), record('commitment', id(8), 'Send the signed lease')]);
+    expect((await ask('When is the dentist?')).rows).toEqual(['00000005 ambiguous', '00000006 ambiguous']);
+    expect((await ask(addRecords('When is this?', { kind: 'booking', id: id(6), title: 'Dentist' }))).rows).toEqual(['00000006']);
+    expect((await ask(addRecords('Who is waiting on this?', { kind: 'commitment', id: id(7), title: 'Send the signed lease' }))).rows)
+      .toEqual(['00000007']);
+  });
+
+  it('an event added in "Add records", or opened with "Chat about this", brings itself alone', async () => {
+    // Measured live 2026-11-27: "What should I bring to this meeting?" beside a same-named event reasoned about 40% more.
+    const ask = seed(() => [record('calendar', event('a'), 'Lease review'), record('calendar', event('b'), 'Lease review')]);
+    expect((await ask('Help me prepare for the lease review.')).rows).toEqual(['aaaaaaaa ambiguous', 'bbbbbbbb ambiguous']);
+    expect((await ask(addEvent('What should I bring to this meeting?', 'b'))).rows).toEqual(['bbbbbbbb']);
+    expect((await ask(chatAboutEvent('Help me prepare for the lease review.', 'a'))).rows).toEqual(['aaaaaaaa']);
+    // Its record id under another calendar names no event here.
+    expect((await ask(addEvent('What should I bring to this meeting?', 'b', 'other-cal'))).rows).toEqual(['aaaaaaaa ambiguous', 'bbbbbbbb ambiguous']);
   });
 
   it('an id no record holds, or one the owner typed, changes nothing', async () => {

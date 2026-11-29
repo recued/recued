@@ -31,6 +31,10 @@ ${TASK_DUE_STYLES}
 .work-entity-task-reader .work-entity-dialog-actions { flex-shrink:0; flex-wrap:wrap; padding:12px 20px; }
 .work-entity-task-reader .work-entity-dialog-actions button { min-height:44px; }
 .work-entity-task-reader button[aria-disabled="true"] { opacity:.6; cursor:default; }
+.work-entity-task-repeat-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.work-entity-task-repeat ul { display:grid; gap:8px; margin:0; padding-left:1.4em; }
+.work-entity-task-repeat a { color:var(--rx-accent,var(--accent)); }
+.work-entity-task-repeat small { color:var(--rx-muted,var(--fg-muted)); font-size:inherit; }
 @media(max-width:540px) { .work-entity-task-reader-content { padding:16px; } .work-entity-task-reader .work-entity-dialog-actions { padding:12px 16px; } }
 .work-entity-dialog[data-kind="note"] { width:min(760px,100%); overflow:hidden; }
 .work-entity-dialog[data-kind="note"] .work-entity-dialog-header { flex-shrink:0; }
@@ -114,6 +118,8 @@ ${TASK_DUE_STYLES}
 .work-entity-task-form > [data-form-row="body"] textarea { min-height:112px; resize:vertical; }
 .work-entity-task-form[data-task-details-open="false"] > [data-form-row]:not([data-form-row="title"]):not([data-form-row="body"]):not([data-form-row="priority"]):not([data-form-row="due_at"]) { display:none; }
 .work-entity-task-date-hint { margin:8px 0 0; color:var(--rx-muted, var(--fg-muted)); font-size:12px; line-height:1.5; }
+.work-entity-task-repeat-form label { display:grid; gap:6px; }
+.work-entity-task-repeat-form [data-task-repeat-options] { margin-top:12px; }
 .work-entity-task-details-toggle { justify-self:start; padding:8px 0; min-height:44px; border:0; background:transparent; color:var(--rx-accent, var(--accent)); font:inherit; font-size:13px; cursor:pointer; }
 .work-entity-task-completion { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px; border:1px solid var(--rx-divider, var(--border)); border-radius:8px; }
 .work-entity-task-completion p { margin:0; font-size:13px; color:var(--rx-muted, var(--fg-muted)); }
@@ -171,6 +177,21 @@ ${TASK_DUE_STYLES}
 .work-entity-page--external-header .work-entity-page-source-row .work-entity-source-dropdown { display:grid; flex:1 1 15rem; gap:4px; max-width:28rem; }
 .work-entity-page--external-header .work-entity-page-source-row .work-entity-source-dropdown-label { font-size:12px; }
 .work-entity-page--external-header .work-entity-page-source-row .work-entity-source-dropdown-select { width:100%; min-width:0; min-height:var(--wc-control-h,40px); }
+
+.work-entity-project-link-header {
+  position:sticky; inset-block-start:0; z-index:2;
+  display:grid; grid-template-columns:auto minmax(0,1fr) minmax(0,1.2fr) minmax(0,.75fr);
+  align-items:end; gap:var(--wc-space-sm,8px) var(--wc-space-md,16px);
+  padding:var(--wc-space-sm,8px) var(--wc-space-md,16px);
+  border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface);
+}
+.work-entity-project-link-header > p { align-self:center; margin:0; min-width:0; overflow-wrap:anywhere; }
+.work-entity-project-link-header .work-entity-source-dropdown { display:grid; gap:4px; }
+.work-entity-project-link-header .work-entity-source-dropdown-label { font-size:12px; }
+.work-entity-project-link-header :is(button,input,select) { box-sizing:border-box; min-height:var(--wc-control-h,40px); }
+.work-entity-project-link-header ~ .work-entity-page-body :is(button,input,select) {
+  scroll-margin-block-start:calc(var(--project-link-header-height,72px) + var(--wc-space-sm,8px));
+}
 
 .work-entity-page--compact-task { --task-controls-columns:minmax(0,1fr) var(--wc-task-filter-width,6.5rem) var(--wc-task-action-width,7.5rem); padding:0; gap:12px; }
 .work-entity-task-tools { display:grid; gap:8px; }
@@ -556,6 +577,122 @@ ${TASK_DUE_STYLES}
 }
 .work-entity-dialog-body { min-height:0; overflow:auto; overscroll-behavior:contain; scroll-padding:16px; padding:16px; display:flex; flex-direction:column; gap:12px; overflow-wrap:anywhere; }
 .work-entity-dialog-body > * { flex-shrink:0; }
+@media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
+  .work-entity-dialog[data-kind="booking"] { width:min(50rem,100%); }
+  .work-entity-dialog[data-kind="booking"] .form-renderer-form[data-form-kind="booking"] {
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:var(--wc-space-md,16px);
+  }
+  .work-entity-dialog[data-kind="booking"] .form-renderer-form[data-form-kind="booking"] > [data-form-row] {
+    grid-column:1 / -1;
+    min-width:0;
+  }
+  .work-entity-dialog[data-kind="booking"] .form-renderer-form[data-form-kind="booking"] > :is([data-form-row="slot_start_at"],[data-form-row="monetary_amount"]) {
+    grid-column:1;
+  }
+  .work-entity-dialog[data-kind="booking"] .form-renderer-form[data-form-kind="booking"] > :is([data-form-row="slot_end_at"],[data-form-row="monetary_currency"]) {
+    grid-column:2;
+  }
+  /* Place wrapping guidance below the inputs to keep each pair aligned. */
+  .work-entity-dialog[data-kind="booking"] .form-renderer-form[data-form-kind="booking"] > :is([data-form-row="slot_start_at"],[data-form-row="slot_end_at"],[data-form-row="monetary_amount"],[data-form-row="monetary_currency"]) > .form-renderer-help {
+    order:1;
+  }
+  .work-entity-commitment-editor { width:min(50rem,100%); }
+  .work-entity-commitment-edit-status {
+    display:flex;
+    flex-wrap:wrap;
+    align-items:center;
+    gap:var(--wc-space-sm,8px);
+    padding:var(--wc-space-sm,8px);
+    border:1px solid var(--rx-divider,var(--border));
+    border-radius:var(--wc-radius,8px);
+    background:var(--surface-sunk);
+  }
+  .work-entity-commitment-edit-status > [data-commitment-status] {
+    margin:0;
+    margin-inline-end:auto;
+    padding-inline:var(--wc-space-sm,8px);
+    font-weight:600;
+    text-transform:capitalize;
+  }
+  .work-entity-commitment-edit-status > button {
+    min-height:var(--wc-control-h,40px);
+    padding:6px 12px;
+    border:1px solid var(--rx-divider,var(--border));
+    border-radius:var(--wc-radius,8px);
+    background:var(--rx-input-bg,var(--surface));
+    color:inherit;
+    cursor:pointer;
+    font:inherit;
+  }
+  .work-entity-commitment-edit-status > button:disabled { opacity:.6; cursor:default; }
+  .work-entity-commitment-editor .form-renderer-form {
+    display:grid;
+    grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);
+    align-items:start;
+    gap:var(--wc-space-md,16px) var(--wc-space-lg,24px);
+  }
+  .work-entity-commitment-editor .form-renderer-form > [data-form-row] {
+    grid-column:1 / -1;
+    min-width:0;
+  }
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="direction"],[data-form-row="statement"],[data-form-row="counterparty_contact"]) {
+    grid-column:1;
+  }
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="promised_for_at"],[data-form-row="due_status"],[data-form-row="expiry_policy"]) {
+    grid-column:2;
+  }
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="direction"],[data-form-row="promised_for_at"]) { grid-row:1; }
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="statement"],[data-form-row="due_status"]) { grid-row:2; }
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="counterparty_contact"],[data-form-row="expiry_policy"]) { grid-row:3; }
+  .work-entity-commitment-editor .form-renderer-form::before {
+    content:"";
+    grid-column:1 / -1;
+    grid-row:4;
+    border-top:1px solid var(--rx-divider,var(--border));
+  }
+  .work-entity-commitment-editor .form-renderer-form > :is(
+    [data-form-row="derivation"], [data-form-row="derivation_confidence"],
+    [data-form-row="monetary_amount"], [data-form-row="monetary_currency"],
+    [data-form-row="derived_from_mail_thread"], [data-form-row="derived_from_meeting"],
+    [data-form-row="blocks_task"], [data-form-row="blocks_project"]
+  ) { grid-column:auto; }
+  .work-entity-commitment-editor .form-renderer-form > :is([data-form-row="monetary_amount"],[data-form-row="monetary_currency"]) > .form-renderer-help {
+    order:1;
+  }
+  .work-entity-project-editor { width:min(50rem,100%); }
+  .work-entity-project-editor .form-renderer-form {
+    display:grid;
+    grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);
+    align-items:start;
+    gap:var(--wc-space-md,16px) var(--wc-space-lg,24px);
+  }
+  .work-entity-project-editor .form-renderer-form > [data-form-row] {
+    grid-column:1 / -1;
+    min-width:0;
+  }
+  .work-entity-project-editor .form-renderer-form > :is([data-form-row="title"],[data-form-row="description"],[data-form-row="related_contacts"]) {
+    grid-column:1;
+  }
+  .work-entity-project-editor .form-renderer-form > :is([data-form-row="state"],[data-form-row="target_completion_at"],[data-form-row="parent_project"]) {
+    grid-column:2;
+  }
+  .work-entity-project-editor .form-renderer-form > :is([data-form-row="title"],[data-form-row="state"]) { grid-row:1; }
+  .work-entity-project-editor .form-renderer-form > :is([data-form-row="description"],[data-form-row="target_completion_at"]) { grid-row:2; }
+  .work-entity-project-editor .form-renderer-form::before {
+    content:"";
+    grid-column:1 / -1;
+    grid-row:3;
+    border-top:1px solid var(--rx-divider,var(--border));
+  }
+  .work-entity-project-editor .form-renderer-form > :is([data-form-row="related_contacts"],[data-form-row="parent_project"]) { grid-row:4; }
+  .work-entity-project-editor [data-form-row="related_contacts"] .form-renderer-array:has(> .form-renderer-array-empty) {
+    flex-direction:row;
+    align-items:center;
+    justify-content:space-between;
+  }
+}
 .work-entity-dialog-source-picker,
 .work-entity-dialog-source-static {
   min-width: 0;

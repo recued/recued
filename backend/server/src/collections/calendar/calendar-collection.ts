@@ -48,7 +48,7 @@ import { normalizeAllDaySpan } from '@recued/contracts';
 import type { WarehouseEventBus } from '@recued/warehouse-events';
 
 import type { BlobStore } from '../../storage/blob-store.js';
-import type { CollectionInstanceStore } from '../instance-store.js';
+import { isCollectionRelist, type CollectionInstanceStore, type CollectionRelist } from '../instance-store.js';
 import { createBackfillAuditRecorder } from '../../triggers/backfill-audit.js';
 import {
   createCollectionRetention,
@@ -70,6 +70,7 @@ import {
   calendarMarkingLearned,
   calendarRuleLearned,
   createCalendarTable,
+  standsForCalendarSeries,
   type CalendarCollectionTable,
   type CalendarListQuery,
   type CalendarRowSnapshot,
@@ -87,6 +88,9 @@ import type {
 
 /** Default upcoming-window for the heartbeat counter. */
 const UPCOMING_WINDOW_MS = 24 * 60 * 60 * 1000;
+const DAY_MS = 86_400_000;
+/** How long a read of the calendar's sync start date is held: a scan asks once per event. */
+const SYNC_FROM_TTL_MS = 5_000;
 
 export interface CalendarCollectionConfig {
   backfill_days: number;
@@ -119,7 +123,9 @@ export interface CreateCalendarCollectionOptions {
    *  rolls back a verified calendar ingest.
    *  `prev` is the event as its row held it before this upsert, `null` for a
    *  first sighting: every start's scan lists each stored event again. */
-  onEventUpserted?: (payload: ProviderEventPayload, prev?: CanonicalEvent | null) => void;
+  /** `relisted`: D-403 — fetched again after the owner moved the start date back; its people were
+   *  counted when it first came. */
+  onEventUpserted?: (payload: ProviderEventPayload, prev?: CanonicalEvent | null, ctx?: { relisted?: true }) => void;
   /** D-124 Phase 2.1 — instance store reference used to flip
    *  `collection_instances.backfill_complete` to true after the
    *  provider's `initialScan` resolves successfully. Optional so test
@@ -265,6 +271,15 @@ export const createCalendarCollection = (
     now: () => nowOf(),
     config: () => ({ retentionDays: opts.config().retention_days }),
   });
+  /** D-403 — the owner's purge: retention's steps over the events that ended before a date. */
+  const purge: CollectionRetention = createCollectionRetention({
+    table: { pruneOlderThan: (cutoff) => table.pruneEndedBefore(cutoff) },
+    platform: 'calendar',
+    slug,
+    auditLog: opts.auditLog,
+    now: () => nowOf(),
+    config: () => ({ retentionDays: 0 }),
+  });
 
   let state: CollectionState = stateName('idle');
   let lastIndexedAt = 0;
@@ -284,6 +299,65 @@ export const createCalendarCollection = (
   const bumpError = (msg: string, err: unknown): void => {
     localErrorCount++;
     log?.('warn', msg, { err: err instanceof Error ? err.message : String(err) });
+  };
+
+  /** D-403 — the sync start date an owner's purge set (`config.sync_from`): an event that ended
+   *  before it is not stored again, whichever listing brings it. Read from the calendar's row, so
+   *  a purge takes effect on a calendar that is already syncing; held a few seconds, as a scan
+   *  asks once per event. */
+  let syncFromCache: { at: number; value: number | undefined } | undefined;
+  const syncFrom = (): number | undefined => {
+    const at = nowOf();
+    if (syncFromCache && at - syncFromCache.at < SYNC_FROM_TTL_MS) return syncFromCache.value;
+    let value: number | undefined;
+    try {
+      const raw = (opts.instances?.get('calendar', slug)?.config as Record<string, unknown> | undefined)?.sync_from;
+      value = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined;
+    } catch (err) {
+      bumpError('calendar sync start read failed', err);
+      value = syncFromCache?.value;
+    }
+    syncFromCache = { at, value };
+    return value;
+  };
+  /** D-403 — the owner moved the start date back (`config.relist`): until a start's listing finishes, it
+   *  reaches back to the new date, past the calendar's usual window, and an event that ended before
+   *  `until` is one fetched again. Held as briefly as the start date. */
+  let relistCache: { at: number; value: CollectionRelist | undefined } | undefined;
+  const relist = (): CollectionRelist | undefined => {
+    const at = nowOf();
+    if (relistCache && at - relistCache.at < SYNC_FROM_TTL_MS) return relistCache.value;
+    let value: CollectionRelist | undefined;
+    try {
+      const raw = (opts.instances?.get('calendar', slug)?.config as Record<string, unknown> | undefined)?.relist;
+      value = isCollectionRelist(raw) ? raw : undefined;
+    } catch (err) {
+      bumpError('calendar re-list read failed', err);
+      value = relistCache?.value;
+    }
+    relistCache = { at, value };
+    return value;
+  };
+  /** A window of `days` back from now, stopped at the sync start date. While the start date was moved
+   *  back, the whole way back to it: the calendar's usual 30 days would bring none of the older events. */
+  const daysBack = (days: number): number => {
+    const from = syncFrom();
+    if (from === undefined) return days;
+    const toFrom = Math.max(0, nowOf() - from) / DAY_MS;
+    return relist() !== undefined ? toFrom : Math.min(days, toFrom);
+  };
+  /** An event fetched again after the start date moved back: Recued held it before the purge took it. */
+  const fetchedAgain = (payload: ProviderEventPayload): boolean => {
+    const pending = relist();
+    return pending !== undefined && payload.event.end_at < pending.until;
+  };
+  /** An event a listing brings that ended before the sync start date and is not held here: the
+   *  owner deleted its copy, and it is not stored again. A row that stands for its whole series
+   *  is, and one already held still updates. */
+  const beforeSyncStart = (payload: ProviderEventPayload): boolean => {
+    const from = syncFrom();
+    return from !== undefined && payload.event.end_at < from && !standsForCalendarSeries(payload.event)
+      && table.get(payload.event.source_id) === null;
   };
 
   /** Minimum gap between two `last_synced_at` writes, as mail's: a 30 s poll
@@ -366,6 +440,7 @@ export const createCalendarCollection = (
         ...(split.body_inline !== undefined ? { body_inline: split.body_inline } : {}),
         ...(split.blob_hash !== undefined ? { blob_hash: split.blob_hash } : {}),
         ...(payload.etag !== undefined ? { etag: payload.etag } : {}),
+        ...(payload.kept_ical_uid !== undefined ? { kept_ical_uid: payload.kept_ical_uid } : {}),
         now: nowOf(),
       });
       const recordId = `cal:${slug}:${payload.event.source_id}`;
@@ -381,7 +456,7 @@ export const createCalendarCollection = (
             && !calendarMarkingLearned(prev.event, payload.event, changed)) {
             emitter.updated(recordId, prev.hot as unknown as Record<string, unknown>, changed);
           }
-        } else emitter.created(recordId);
+        } else emitter.created(recordId, fetchedAgain(payload) ? { in_drain: true } : undefined);
       }));
       afterLocalCommit(db, () => { lastIndexedAt = nowOf(); });
       // If stop raced the synchronous commit, reject anyway: replaying this
@@ -389,7 +464,9 @@ export const createCalendarCollection = (
       // to persist a newer cursor is not.
       assertActive();
       if (opts.onEventUpserted) {
-        try { afterLocalCommit(db, () => withLocalMutationScope(undefined, () => opts.onEventUpserted!(payload, prev?.event ?? null))); }
+        const again = !prev && fetchedAgain(payload);
+        try { afterLocalCommit(db, () => withLocalMutationScope(undefined, () => opts.onEventUpserted!(payload, prev?.event ?? null,
+          again ? { relisted: true } : undefined))); }
         catch (err) { bumpError(`calendar onEventUpserted hook failed for ${payload.event.source_id}`, err); }
       }
     };
@@ -457,6 +534,7 @@ export const createCalendarCollection = (
           `calendar sync event '${event.source_id}' is missing its payload`,
         );
       }
+      if (beforeSyncStart(event.payload)) return;
       await upsertPayload(event.payload, shouldContinue);
     } catch (err) {
       // A resolved callback is an acknowledgement to cursor-bearing providers.
@@ -561,13 +639,17 @@ export const createCalendarCollection = (
       now: nowOf,
       log,
     });
+    // D-403 — the re-list this listing serves, read fresh with the start date; cleared once it is done.
+    syncFromCache = undefined; relistCache = undefined;
+    const relisting = relist();
     try {
       await provider.initialScan({
-        backfill_days: opts.config().backfill_days,
+        backfill_days: daysBack(opts.config().backfill_days),
         expansion_future_days: opts.config().expansion_future_days,
-        expansion_past_days: opts.config().expansion_past_days,
+        expansion_past_days: daysBack(opts.config().expansion_past_days),
         onEvent: async (payload) => {
           if (!isCurrentGeneration(generation)) return false;
+          if (beforeSyncStart(payload)) return true;
           try {
             await upsertPayload(payload, () => isCurrentGeneration(generation));
           } catch (err) {
@@ -598,6 +680,13 @@ export const createCalendarCollection = (
       // harnesses keep working without an instance row.
       try { opts.instances?.markBackfillComplete('calendar', slug); }
       catch (err) { bumpError('calendar markBackfillComplete failed', err); }
+      if (relisting !== undefined) {
+        try {
+          const current = relist();
+          if (current?.from === relisting.from && current.until === relisting.until) opts.instances?.updateRelist?.('calendar', slug, null);
+          relistCache = undefined;
+        } catch (err) { bumpError('calendar re-list clear failed', err); }
+      }
       // The first import is a sync too, though it found no events.
       touchSyncClock();
       await backfillRecorder.finish();
@@ -759,6 +848,12 @@ export const createCalendarCollection = (
     checkSpelling: (query: string) => table.checkSpelling(query),
     health,
     runRetention,
+    pruneBefore: (cutoff: number): Promise<CollectionPruneResult> => {
+      // The purge set the start date on the row first: read it fresh from here on.
+      syncFromCache = undefined;
+      relistCache = undefined;
+      return purge.runBefore(cutoff);
+    },
     async close() {
       closed = true;
       await sync.stop();

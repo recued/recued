@@ -471,7 +471,7 @@ export const bootstrapReceptionRoute = (
     preapprovalCard.appendChild(preapprovalHost);
     // Hidden on a server from before pre-approvals.
     createTriggerPreapprovalSupport((args) => opts.conn('collection.contract.triggerPreapprovalChoices', args))
-      .show(preapprovalHost, { kind: 'reception', endpoint_id: initialKind });
+      .show(preapprovalHost, { kind: 'reception', endpoint_id: initialKind }, { openWhenOn: true });
     content.append(pairHost, preapprovalCard);
     const pairMount = mountReceptionIntakeRecipePairSection({
       host: pairHost,

@@ -89,9 +89,11 @@ export const readMailMessageState = async (deps: MailMessageStateDeps, input: Ma
   if (current.modified_at !== bound.record.modified_at || current.hot_fields.is_read !== bound.record.hot_fields.is_read
     || current.hot_fields.is_flagged !== bound.record.hot_fields.is_flagged
     || flagsDiffer && (current.modified_at ?? current.received_at) >= readStartedAt) {
+    // The message still matches the verified identity. Use it for the body and
+    // reply context while the mirror supplies the newer flags.
     return { state: { ...bound.stateOf(), is_read: current.hot_fields.is_read === true, is_flagged: current.hot_fields.is_flagged === true,
       unavailable_reason: 'Email status changed while it was being checked. Refresh this email before changing it.' },
-      message: null, assertCurrent: bound.assertCurrent };
+      message, assertCurrent: bound.assertCurrent };
   }
   // A successful check also reconciles a write whose acknowledgement was lost.
   // Do not write a row for an ordinary read whose flags have not changed.

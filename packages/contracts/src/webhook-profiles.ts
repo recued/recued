@@ -2323,6 +2323,22 @@ export interface WebhookDeliveryRetentionPruneResponse {
   result: WebhookDeliveryRetentionPruneResult;
 }
 
+/** D-201 (2026-11-28) — the owner keeps one delivery past retention ("Keep this message"), or stops
+ *  keeping it. Kept, the delivery, its events and what was sent stay through every retention pass, the
+ *  per-webhook prune and Storage's purge, until the owner stops keeping it; what had already passed its
+ *  time before is not brought back. */
+export interface WebhookDeliveryKeepRequest {
+  ingress_id: string;
+  delivery_id: string;
+  keep: boolean;
+}
+
+export interface WebhookDeliveryKeepResponse {
+  delivery_id: string;
+  /** When it was kept (the first time, if kept twice); null once it is no longer kept. */
+  kept_at: number | null;
+}
+
 /** D-201 Slice 10B — what kind of dead letter: an event whose handoff to its
  * recipes spent its attempts (`event`), or one recipe's run of an event that
  * spent its attempts (`target`). */
@@ -2499,6 +2515,9 @@ export interface WebhookDeliverySummaryView {
   event_count: number;
   /** Delivery/dedup metadata prune threshold. Referenced rows may live longer. */
   metadata_expires_at: number;
+  /** D-201 (2026-11-28) — when the owner chose to keep this delivery, its events and what was sent past
+   *  retention ("Keep this message"); absent when it is not kept, and from a server before this. */
+  kept_at?: number;
 }
 
 interface WebhookDeliveryEventSummaryBaseView {

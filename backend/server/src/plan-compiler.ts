@@ -1634,9 +1634,9 @@ export const compilePlan = (input: PlanCompileInput): CompiledPlanRecipe => {
   const answered = steps.filter((step) => step.op === 'core.ai.prompt' && String(step.id).startsWith('answer_')).length;
   // Slice E3a — and those that pick one of the items a page lists.
   const pickSteps = steps.filter((step) => step.op === 'core.ai.score').length;
-  const actions = groups.flat().filter((piece) => ['type', 'click', 'press', 'seek', 'submit', 'download', 'upload'].includes(String(piece.step.do)));
+  const actions = groups.flat().filter((piece) => ['type', 'click', 'press', 'wheel', 'seek', 'submit', 'download', 'upload'].includes(String(piece.step.do)));
   const verbs: Record<string, string> = { type: 'type into', click: 'click', press: 'press a key in', submit: 'send',
-    download: 'save', upload: 'upload into', seek: 'seek within' };
+    download: 'save', upload: 'upload into', seek: 'seek within', wheel: 'use the mouse wheel over' };
   const summary = actions.slice(0, 3).map((piece) => `${piece.step.do === 'click' && piece.step.count === 2 ? 'double-click'
     : piece.step.do === 'type' && piece.step.delivery === 'paste' ? 'paste into'
     : verbs[String(piece.step.do)]!} ${quoted(piece.label

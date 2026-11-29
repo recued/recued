@@ -23,6 +23,7 @@
 
 import {
   createStorageGate,
+  type DiskRoom,
   type StorageGate,
 } from '@recued/storage-gate';
 import type { RuntimeConfigStore } from '@recued/config';
@@ -68,6 +69,10 @@ export interface CreateGateRegistryOptions {
    *  trigger-maintained counter exists; against a `SUM(length(data))` this
    *  would be far worse than the drift it fixes. */
   usageProviders?: Partial<Record<GatedSurface, () => number>>;
+  /** D-403 — the room the disk has left (`storage/disk-room.ts`), for the dynamic surfaces that
+   *  register with `limit: 'disk'`. Absent (a harness, a dbless boot) ⇒ those surfaces read the
+   *  disk as unmeasured, which leaves them open. */
+  diskRoom?: () => DiskRoom;
   /** Time source — injectable for deterministic tests. */
   now?: () => number;
 }
@@ -79,7 +84,9 @@ export interface CreateGateRegistryOptions {
  *  that lookup once with the per-collection config key and passes
  *  concrete numbers. Reconfiguration after the fact goes through the
  *  gate's own `reconfigure` method, not the registry. */
-export interface DynamicGateSpec {
+export type DynamicGateSpec = QuotaGateSpec | DiskGateSpec;
+
+export interface QuotaGateSpec {
   /** Byte ceiling for this surface. */
   quota: number;
   /** Reserve percentage (0–100). File collections pass 1 to keep the
@@ -89,6 +96,17 @@ export interface DynamicGateSpec {
   /** Live byte total at registration time, used to prime the gate
    *  so its state is correct from the first write. Collections get
    *  this from `CollectionTable.totalBytes()`. */
+  initialUsage: number;
+}
+
+/** D-403 — a surface with NO QUOTA OF ITS OWN: it grows as far as the disk allows. The owner's
+ *  mail and calendar copies: *"the mail quota should be lifted too, the storage should be as much
+ *  as the user or system allows"* (2026-11-27). Their fixed 512 MB was never checked by a write;
+ *  its one effect was that past 80% of it the pressure cascade deleted the mailbox's mail older
+ *  than its retention, on its own. */
+export interface DiskGateSpec {
+  limit: 'disk';
+  /** As {@link QuotaGateSpec.initialUsage}. */
   initialUsage: number;
 }
 
@@ -118,6 +136,9 @@ export interface GateRegistry {
    *  created gate so the caller can plumb `setUsed` / `addUsed`
    *  hooks immediately. */
   register(name: string, spec: DynamicGateSpec): StorageGate;
+  /** D-403 — re-read the disk on every disk-limited gate, so a gate whose surface did not write
+   *  still moves (and tells its listeners) when the disk fills or frees up elsewhere. */
+  refreshDiskGates(): void;
   /** Remove a dynamic gate (Phase D). Returns `true` when a gate
    *  was present; `false` otherwise. Static Phase B gates can't be
    *  unregistered — the call is a no-op on those names. */
@@ -229,6 +250,8 @@ export const createGateRegistry = (
   opts: CreateGateRegistryOptions,
 ): GateRegistry => {
   const { config, initialUsage, now, usageProviders } = opts;
+  /** An unmeasured disk when none is wired: a disk-limited gate stays open. */
+  const diskRoom = opts.diskRoom ?? ((): DiskRoom => ({ headroom: null, level: 'ok' }));
 
   const buildGate = (surface: GatedSurface): StorageGate => {
     const { quota, reservePct } = resolveSurfaceConfig(config, surface);
@@ -265,6 +288,7 @@ export const createGateRegistry = (
   // preserved so `all()` returns a stable sequence; the `lookup` map
   // above also carries these entries for O(1) `get`.
   const dynamicGates = new Map<string, StorageGate>();
+  const diskGates = new Set<string>();
   type RegisteredListener = (gate: StorageGate, name: string) => void;
   const registeredListeners = new Set<RegisteredListener>();
 
@@ -296,23 +320,34 @@ export const createGateRegistry = (
           `GateRegistry.register: duplicate surface name '${name}'`,
         );
       }
-      const gate = createStorageGate({
-        quota: spec.quota,
-        reservePct: spec.reservePct,
-        surface: name,
-        now,
-      });
+      const gate = 'limit' in spec
+        // No quota of its own: the placeholders are not read under `room`.
+        ? createStorageGate({ quota: 1, reservePct: 0, surface: name, now, room: diskRoom })
+        : createStorageGate({
+          quota: spec.quota,
+          reservePct: spec.reservePct,
+          surface: name,
+          now,
+        });
       if (spec.initialUsage >= 0) gate.setUsed(spec.initialUsage);
       dynamicGates.set(name, gate);
+      if ('limit' in spec) diskGates.add(name);
       lookup.set(name, gate);
       for (const listener of registeredListeners) {
         try { listener(gate, name); } catch { /* never break a register */ }
       }
       return gate;
     },
+    refreshDiskGates() {
+      // A disk-limited gate recomputes on read, and a recompute that moves it tells its listeners.
+      for (const name of diskGates) {
+        try { dynamicGates.get(name)?.info(); } catch { /* one gate never stops the others */ }
+      }
+    },
     unregister(name) {
       if (!dynamicGates.has(name)) return false;
       dynamicGates.delete(name);
+      diskGates.delete(name);
       lookup.delete(name);
       return true;
     },

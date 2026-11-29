@@ -30,6 +30,7 @@ class FixtureElement {
   hasAttribute(name: string) { return Object.hasOwn(this.attrs, name); }
   checkVisibility() { return this.cssVisible; }
   getRootNode() { return { host: this.rootHost }; }
+  querySelectorAll(_selector: string): FixtureElement[] { return []; }
   matches(_selector: string) { return false; }
   closest(_selector: string): FixtureElement | null { return null; }
 }

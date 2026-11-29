@@ -7,6 +7,8 @@ export interface BrowserInteractionTarget {
   label_truncated?: true;
   type?: string;
   role?: string;
+  /** A native disclosure's open state: on its `summary`, or on a `details` with none, whose toggle Chrome draws
+   * itself ("Details"). The only two tags that carry it, and with it a click. */
   expanded?: boolean;
   contenteditable?: string;
   draggable?: true;
@@ -46,6 +48,10 @@ const object = (v: unknown): v is Record<string, unknown> => v !== null && typeo
 const keys = (v: Record<string, unknown>, allowed: readonly string[]) => Object.keys(v).every(key => allowed.includes(key));
 const text = (v: unknown, n: number): v is string => typeof v === 'string' && v.length <= n;
 const count = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 0 && Number(v) <= 15_000;
+/** 2026-11-27 — a `details` with no `summary` is its own disclosure (`browserInteractionTargets`, `6af5b315fc`). Until
+ * this said so, every capture holding one was refused here, and with it the page's targets. */
+const disclosure = (item: Record<string, unknown>): boolean =>
+  (item.tag === 'summary' || item.tag === 'details') && typeof item.expanded === 'boolean';
 const supports = (item: Record<string, unknown>, action: unknown): boolean => {
   const type = typeof item.type === 'string' ? item.type.toLowerCase() : 'text';
   return action === 'upload' ? item.tag === 'input' && type === 'file'
@@ -54,7 +60,7 @@ const supports = (item: Record<string, unknown>, action: unknown): boolean => {
     || item.tag === 'input' && !['hidden', 'button', 'submit', 'reset', 'image', 'file'].includes(type)
     || typeof item.contenteditable === 'string' && ['true', '', 'plaintext-only'].includes(item.contenteditable.toLowerCase()))
     : action === 'click' && (['button', 'a', 'area'].includes(String(item.tag))
-      || item.tag === 'summary' && typeof item.expanded === 'boolean'
+      || disclosure(item)
       || item.tag === 'input' && ['button', 'submit', 'reset', 'image'].includes(type)
       || ['button', 'link', 'checkbox', 'radio', 'combobox', 'switch', 'option'].includes(String(item.role)));
 };
@@ -85,7 +91,7 @@ export const isBrowserInteractionTargets = (v: unknown): v is BrowserInteraction
     && text(item.label, 160) && (item.label_truncated === undefined || item.label_truncated === true)
     && (item.type === undefined || ['input', 'button'].includes(item.tag) && text(item.type, 64))
     && (item.role === undefined || text(item.role, 64)) && (item.contenteditable === undefined || text(item.contenteditable, 64))
-    && (item.expanded === undefined || item.tag === 'summary' && typeof item.expanded === 'boolean')
+    && (item.expanded === undefined || disclosure(item))
     && (item.draggable === undefined || item.draggable === true)
     && (item.multiple === undefined || item.multiple === true && supports(item, 'upload'))
     && (item.disabled === undefined || item.disabled === true) && (item.readonly === undefined || item.readonly === true)

@@ -61,6 +61,8 @@ const KNOWN_SUBCOMMANDS = new Set([
   'self-test',
   'update-lease',
   'release-floor',
+  // D-403 slice 3 — give the space deletes freed back to the disk, with the server stopped.
+  'compact',
   // The server's own folder-watch process (`collections/file/watch-host.ts`): the
   // packaged binary takes no `node -e`, so the server starts it as this. Internal,
   // so not in the help.
@@ -543,6 +545,12 @@ const dispatch = async (): Promise<void> => {
       bootTrace.markImport('./collections/file/watch-host.js');
       const { runWatchHostChild } = await import('./collections/file/watch-host.js');
       runWatchHostChild();
+      return;
+    }
+    case 'compact': {
+      bootTrace.markImport('./cli-context/compact.js');
+      const { runCompactProfile } = await import('./cli-context/compact.js');
+      await runCompactProfile({ args, bootTrace });
       return;
     }
     case 'rotate-passphrase': {

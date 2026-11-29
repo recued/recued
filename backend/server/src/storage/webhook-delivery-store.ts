@@ -142,6 +142,17 @@ export interface WebhookOutboxClaim {
   delivery: AcceptedWebhookDeliveryRecord;
 }
 
+/** D-403 slice 5 — what a purge by date across every webhook would take, and how many stay. */
+export interface WebhookReceivedBeforeCount {
+  deliveries: number;
+  /** Their payloads and stored responses. */
+  bytes: number;
+  oldest: number | null;
+  newest: number | null;
+  /** Deliveries from before the date that stay: within their replay protection, or an event still needed. */
+  kept: number;
+}
+
 export type WebhookRetentionResult = WebhookDeliveryRetentionPruneResult;
 
 export interface WebhookDeliveryPage {
@@ -253,6 +264,13 @@ export interface WebhookDeliveryStoreOptions {
 export interface WebhookDeliveryStore {
   accept(input: WebhookAcceptedDeliveryInput): Promise<WebhookAcceptResult>;
   getDelivery(deliveryId: string): AcceptedWebhookDeliveryRecord | null;
+  /** D-201 (2026-11-28) — the owner keeps one delivery, its events and what was sent past retention
+   *  (`keep: true`), or lets retention take it again (`keep: false`). Idempotent: keeping a kept delivery
+   *  keeps its first `kept_at`. `not_found` unless the delivery is this webhook's. */
+  keepDelivery(input: { ingress_id: string; delivery_id: string; keep: boolean; by: string }):
+    { delivery_id: string; kept_at: number | null };
+  /** When each of these deliveries was kept; a delivery not kept is absent. */
+  deliveryHolds(deliveryIds: readonly string[]): ReadonlyMap<string, number>;
   /** Internal test-delivery observation seam. Raw bytes never leave the store;
    * the caller supplies the hash of a freshly generated nonce-bearing body. */
   findDeliveryByRawBodySha256(
@@ -311,8 +329,21 @@ export interface WebhookDeliveryStore {
    * server down still reaches its ceiling. */
   releaseOutboxClaim(outboxId: string, claimToken: string): void;
   prune(at?: number): WebhookRetentionResult;
+  /** The same pass across every webhook, at most `limit` rows a table: what the server's hourly retention
+   *  runs (`composition/bin/wire-retention-pruners.ts`), a batch at a time so a long backlog never holds
+   *  the server in one transaction. `more`: a table filled its batch, so another may find more. */
+  pruneBatch(at: number, limit: number): WebhookRetentionResult & { more: boolean };
   /** Owner-control-plane prune. It deliberately has no timestamp parameter. */
   pruneIngress(input: { ingress_id: string }): WebhookRetentionResult;
+  /** D-403 slice 5 — the owner's Storage purge, across every webhook: the deliveries received before
+   *  `before` that `prune` could take at `at`, a delivery at a time: past its replay protection, and none of
+   *  its events still needed (pending, an open dead letter, an outbox row not done, a payload still in its
+   *  window, a pinned payload). How many, their bytes, the first and last received, and how many from
+   *  before the date stay. */
+  countReceivedBefore(before: number, at?: number): WebhookReceivedBeforeCount;
+  /** Deletes those deliveries with their events, payloads and outbox rows, and what goes with an event, as
+   *  `prune` does. Read again as it runs: a delivery that came to be needed meanwhile stays. */
+  pruneReceivedBefore(before: number, at?: number): WebhookRetentionResult;
   /** D-201 Slice 10B — one ingress's unresolved event dead letters (events
    * whose handoff to their recipes spent its attempts), newest first. */
   /** One webhook's event dead letters, newest first: the open ones, or (Slice
@@ -510,6 +541,10 @@ const createSchema = (db: Database.Database): void => {
       ON webhook_accepted_deliveries(ingress_id, raw_body_sha256);
     CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_expiry
       ON webhook_accepted_deliveries(expires_at);
+    -- D-403 slice 5 — every delivery by when it came, across every webhook: Storage's view and the owner's
+    -- purge by date (countReceivedBefore). The one above it leads with the webhook.
+    CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
+      ON webhook_accepted_deliveries(received_at);
 
     CREATE TABLE IF NOT EXISTS webhook_rejected_delivery_summaries (
       rejection_id TEXT PRIMARY KEY,
@@ -580,6 +615,17 @@ const createSchema = (db: Database.Database): void => {
       run_id TEXT NOT NULL UNIQUE,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
+    );
+
+    -- D-201 (2026-11-28) — the owner's "Keep this message": one delivery, its events and what was sent,
+    -- held past retention until the owner stops keeping it. Every delete of a delivery, an event or a
+    -- payload checks it (the retention pass, the per-webhook prune, Storage's purge by date). ⚠ No foreign
+    -- key on purpose: a delete path that missed the check would then fail outright and halt all webhook
+    -- retention, so each path checks it and is tested instead.
+    CREATE TABLE IF NOT EXISTS webhook_delivery_holds (
+      delivery_id TEXT PRIMARY KEY,
+      kept_at INTEGER NOT NULL,
+      kept_by TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_webhook_payload_pins_event
@@ -1705,10 +1751,15 @@ export const createWebhookDeliveryStore = (
     persist();
   };
 
+  /** The store's retention pass: what is past its window and no longer needed, table by table. `limit`
+   *  bounds each statement to that many rows (D-201 retention on its own, 2026-11-28: one pass over
+   *  100,000 deliveries held the server 2.5 s in one transaction, so the hourly pass works in batches);
+   *  -1, SQLite's "no limit", is every eligible row at once. `more` says a statement filled its batch. */
   const pruneScope = (
     at: number,
     ingressId: string | null,
-  ): WebhookRetentionResult => {
+    limit = -1,
+  ): { result: WebhookRetentionResult; more: boolean } => {
     if (!Number.isSafeInteger(at) || at < 0) {
       throw new Error('webhook retention: at must be a non-negative integer');
     }
@@ -1716,88 +1767,128 @@ export const createWebhookDeliveryStore = (
       && WEBHOOK_INGRESS_ID_PARSER.parse(ingressId) === null) {
       throw new Error('webhook retention: ingress_id has invalid shape');
     }
-    const parameters = { at, ingress_id: ingressId };
-    const persist = db.transaction((): WebhookRetentionResult => {
+    const parameters = { at, ingress_id: ingressId, limit };
+    const persist = db.transaction((): { result: WebhookRetentionResult; more: boolean } => {
       const payloads = db.prepare(`
-        DELETE FROM webhook_decoded_payloads
-        WHERE expires_at <= @at
-          AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
-          AND NOT EXISTS (
-            SELECT 1 FROM webhook_accepted_events event
-            WHERE event.event_id = webhook_decoded_payloads.event_id
-              AND (event.dispatch_state = 'pending'
-                OR (event.dispatch_state = 'dead_letter' AND event.resolved_at IS NULL))
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM webhook_event_outbox outbox
-            WHERE outbox.event_id = webhook_decoded_payloads.event_id
-              AND (outbox.state IN ('pending', 'leased')
-                OR (outbox.state = 'dead_letter' AND outbox.resolved_at IS NULL))
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM webhook_payload_pins pin
-            WHERE pin.event_id = webhook_decoded_payloads.event_id
-          )
+        DELETE FROM webhook_decoded_payloads WHERE rowid IN (
+          SELECT rowid FROM webhook_decoded_payloads
+          WHERE expires_at <= @at
+            AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_accepted_events event
+              WHERE event.event_id = webhook_decoded_payloads.event_id
+                AND (event.dispatch_state = 'pending'
+                  OR (event.dispatch_state = 'dead_letter' AND event.resolved_at IS NULL))
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_event_outbox outbox
+              WHERE outbox.event_id = webhook_decoded_payloads.event_id
+                AND (outbox.state IN ('pending', 'leased')
+                  OR (outbox.state = 'dead_letter' AND outbox.resolved_at IS NULL))
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_payload_pins pin
+              WHERE pin.event_id = webhook_decoded_payloads.event_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_accepted_events held_event
+              JOIN webhook_delivery_holds hold ON hold.delivery_id = held_event.delivery_id
+              WHERE held_event.event_id = webhook_decoded_payloads.event_id
+            )
+          LIMIT @limit)
       `).run(parameters);
 
       const outbox = db.prepare(`
-        DELETE FROM webhook_event_outbox
-        WHERE expires_at <= @at
-          AND (state = 'dispatched'
-            OR (state = 'dead_letter' AND resolved_at IS NOT NULL))
-          AND (
-            @ingress_id IS NULL
-            OR EXISTS (
-              SELECT 1 FROM webhook_accepted_events scoped_event
-              WHERE scoped_event.event_id = webhook_event_outbox.event_id
-                AND scoped_event.ingress_id = @ingress_id
+        DELETE FROM webhook_event_outbox WHERE rowid IN (
+          SELECT rowid FROM webhook_event_outbox
+          WHERE expires_at <= @at
+            AND (state = 'dispatched'
+              OR (state = 'dead_letter' AND resolved_at IS NOT NULL))
+            AND (
+              @ingress_id IS NULL
+              OR EXISTS (
+                SELECT 1 FROM webhook_accepted_events scoped_event
+                WHERE scoped_event.event_id = webhook_event_outbox.event_id
+                  AND scoped_event.ingress_id = @ingress_id
+              )
             )
-          )
+          LIMIT @limit)
       `).run(parameters);
 
-      db.prepare(`
-        DELETE FROM webhook_decoded_payloads
-        WHERE (@ingress_id IS NULL OR ingress_id = @ingress_id)
-          AND event_id IN (
-            SELECT event_id FROM webhook_accepted_events
-            WHERE expires_at <= @at
-              AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
-              AND (dispatch_state IN ('ignored', 'dispatched')
-                OR (dispatch_state = 'dead_letter' AND resolved_at IS NOT NULL))
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM webhook_payload_pins pin
-            WHERE pin.event_id = webhook_decoded_payloads.event_id
-          )
+      // A lookup per payload, not `event_id IN (every eligible event)`: that list was rebuilt for every
+      // batch, work in proportion to the whole backlog each time.
+      const eventPayloads = db.prepare(`
+        DELETE FROM webhook_decoded_payloads WHERE rowid IN (
+          SELECT rowid FROM webhook_decoded_payloads
+          WHERE (@ingress_id IS NULL OR ingress_id = @ingress_id)
+            AND EXISTS (
+              SELECT 1 FROM webhook_accepted_events event
+              WHERE event.event_id = webhook_decoded_payloads.event_id
+                AND event.expires_at <= @at
+                AND (@ingress_id IS NULL OR event.ingress_id = @ingress_id)
+                AND (event.dispatch_state IN ('ignored', 'dispatched')
+                  OR (event.dispatch_state = 'dead_letter' AND event.resolved_at IS NOT NULL))
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_payload_pins pin
+              WHERE pin.event_id = webhook_decoded_payloads.event_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_accepted_events held_event
+              JOIN webhook_delivery_holds hold ON hold.delivery_id = held_event.delivery_id
+              WHERE held_event.event_id = webhook_decoded_payloads.event_id
+            )
+          LIMIT @limit)
       `).run(parameters);
+      // ⛔ An event goes only once its payloads have: in a batch, the statement above can stop short of
+      // one, and its payload would be left with no event. Without a limit that statement takes every
+      // payload of every event this one takes, so the clause changes nothing there.
       const events = db.prepare(`
-        DELETE FROM webhook_accepted_events
-        WHERE expires_at <= @at
-          AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
-          AND (dispatch_state IN ('ignored', 'dispatched')
-            OR (dispatch_state = 'dead_letter' AND resolved_at IS NOT NULL))
-          AND NOT EXISTS (
-            SELECT 1 FROM webhook_event_outbox outbox
-            WHERE outbox.event_id = webhook_accepted_events.event_id
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM webhook_payload_pins pin
-            WHERE pin.event_id = webhook_accepted_events.event_id
-          )
+        DELETE FROM webhook_accepted_events WHERE rowid IN (
+          SELECT rowid FROM webhook_accepted_events
+          WHERE expires_at <= @at
+            AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
+            AND (dispatch_state IN ('ignored', 'dispatched')
+              OR (dispatch_state = 'dead_letter' AND resolved_at IS NOT NULL))
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_event_outbox outbox
+              WHERE outbox.event_id = webhook_accepted_events.event_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_payload_pins pin
+              WHERE pin.event_id = webhook_accepted_events.event_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_decoded_payloads payload
+              WHERE payload.event_id = webhook_accepted_events.event_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_delivery_holds hold
+              WHERE hold.delivery_id = webhook_accepted_events.delivery_id
+            )
+          LIMIT @limit)
       `).run(parameters);
       const deliveries = db.prepare(`
-        DELETE FROM webhook_accepted_deliveries
-        WHERE expires_at <= @at
-          AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
-          AND NOT EXISTS (
-            SELECT 1 FROM webhook_accepted_events event
-            WHERE event.delivery_id = webhook_accepted_deliveries.delivery_id
-          )
+        DELETE FROM webhook_accepted_deliveries WHERE rowid IN (
+          SELECT rowid FROM webhook_accepted_deliveries
+          WHERE expires_at <= @at
+            AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_accepted_events event
+              WHERE event.delivery_id = webhook_accepted_deliveries.delivery_id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM webhook_delivery_holds hold
+              WHERE hold.delivery_id = webhook_accepted_deliveries.delivery_id
+            )
+          LIMIT @limit)
       `).run(parameters);
       const rejected = db.prepare(`
-        DELETE FROM webhook_rejected_delivery_summaries
-        WHERE expires_at <= @at
-          AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
+        DELETE FROM webhook_rejected_delivery_summaries WHERE rowid IN (
+          SELECT rowid FROM webhook_rejected_delivery_summaries
+          WHERE expires_at <= @at
+            AND (@ingress_id IS NULL OR ingress_id = @ingress_id)
+          LIMIT @limit)
       `).run(parameters);
       // D-201 Slice 10F — what was kept about an event goes with it: its
       // dead-letter review records, and its finished target rows (done,
@@ -1807,18 +1898,108 @@ export const createWebhookDeliveryStore = (
         options.pruneConsumerRows?.();
       }
       return {
-        payloads_deleted: payloads.changes,
-        outbox_rows_deleted: outbox.changes,
-        events_deleted: events.changes,
-        deliveries_deleted: deliveries.changes,
-        rejected_summaries_deleted: rejected.changes,
+        result: {
+          payloads_deleted: payloads.changes,
+          outbox_rows_deleted: outbox.changes,
+          events_deleted: events.changes,
+          deliveries_deleted: deliveries.changes,
+          rejected_summaries_deleted: rejected.changes,
+        },
+        more: limit > 0 && [payloads, outbox, eventPayloads, events, deliveries, rejected]
+          .some((statement) => statement.changes >= limit),
       };
     });
     return persist();
   };
-  const prune = (at = now()): WebhookRetentionResult => pruneScope(at, null);
+  const prune = (at = now()): WebhookRetentionResult => pruneScope(at, null).result;
+  const pruneBatch: WebhookDeliveryStore['pruneBatch'] = (at, limit) => {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100_000) {
+      throw new Error('webhook retention: limit must be in 1..100000');
+    }
+    const { result, more } = pruneScope(at, null, limit);
+    return { ...result, more };
+  };
+
+  // ── D-403 slice 5 — the owner's purge by date, across every webhook ─────────
+  /** A delivery received before the date that the prune could take now: the same rules as `pruneScope`,
+   *  held to the whole delivery. */
+  const GONE_DELIVERIES = `
+    SELECT d.delivery_id FROM webhook_accepted_deliveries d
+    WHERE d.received_at < @before AND d.expires_at <= @at
+      AND NOT EXISTS (SELECT 1 FROM webhook_delivery_holds hold WHERE hold.delivery_id = d.delivery_id)
+      AND NOT EXISTS (SELECT 1 FROM webhook_accepted_events e WHERE e.delivery_id = d.delivery_id AND (
+        e.expires_at > @at
+        OR NOT (e.dispatch_state IN ('ignored', 'dispatched') OR (e.dispatch_state = 'dead_letter' AND e.resolved_at IS NOT NULL))
+        OR EXISTS (SELECT 1 FROM webhook_event_outbox o WHERE o.event_id = e.event_id
+          AND (o.expires_at > @at OR NOT (o.state = 'dispatched' OR (o.state = 'dead_letter' AND o.resolved_at IS NOT NULL))))
+        OR EXISTS (SELECT 1 FROM webhook_decoded_payloads p WHERE p.event_id = e.event_id AND p.expires_at > @at)
+        OR EXISTS (SELECT 1 FROM webhook_payload_pins pin WHERE pin.event_id = e.event_id)))`;
+  const checkWindow = (before: number, at: number): void => {
+    if (!Number.isSafeInteger(before) || before <= 0 || !Number.isSafeInteger(at) || at < 0) {
+      throw new Error('webhook retention: before and at must be epoch ms');
+    }
+  };
+  const countReceivedBefore: WebhookDeliveryStore['countReceivedBefore'] = (before, at = now()) => {
+    checkWindow(before, at);
+    const row = db.prepare(`SELECT count(*) AS deliveries, min(d.received_at) AS oldest, max(d.received_at) AS newest,
+        coalesce(sum(coalesce(length(d.response_body), 0) + (SELECT coalesce(sum(length(p.ciphertext)), 0) FROM webhook_decoded_payloads p
+          JOIN webhook_accepted_events e ON e.event_id = p.event_id WHERE e.delivery_id = d.delivery_id)), 0) AS bytes
+      FROM webhook_accepted_deliveries d WHERE d.delivery_id IN (${GONE_DELIVERIES})`).get({ before, at }) as
+      { deliveries: number; oldest: number | null; newest: number | null; bytes: number };
+    const all = (db.prepare('SELECT count(*) AS n FROM webhook_accepted_deliveries WHERE received_at < ?').get(before) as { n: number }).n;
+    return { ...row, kept: all - row.deliveries };
+  };
+  const pruneReceivedBefore: WebhookDeliveryStore['pruneReceivedBefore'] = (before, at = now()) => {
+    checkWindow(before, at);
+    return db.transaction((): WebhookRetentionResult => {
+      // The deliveries as they stand now, so what goes is exactly what was found.
+      const ids = JSON.stringify((db.prepare(GONE_DELIVERIES).all({ before, at }) as Array<{ delivery_id: string }>).map((row) => row.delivery_id));
+      const events = `SELECT event_id FROM webhook_accepted_events WHERE delivery_id IN (SELECT value FROM json_each(@ids))`;
+      const payloads = db.prepare(`DELETE FROM webhook_decoded_payloads WHERE event_id IN (${events})`).run({ ids });
+      const outbox = db.prepare(`DELETE FROM webhook_event_outbox WHERE event_id IN (${events})`).run({ ids });
+      const removedEvents = db.prepare('DELETE FROM webhook_accepted_events WHERE delivery_id IN (SELECT value FROM json_each(@ids))').run({ ids });
+      const deliveries = db.prepare('DELETE FROM webhook_accepted_deliveries WHERE delivery_id IN (SELECT value FROM json_each(@ids))').run({ ids });
+      // What was kept about an event goes with it, as in `pruneScope`.
+      if (removedEvents.changes > 0) {
+        pruneWebhookDeadLetterReviews(db);
+        options.pruneConsumerRows?.();
+      }
+      return { payloads_deleted: payloads.changes, outbox_rows_deleted: outbox.changes, events_deleted: removedEvents.changes,
+        deliveries_deleted: deliveries.changes, rejected_summaries_deleted: 0 };
+    })();
+  };
   const pruneIngress: WebhookDeliveryStore['pruneIngress'] = (input) =>
-    pruneScope(now(), input.ingress_id);
+    pruneScope(now(), input.ingress_id).result;
+
+  // ── D-201 (2026-11-28) — the owner keeps a delivery past retention ─────────
+  const keepDelivery: WebhookDeliveryStore['keepDelivery'] = (input) => {
+    if (WEBHOOK_INGRESS_ID_PARSER.parse(input.ingress_id) === null) {
+      throw new Error('webhook keep: ingress_id has invalid shape');
+    }
+    if (typeof input.by !== 'string' || input.by.length === 0 || input.by.length > 200) {
+      throw new Error('webhook keep: by must name the owner client');
+    }
+    return db.transaction(() => {
+      const found = db.prepare('SELECT 1 FROM webhook_accepted_deliveries WHERE delivery_id = ? AND ingress_id = ?')
+        .get(input.delivery_id, input.ingress_id);
+      if (!found) throw new WebhookDeliveryStoreError('not_found', 'webhook delivery not found');
+      if (!input.keep) {
+        db.prepare('DELETE FROM webhook_delivery_holds WHERE delivery_id = ?').run(input.delivery_id);
+        return { delivery_id: input.delivery_id, kept_at: null };
+      }
+      db.prepare(`INSERT INTO webhook_delivery_holds (delivery_id, kept_at, kept_by) VALUES (?, ?, ?)
+        ON CONFLICT(delivery_id) DO NOTHING`).run(input.delivery_id, now(), input.by);
+      const held = db.prepare('SELECT kept_at FROM webhook_delivery_holds WHERE delivery_id = ?')
+        .get(input.delivery_id) as { kept_at: number };
+      return { delivery_id: input.delivery_id, kept_at: held.kept_at };
+    })();
+  };
+  const deliveryHolds: WebhookDeliveryStore['deliveryHolds'] = (deliveryIds) => {
+    if (deliveryIds.length === 0) return new Map();
+    const rows = db.prepare('SELECT delivery_id, kept_at FROM webhook_delivery_holds WHERE delivery_id IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(deliveryIds)) as Array<{ delivery_id: string; kept_at: number }>;
+    return new Map(rows.map((row) => [row.delivery_id, row.kept_at]));
+  };
 
   // ── D-201 Slice 10B — event dead letters for the owner's review ──────────
 
@@ -2231,7 +2412,12 @@ export const createWebhookDeliveryStore = (
     markOutboxFailed,
     releaseOutboxClaim,
     prune,
+    pruneBatch,
     pruneIngress,
+    keepDelivery,
+    deliveryHolds,
+    countReceivedBefore,
+    pruneReceivedBefore,
     listDeadLetterEvents,
     closeDeadLetterEventsForIngress,
     countUnresolvedDeadLetterEvents,

@@ -12,6 +12,7 @@ import {
 } from '@recued/contracts';
 
 import { heldActionName, type ActionManifestLookup } from './ask-card-action-name.js';
+import { heldSenderValueLabels, type SendCapableMailbox } from './mail-senders.js';
 
 export const chainCallName = (
   signature: Pick<ChainCallSignature, 'op'>,
@@ -49,7 +50,12 @@ export const chainCallPinLabels = async (
   signature: Pick<ChainCallSignature, 'op' | 'pins'>,
   registry: Pick<InternalToolRegistry, 'askValueLabels'> | undefined,
   time_zone: string | undefined,
+  /** D-409 slice 3 — the server's sending mailboxes, so a recipe's send learned per address shows its mailbox as
+   *  its ask card does ("From: recued.dev@gmail.com (Gmail)"). */
+  listMailboxes?: () => readonly SendCapableMailbox[],
 ): Promise<ApprovalValueLabels | undefined> => {
+  const sender = signature.op.startsWith('step:') ? signature.pins.sender_mail_instance?.[0] : undefined;
+  if (sender !== undefined) return heldSenderValueLabels([{ sender_mail_instance: sender }], listMailboxes);
   const call = chainTier1CallArgs(signature);
   if (call === undefined || registry?.askValueLabels === undefined || Object.keys(signature.pins).length === 0) return undefined;
   // On the calendar its scope names: Recued's own, unless another (`writeRuleScopeOf`).

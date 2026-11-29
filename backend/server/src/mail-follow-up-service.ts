@@ -8,7 +8,7 @@ import {
   type MailFollowUpTaskRef, type MailFollowUpTaskSet, type MailFollowUpTaskView, type MailFollowUpTaskLinks, type MailFollowUpTaskCreate,
   readMailFollowUpTaskContinuation, type MailFollowUpTaskContinuation, type MailFollowUpTaskContext, type WorkEntity,
   readMailFollowUpWaitingFor, mailFollowUpWaitingForMatches, parsePreapprovalJson,
-  type CollectionRecord, type MailDraft, type MailFollowUp, type MailFollowUpCursor, type MailFollowUpStart, type MailFollowUpReschedule, type MailFollowUpReplyNotification, type MailFollowUpReplyTarget, type PreapprovalMailFollowUpStop, type ReminderMailReference,
+  type CollectionRecord, type MailDraft, type MailFollowUp, type MailFollowUpCursor, type MailFollowUpStart, type MailFollowUpReschedule, type MailFollowUpReplyNotification, type MailFollowUpReplyPreparation, type MailFollowUpReplyTarget, type PreapprovalMailFollowUpStop, type ReminderMailReference,
 } from '@recued/contracts';
 import type { Collection } from './collections/types.js';
 import { followUpHash, followUpConflict, type MailFollowUpStore, type StoredMailFollowUp } from './storage/mail-follow-up-store.js';
@@ -308,10 +308,13 @@ export const createMailFollowUpService = (deps: {
       const args = object(raw), ref = refOf(args.mail_ref), creation = args.creation_id, at = args.check_at;
       if (typeof creation !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(creation) || !Number.isSafeInteger(at)) throw new RpcError('bad_request', 'Choose a valid check time and save request.', 400);
       if (args.notify_on_reply !== undefined && typeof args.notify_on_reply !== 'boolean') throw new RpcError('bad_request', 'Choose whether to notify you when a reply arrives.', 400);
+      if (args.prepare_in_chat !== undefined && typeof args.prepare_in_chat !== 'boolean') throw new RpcError('bad_request', 'Choose whether to prepare a reply in Chat.', 400);
       const waitingFor = args.waiting_for === undefined ? undefined : readMailFollowUpWaitingFor(args.waiting_for);
       if (waitingFor === null) throw new RpcError('bad_request', 'Choose a To or Cc recipient to wait for.', 400);
       const id = `mfw_${creation}`, originalKey = args.notify_on_reply === true ? [ref, at, true] : [ref, at];
-      const key = waitingFor ? [originalKey, waitingFor] : originalKey, hash = followUpHash(continuation ? [key, continuation] : key);
+      // D-408 slice 4 — only a watch that prepares replies adds to its key, so every earlier save request keeps its hash.
+      const preparedKey = args.prepare_in_chat === true ? [originalKey, 'prepare_in_chat'] : originalKey;
+      const key = waitingFor ? [preparedKey, waitingFor] : preparedKey, hash = followUpHash(continuation ? [key, continuation] : key);
       return lockedTogether(continuation ? [id, continuation.watch_id] : [id], async () => {
         const reuse = async (prior: StoredMailFollowUp): Promise<MailFollowUp> => {
           if (!finalize) return prior.watch;
@@ -337,7 +340,7 @@ export const createMailFollowUpService = (deps: {
         });
         if (waitingFor) content.follow_up = parsePreapprovalJson({ after_ms: 172800000, waiting_for: waitingFor });
         const stored: StoredMailFollowUp = {
-          watch: { id, revision: 1, mail_ref: ref, subject: selected.subject, check_at: at as number, state: 'waiting', created_at: now(), updated_at: now(), ...(args.notify_on_reply === true ? { notify_on_reply: true } : {}), ...(waitingFor ? { waiting_for: waitingFor } : {}) },
+          watch: { id, revision: 1, mail_ref: ref, subject: selected.subject, check_at: at as number, state: 'waiting', created_at: now(), updated_at: now(), ...(args.notify_on_reply === true ? { notify_on_reply: true } : {}), ...(args.prepare_in_chat === true ? { prepare_in_chat: true } : {}), ...(waitingFor ? { waiting_for: waitingFor } : {}) },
           thread_key: selected.key, thread_id: selected.thread, seed_hash: selected.fingerprint, creation_hash: hash, mailbox_address: selected.account, recipients: selected.recipients, draft_content: content, owner_token_id: token
         };
         const proof = () => { authorized(); if (deps.canRun?.() === false) throw new RpcError('unavailable', 'Reply checks are paused.', 409); if (seed(ref).fingerprint !== selected.fingerprint || !verifiedSent && readThread(seed(ref)).some(row => row.record_id !== ref.record_id && row.received_at >= ref.received_at)) followUpConflict(); };
@@ -614,6 +617,21 @@ export const createMailFollowUpService = (deps: {
         if (value.watch.revision !== revision || enabled && !unfinished(value.watch)) followUpConflict();
         const next: StoredMailFollowUp = { ...value, ...(enabled && ownerTokenId ? { reply_notification_owner_token_id: ownerTokenId } : {}),
           watch: { ...value.watch, notify_on_reply: enabled, revision: value.watch.revision + 1, updated_at: now() } };
+        await deps.store.put(next, value.watch.revision, authorized); return next.watch;
+      });
+    },
+    /** D-408 slice 4 — prepare a reply in the thread's Chat when a recipient replies (a read-only turn). The paired owner
+     *  who turns it on is the one checked before each preparation. */
+    async setReplyPreparation(raw: MailFollowUpReplyPreparation, authorized: () => void = () => {}, ownerTokenId?: string): Promise<MailFollowUp> {
+      const args = object(raw), id = idOf(args.id), revision = args.expected_revision, enabled = args.enabled;
+      if (!Number.isSafeInteger(revision) || (revision as number) < 1 || typeof enabled !== 'boolean')
+        throw new RpcError('bad_request', 'Choose whether to prepare a reply in Chat for this watch.', 400);
+      return locked(id, async () => {
+        const value = await requireWatch(id);
+        if ((value.watch.prepare_in_chat ?? false) === enabled) return value.watch;
+        if (value.watch.revision !== revision || enabled && !unfinished(value.watch)) followUpConflict();
+        const next: StoredMailFollowUp = { ...value, ...(enabled && ownerTokenId ? { reply_preparation_owner_token_id: ownerTokenId } : {}),
+          watch: { ...value.watch, prepare_in_chat: enabled, revision: value.watch.revision + 1, updated_at: now() } };
         await deps.store.put(next, value.watch.revision, authorized); return next.watch;
       });
     },

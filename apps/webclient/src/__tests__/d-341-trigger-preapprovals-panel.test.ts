@@ -92,7 +92,7 @@ describe('D-341 slice B2 — the triggers\' pre-approvals on the Contracts panel
     const [card, ai] = all(h.host, TRIGGER_PREAPPROVAL_ATTR);
     expect(text(card!)).toContain('Save up to 100 daily readings in one transaction, all or none');
     expect(text(card!)).toContain('Receive Apple Health readings, when its webhook runs it');
-    expect(text(card!)).toContain('Once a run · used 4 times · until you end it');
+    expect(text(card!)).toContain('Once a run · used 4 times · until you turn it off');
     expect(text(card!)).not.toContain('recued-core.body-signals');
     expect(text(card!)).not.toContain('Its AI decides');
     // A recipe that asks an AI says so (ruling 8).
@@ -155,7 +155,8 @@ describe('D-341 slice B2 — the triggers\' pre-approvals on the Contracts panel
     await h.panel.whenLoaded();
     all(h.host, TRIGGER_PREAPPROVAL_END_ATTR)[0]!.click();
     expect(h.revoke).not.toHaveBeenCalled();
-    expect(text(h.host)).toContain('It asks again from now on.');
+    // D-409 ruling 13 — it says what it does: the webhook keeps running the recipe, and asks first.
+    expect(text(h.host)).toContain('Its webhook keeps running it. From now on it asks you before these changes.');
     all(h.host, WRITE_RULES_CONFIRM_ATTR)[0]!.click();
     await tick();
     expect(h.revoke).toHaveBeenCalledWith({ id: 'tpa_1' });
@@ -168,5 +169,18 @@ describe('D-341 slice B2 — the triggers\' pre-approvals on the Contracts panel
       await h.panel.whenLoaded();
       expect(h.host.children[0]!.children).toHaveLength(0);
     }
+  });
+});
+
+describe('D-409 slice 4 — a trigger\'s pre-approval on Contracts says whom it reaches', () => {
+  it('beside which trigger, before its AI; a webhook\'s event in its own words', async () => {
+    const h = mount([view({ id: 'tpa_mail', ai_steps: ['draft'], write_labels: ['Send an email'],
+      reach: [{ label: 'Send an email', recipients: { sources: ['event'], fixed: [] } }] })]);
+    await h.panel.whenLoaded();
+    const [card] = all(h.host, TRIGGER_PREAPPROVAL_ATTR);
+    const said = text(card!);
+    expect(said).toContain('Who it reaches: whoever its webhook call names.');
+    expect(said.indexOf('Who it reaches')).toBeLessThan(said.indexOf('Its AI decides what it writes.'));
+    expect(said.indexOf('Who it reaches')).toBeGreaterThan(said.indexOf('when its webhook runs it'));
   });
 });

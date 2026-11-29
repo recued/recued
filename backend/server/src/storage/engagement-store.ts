@@ -592,9 +592,12 @@ export interface EngagementStore {
     idempotency_key: string;
   }): { exists: false } | { exists: true; observed_at: number };
   /** Compact ledger entries older than the replay window. Returns
-   *  the count of rows deleted. D-123 housekeeping calls this at the
-   *  configured cadence. */
-  compactInboundEventLedger(now: number): number;
+   *  the count of rows deleted. ⛔ It had no caller until 2026-11-28 (the
+   *  owner: "do 1" — the cleanups nothing called): the server's hourly
+   *  retention runs it now (`composition/bin/wire-retention-pruners.ts`),
+   *  `limit` rows at a time, so a ledger that grew for months is never
+   *  deleted in one transaction. Without `limit`, every row at once. */
+  compactInboundEventLedger(now: number, limit?: number): number;
 
   // ── Dedupe candidates ────────────────────────────────────────
   /** Idempotent insert. Re-inserting the same composite primary key
@@ -934,6 +937,12 @@ export const createEngagementStore = (
   const compactLedgerStmt = db.prepare(
     `DELETE FROM ${ENGAGEMENT_INBOUND_EVENT_LEDGER_TABLE}
        WHERE observed_at < ?`,
+  );
+  // The same, a batch at a time, oldest first through the `observed_at` index.
+  const compactLedgerBatchStmt = db.prepare(
+    `DELETE FROM ${ENGAGEMENT_INBOUND_EVENT_LEDGER_TABLE} WHERE rowid IN (
+       SELECT rowid FROM ${ENGAGEMENT_INBOUND_EVENT_LEDGER_TABLE}
+       WHERE observed_at < ? ORDER BY observed_at LIMIT ?)`,
   );
 
   const upsertCandidateStmt = db.prepare(
@@ -1540,10 +1549,14 @@ export const createEngagementStore = (
 
   const compactInboundEventLedger: EngagementStore['compactInboundEventLedger'] = (
     now,
+    limit,
   ) => {
     const cutoff = now - ENGAGEMENT_INBOUND_EVENT_REPLAY_WINDOW_MS;
-    const result = compactLedgerStmt.run(cutoff);
-    return result.changes;
+    if (limit === undefined) return compactLedgerStmt.run(cutoff).changes;
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new EngagementInvalidError('limit must be a positive integer');
+    }
+    return compactLedgerBatchStmt.run(cutoff, limit).changes;
   };
 
   const upsertDedupeCandidate: EngagementStore['upsertDedupeCandidate'] = (

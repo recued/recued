@@ -664,6 +664,33 @@ describe('CalendarCollection — live sync', () => {
   });
 });
 
+describe('CalendarCollection — a UID a create asked for and the calendar did not keep (2026-11-26)', () => {
+  it('stays in the event and its index across every later sync of the row', async () => {
+    h = newHarness();
+    await h.collection.sync.start();
+    // The create: Graph made the event under Exchange's own id; the copy keeps the invite's.
+    await h.collection.applyVerifiedUpsert({
+      event: baseEvent({ source_id: 'made', ical_uid: 'invite-1@clinic.example' }),
+      description_bytes: 0, kept_ical_uid: 'invite-1@clinic.example',
+    });
+    // Two later syncs of the same event, as Graph lists it: the second proves
+    // the first wrote the kept UID down, not only into its own write.
+    await h.control.pushSyncEvent({ kind: 'updated', source_id: 'made',
+      payload: { event: baseEvent({ source_id: 'made', ical_uid: EXCHANGE_MADE_ID, summary: 'Moved' }), description_bytes: 0 } });
+    await h.control.pushSyncEvent({ kind: 'updated', source_id: 'made',
+      payload: { event: baseEvent({ source_id: 'made', ical_uid: EXCHANGE_MADE_ID, summary: 'Moved again',
+        updated_at: baseEvent().updated_at + 60_000 }), description_bytes: 0 } });
+    const made = h.collection.table.get('made')!;
+    expect(made.event).toMatchObject({ ical_uid: 'invite-1@clinic.example', summary: 'Moved again' });
+    expect(made.hot.ical_uid).toBe('invite-1@clinic.example');
+    expect(h.collection.table.list({ ical_uid: 'invite-1@clinic.example' }).map((row) => row.source_id)).toEqual(['made']);
+    // An event no create asked a UID for keeps the calendar's, as before.
+    await h.control.pushSyncEvent({ kind: 'created', source_id: 'theirs',
+      payload: { event: baseEvent({ source_id: 'theirs', ical_uid: EXCHANGE_MADE_ID }), description_bytes: 0 } });
+    expect(h.collection.table.get('theirs')!.event.ical_uid).toBe(EXCHANGE_MADE_ID);
+  });
+});
+
 describe('CalendarCollection — verified write-back hooks', () => {
   beforeEach(() => { h = newHarness(); });
 

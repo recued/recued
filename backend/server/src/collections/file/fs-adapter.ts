@@ -102,9 +102,22 @@ export interface FsWatcherOptions {
    *  `none` performs only the initial scan; it never starts a polling loop.
    *  Defaults to `realtime` for the legacy Phase D caller. */
   watchMode?: 'realtime' | 'none';
-  /** Called if a watcher that attached successfully later emits `error`.
+  /** Called if a watcher that attached successfully later emits `error`, or
+   *  one still attaching after `attachWaitMs` fails or reaches `attachGiveUpMs`.
    *  This is a health signal only; no polling fallback is started. */
   onUnavailable?: (error: FsWatchUnavailableError) => Promise<void> | void;
+  /** How long `start` waits for a watch that attaches in its own process
+   *  (`FsWatchHandle.ready`). Past it, `start` returns with what the walk
+   *  found, and the watch keeps attaching: once it does, the folder is walked
+   *  again (`onRescanNeeded`); if it fails, or has not attached by
+   *  `attachGiveUpMs`, the folder is unavailable (`onUnavailable`). ⛔ Boot
+   *  waits on each folder's start before the server listens, and a second
+   *  folder's attach waits for macOS to rebuild its event stream, which took
+   *  minutes under load (2026-10-20). Defaults to 30 s. */
+  attachWaitMs?: number;
+  /** From the watch's opening: when one still attaching is let go and the
+   *  folder reported unavailable. Defaults to 10 minutes. */
+  attachGiveUpMs?: number;
   /** The watch may have missed changes: its watch process rebuilt the event
    *  stream, or a burst ended that FSEvents reported as the folder itself. The
    *  owner walks the folder again (`rescan`) and compares with what it stored. */
@@ -223,6 +236,17 @@ const DEFAULT_DEBOUNCE_MS = 500;
  *  missed a write (under 20 ms, on a churned disk). */
 export const DEFAULT_SETTLE_MS = 1_000;
 
+/** `FsWatcherOptions.attachWaitMs` and `attachGiveUpMs`. */
+export const DEFAULT_ATTACH_WAIT_MS = 30_000;
+export const DEFAULT_ATTACH_GIVE_UP_MS = 10 * 60_000;
+
+/** Whether `ready` settles within `ms`: true once attached, false past it. A
+ *  failure in time still throws. */
+const attachedWithin = (ready: Promise<void>, ms: number): Promise<boolean> => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => resolve(false), ms);
+  ready.then(() => { clearTimeout(timer); resolve(true); }, (err: unknown) => { clearTimeout(timer); reject(err); });
+});
+
 /** How long events naming the folder itself must stop before a walk. */
 const ROOT_EVENT_QUIET_MS = 2_000;
 
@@ -244,6 +268,8 @@ export const createFsWatcher = (opts: FsWatcherOptions): FsWatcher => {
   const watchMode = opts.watchMode ?? 'realtime';
   const log = opts.log ?? (() => {});
   const watchFactory = opts.watchFactory ?? defaultWatchFactory();
+  const attachWaitMs = opts.attachWaitMs ?? DEFAULT_ATTACH_WAIT_MS;
+  const attachGiveUpMs = opts.attachGiveUpMs ?? DEFAULT_ATTACH_GIVE_UP_MS;
 
   let started = false;
   let stopped = false;
@@ -263,6 +289,8 @@ export const createFsWatcher = (opts: FsWatcherOptions): FsWatcher => {
   const knownDirs = new Set<string>();
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
   let quietTimer: ReturnType<typeof setTimeout> | undefined;
+  /** A watch still attaching after `attachWaitMs`: when it is let go. */
+  let giveUpTimer: ReturnType<typeof setTimeout> | undefined;
   /** How the watch names the folder itself: by its own name, as libuv does. */
   let rootName: string | undefined;
 
@@ -279,6 +307,7 @@ export const createFsWatcher = (opts: FsWatcherOptions): FsWatcher => {
   };
 
   const closeWatchHandle = (): void => {
+    if (giveUpTimer) { clearTimeout(giveUpTimer); giveUpTimer = undefined; }
     const active = watcher;
     watcher = undefined;
     if (!active) return;
@@ -500,8 +529,40 @@ export const createFsWatcher = (opts: FsWatcherOptions): FsWatcher => {
         handle.on('error', watcherErrorListener);
         handle.on('rescan', requestRescan);
         // A hosted watch attaches in its process: wait for it, so a watch that
-        // cannot attach still fails `start` rather than its health later.
-        if (handle.ready !== undefined) await handle.ready;
+        // cannot attach still fails `start` rather than its health later, but
+        // only for `attachWaitMs`.
+        if (handle.ready !== undefined && !(await attachedWithin(handle.ready, attachWaitMs))) {
+          // Not attached yet. Boot waits on this start before the server
+          // listens, so stop waiting: the folder starts with what its walk
+          // found, and the watch keeps attaching. The walk once it attaches
+          // stands in for the settle walk.
+          attaching = false;
+          settled = true;
+          known.clear();
+          log('warn', `fs.watch for ${root} has not attached after ${attachWaitMs} ms; the folder starts with what its walk found and keeps waiting for its watch`);
+          giveUpTimer = setTimeout(() => {
+            giveUpTimer = undefined;
+            if (stopped || watcher !== handle) return;
+            closeWatchHandle();
+            const error = new FsWatchUnavailableError(root, new Error(`the watch did not attach within ${attachGiveUpMs} ms`));
+            log('error', `fs.watch never attached for ${root}`, { err: error.cause });
+            track(notifyUnavailable(error), 'degradation callback');
+          }, Math.max(0, attachGiveUpMs - attachWaitMs));
+          handle.ready.then(() => {
+            if (stopped || watcher !== handle) return;
+            if (giveUpTimer) { clearTimeout(giveUpTimer); giveUpTimer = undefined; }
+            log('info', `fs.watch for ${root} attached late; the folder is walked again for what changed meanwhile`);
+            requestRescan();
+          }, (cause: unknown) => {
+            // An `error` already reported it (`onWatcherError`); a stop or the
+            // give-up let it go. Otherwise this is the only word of it.
+            if (stopped || watcher !== handle) return;
+            closeWatchHandle();
+            log('error', `fs.watch failed to attach for ${root}`, { err: cause });
+            track(notifyUnavailable(new FsWatchUnavailableError(root, cause)), 'degradation callback');
+          });
+          return;
+        }
         // Catch watchers that return a handle and then fail on their first
         // event-loop turn. Treat that as attachment failure, not healthy start.
         await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));

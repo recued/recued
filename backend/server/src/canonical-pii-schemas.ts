@@ -388,6 +388,24 @@ export const CANONICAL_PII_ENTITY_PRIVACY_TAGS: readonly EntityPrivacyTag[] =
         // reads as the same alias as the person the model was asked about.
         { path: 'holder_name', kind: 'name' as const }],
     },
+    // `work.read` and `work.search` name a commitment's counterparty beside its contact id
+    // (2026-11-27, `counterpartyFor`), stamping only a row that shows them: the name reads as
+    // the same alias as the person anywhere else, and the id as an id the model can read by.
+    { entity_id: 'commitment', fields: [
+      { path: 'counterparty_contact_id', kind: 'external_id' }, { path: 'counterparty_name', kind: 'name' },
+    ] },
+    // The same for a task's assignee and a note's or a project's related contacts (2026-11-27, `assigneeFor` and
+    // `relatedContactsFor`), each stamped only on a row that names one. An assignee's id may be an email (the Tasks
+    // screen's "assign" saves one); as an id it is still aliased.
+    { entity_id: 'task', fields: [
+      { path: 'assigned_contact_id', kind: 'external_id' }, { path: 'assigned_contact_name', kind: 'name' },
+    ] },
+    { entity_id: 'note', fields: [
+      { path: 'related_contacts[].contact_id', kind: 'external_id' }, { path: 'related_contacts[].name', kind: 'name' },
+    ] },
+    { entity_id: 'project', fields: [
+      { path: 'related_contacts[].contact_id', kind: 'external_id' }, { path: 'related_contacts[].name', kind: 'name' },
+    ] },
     {
       // A situation item's copy of the same two maps (2026-10-23a). Entries for
       // one entity merge, so these add to the item's schema-derived tags.
@@ -399,7 +417,10 @@ export const CANONICAL_PII_ENTITY_PRIVACY_TAGS: readonly EntityPrivacyTag[] =
         // `situation_ref` marker does in the tool's result. A contact's id can be
         // its email.
         ...['ref.id', 'evidence[].id', ...['what', 'when', 'where', 'who'].map(dimension => `${dimension}.evidence[].id`)]
-          .map(path => ({ path, kind: 'external_id' as const }))],
+          .map(path => ({ path, kind: 'external_id' as const })),
+        // The contacts an item names by id (`who.contacts`, 2026-11-27): each id as an id and each name as a name, so
+        // the name is the alias `who.value` gives it and the id never mints a person alias of its own (2026-10-23).
+        { path: 'who.contacts[].contact_id', kind: 'external_id' as const }, { path: 'who.contacts[].name', kind: 'name' as const }],
     },
     {
       // Each anchor is stamped on its own, so its tags hold at any index. A

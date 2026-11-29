@@ -30,41 +30,47 @@ export const mountAssetObservationEditor = (host: HTMLFormElement, asset: Asset,
     for (const [key, title] of choices) { const option = node('option', field, title); option.value = key; }
     field.addEventListener('change', changed); return field;
   };
+  const group = (className: string) => {
+    const container = node('div', host); container.className = className; return container;
+  };
   const map = kind === 'reading' ? asset.readings : asset.observations;
   const NEW_FIELD = '__new__';
-  const picker = select(host, kind === 'reading' ? 'Reading' : 'Condition', 'observation-field', [
+  const selection = group('yours-observation-selection');
+  const picker = select(selection, kind === 'reading' ? 'Reading' : 'Condition', 'observation-field', [
     ...Object.keys(map).filter(key => !options.newOrUnknownOnly || map[key] === null).map(key => [key, assetObservationFieldName(key)] as [string, string]),
     [NEW_FIELD, kind === 'reading' ? 'New reading…' : 'New condition…'],
   ]);
   if (options.newOrUnknownOnly) picker.value = NEW_FIELD;
   if (initialField && Object.hasOwn(map, initialField) && (!options.newOrUnknownOnly || map[initialField] === null)) picker.value = initialField;
-  const custom = node('div', host);
+  const custom = node('div', selection);
   const name = input(custom, 'Field name', 'observation-name'); name.maxLength = 64; name.pattern = '[a-z][a-z0-9_]{0,63}';
   if (options.suggestedNewField && !Object.hasOwn(map, options.suggestedNewField)) name.value = options.suggestedNewField;
   node('p', custom, 'Use a name such as gas_pressure or leak_detected. Letters, numbers and underscores.').className = 'yours-muted';
   const previous = node('p', host); previous.dataset.yoursObservationPrevious = ''; previous.className = 'yours-muted';
-  const value = kind === 'reading' ? input(host, 'Value', 'observation-value', 'number') : null;
+  const entry = group('yours-observation-entry');
+  const value = kind === 'reading' ? input(entry, 'Value', 'observation-value', 'number') : null;
   if (value) { value.step = 'any'; value.required = true; }
-  const unit = kind === 'reading' ? input(host, 'Unit', 'observation-unit') : null;
+  const unit = kind === 'reading' ? input(entry, 'Unit', 'observation-unit') : null;
   if (unit) { unit.required = true; unit.maxLength = 80; }
-  const unitHint = kind === 'reading' ? node('p', host) : null;
+  const unitHint = kind === 'reading' ? node('p', entry) : null;
   if (unitHint) { unitHint.className = 'yours-muted'; unitHint.dataset.yoursObservationUnit = ''; }
-  const state = kind === 'condition' ? select(host, 'What you observed', 'observation-state', [
+  const state = kind === 'condition' ? select(entry, 'What you observed', 'observation-state', [
     ['', 'Choose what you observed'], ['present', 'Present'], ['possible', 'Possibly present'], ['clear', 'Clear'],
   ]) : null;
   if (state) state.required = true;
-  const at = input(host, 'Observed at', 'observation-at', 'datetime-local'); at.required = true; at.step = '1';
+  const time = group('yours-observation-time');
+  const at = input(time, 'Observed at', 'observation-at', 'datetime-local'); at.required = true; at.step = '1';
   const capturedAt = Math.floor(Date.now() / 1000) * 1000;
   at.value = options.blankTime ? '' : localTime(capturedAt); const capturedText = at.value;
   const explicitInstants = new Map<string, { text: string; instant: number }>();
   if (options.blankTime) {
-    const now = node('button', host, 'Observed now'); now.type = 'button';
+    const now = node('button', time, 'Observed now'); now.type = 'button';
     now.addEventListener('click', () => { const instant = Math.floor(Date.now() / 1000) * 1000; at.value = localTime(instant);
       explicitInstants.set(picker.value, { text: at.value, instant }); changed(); });
   }
-  node('p', host, 'Times use this device’s time zone.').className = 'yours-muted';
+  node('p', time, 'Times use this device’s time zone.').className = 'yours-muted';
   const OWN_PRIORITY = 'Your entry takes priority over automatic updates to this field.';
-  const priority = node('p', host, OWN_PRIORITY);
+  const priority = node('p', host, OWN_PRIORITY); priority.className = 'yours-observation-priority';
   type Draft = { value: string; unit: string; state: string; at: string };
   const drafts = new Map<string, Draft>(); let selected = picker.value;
   const ruleUnits = (key: string) => [...new Set(asset.rules.flatMap(rule => rule.when.kind === 'objective' && rule.when.field === key ? [rule.when.unit] : []))];

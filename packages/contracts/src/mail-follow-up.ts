@@ -35,6 +35,9 @@ export interface MailFollowUp {
   reply_record_id?: string;
   reply_ref?: ReminderMailReference;
   notify_on_reply?: boolean;
+  /** D-408 slice 4 — when a recipient replies, a read-only turn in the thread's Chat reads the reply and proposes an
+   *  answer for the owner to review. Nothing is saved, sent or changed by it. */
+  prepare_in_chat?: boolean;
   draft_id?: string;
   task_ref?: import('./mail-follow-up-task.js').MailFollowUpTaskRef;
   task_link_version?: number;
@@ -58,10 +61,14 @@ export interface MailFollowUpStart {
   mail_ref: ReminderMailReference;
   check_at: number;
   notify_on_reply?: boolean;
+  /** D-408 slice 4 — see `MailFollowUp.prepare_in_chat`. */
+  prepare_in_chat?: boolean;
   waiting_for?: import('./mail-follow-up-recipient.js').MailFollowUpWaitingFor;
 }
 export interface MailFollowUpReplyTarget { watch: MailFollowUp; mail_ref: ReminderMailReference }
 export interface MailFollowUpReplyNotification { id: string; expected_revision: number; enabled: boolean }
+/** D-408 slice 4 — turn preparing a reply in the thread's Chat on or off for one watch. */
+export interface MailFollowUpReplyPreparation { id: string; expected_revision: number; enabled: boolean }
 export interface MailFollowUpGet { eligible: boolean; reason?: string; watch: MailFollowUp | null; recipients?: string[] }
 export interface MailFollowUpReschedule {
   id: string;

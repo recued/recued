@@ -1039,6 +1039,24 @@ describe('live-control bubble — RULES section (D-348)', () => {
     h.mount.dispose();
   });
 
+  it('D-409 slice 3 — a recipe\'s rule reads by the recipe and how it is started, never as words you asked', async () => {
+    const h = mountBubble({
+      chains: [
+        ruleRow({ rule_id: 'cr_hand', words: 'Reply to the landlord', recipe: { recipe_id: 'reply', started: 'by_hand' } }),
+        ruleRow({ rule_id: 'cr_cron', words: 'File the bill', recipe: { recipe_id: 'file-bill', started: 'schedule' } }),
+        ruleRow({ rule_id: 'cr_auto', words: undefined, recipe: { recipe_id: 'watch-mail', started: 'reactive' } }),
+      ],
+      now: () => NOW,
+    });
+    await tick();
+    h.toggle()!.click();
+    await tick();
+    expect(collectByAttr(h.host, LIVE_CONTROL_BUBBLE_CHAIN_ROW_ATTR).map((row) => row.children[0]!.textContent)).toEqual([
+      'Reply to the landlord, when you run it yourself', 'File the bill, on its schedule', 'watch-mail, when it runs by itself',
+    ]);
+    h.mount.dispose();
+  });
+
   it('a rule that ran out, expired or ended is not live, and shows nothing', async () => {
     const h = mountBubble({
       chains: [ruleRow({ uses_remaining: 0 }), ruleRow({ rule_id: 'cr_2', expires_at: NOW }), ruleRow({ rule_id: 'cr_3', revoked_at: 4_000 })],

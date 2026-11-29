@@ -47,29 +47,44 @@ test('the shared Run modal leaves composing Escape to its config editor', async 
 test('the shared Run modal preserves focus across execution repaints', async ({ page }) => {
   await openDesktopRecipePreview(page);
 
+  const holdCompletion = async () => {
+    const expectedCalls = await page.evaluate(() => {
+      window.__app.holdRpcResponses?.('execute');
+      return window.__app.rpcCallCount('execute') + 1;
+    });
+    return async () => {
+      await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('execute'))).toBe(expectedCalls);
+      expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('execute'))).toBe(1);
+    };
+  };
   const opener = page.locator('[data-recued-recipes-run-button]').first();
   await opener.click();
   const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
   await expect(dialog).toBeFocused();
 
+  const completeFirstRun = await holdCompletion();
   await dialog.getByRole('button', { name: 'Run', exact: true }).click();
   const running = dialog.getByRole('button', { name: 'Running...' });
   await expect(running).toHaveAttribute('aria-disabled', 'true');
   await expect(running).toBeFocused();
 
+  await completeFirstRun();
   await expect(dialog.locator('[data-recued-run-modal-result]'))
     .toContainText('Run completed');
   const runAgain = dialog.getByRole('button', { name: 'Run', exact: true });
   await expect(runAgain).toBeFocused();
 
+  const completeSecondRun = await holdCompletion();
   await runAgain.click();
   await expect(dialog.locator('[data-recued-run-modal-result]')).toHaveCount(0);
   const close = dialog.getByRole('button', { name: 'Close', exact: true });
   await close.focus();
+  await completeSecondRun();
   await expect(dialog.locator('[data-recued-run-modal-result]'))
     .toContainText('Run completed');
   await expect(close).toBeFocused();
 
+  const completeThirdRun = await holdCompletion();
   await runAgain.click();
   await expect(dialog.locator('[data-recued-run-modal-result]')).toHaveCount(0);
   const config = dialog.locator('[data-recued-run-modal-config]');
@@ -77,6 +92,7 @@ test('the shared Run modal preserves focus across execution repaints', async ({ 
   await config.evaluate((field) => {
     (field as HTMLTextAreaElement).setSelectionRange(2, 2);
   });
+  await completeThirdRun();
   await expect(dialog.locator('[data-recued-run-modal-result]'))
     .toContainText('Run completed');
   await expect(config).toHaveValue('{"next":true}');
@@ -87,6 +103,100 @@ test('the shared Run modal preserves focus across execution repaints', async ({ 
   await close.focus();
   await page.keyboard.press('Enter');
   await expect(dialog).toHaveCount(0);
+  await expect(opener).toBeFocused();
+});
+
+test('Recipes keeps mixed Run inputs in keyboard order and submits them after resizing', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const recipeId = 'project-handoff';
+  await page.addInitScript((id) => {
+    const entry = {
+      recipe_id: id, publisher_id: 'recued-core', version: 1, recipe_hash: 'hash-handoff',
+      source: 'pair-sync', installed_at: 1_700_000_000_000,
+      recipe: {
+        recipe_id: id, version: 1, ttl: 0, prefetch_steps: [], steps: [], requires: [],
+        output: { sidebar: [] },
+        metadata: {
+          name: 'Project handoff', description: 'Collect the records for a project handoff.',
+          author: 'recued-core', supported_platforms: [], tags: [],
+          recipe_bundle: 'recued-core/project-handoff',
+        },
+        variables: {
+          reference: { label: 'Reference', type: 'text' },
+          assignee: { label: 'Assignee', type: 'text' },
+          limit: { label: 'Maximum items', type: 'number' },
+          grouping: { label: 'Report grouping', type: 'enum', options: ['Project', 'Customer'] },
+          notes: { label: 'Handoff notes', type: 'long_text' },
+          attachment: { label: 'Supporting file', type: 'file_ref' },
+          project: { label: 'Project record', type: 'record_ref', entity: 'project' },
+        },
+      },
+    };
+    window.__connectionsFixture = async (method, args) => {
+      if (method === 'recipe.list') return { result: { recipes: [entry] } };
+      if (method === 'recipe.get') return { result: { recipe: entry } };
+      if (method === 'data.mirror.search') {
+        return { result: { results: [{ entity_id: 'file:file:handoff', label: 'Handoff.pdf' }] } };
+      }
+      if (method === 'records.search') {
+        return { result: { records: [{ id: 'project-42', name: 'Northwind' }] } };
+      }
+      if (method === 'execute') sessionStorage.setItem('project-handoff-request', JSON.stringify(args));
+      return undefined;
+    };
+  }, recipeId);
+  await page.goto(
+    `${HARNESS_URL}?recipes=installed&recipe_connections=choice&hold_rpc=packs.connections.recipe#recipes/${recipeId}`,
+  );
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const detail = page.locator(`[data-recued-recipes-detail="${recipeId}"]`);
+  const opener = detail.getByRole('button', { name: 'Run', exact: true });
+  await opener.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Run a Recipe' });
+  const reference = dialog.getByRole('textbox', { name: 'Reference', exact: true });
+  await reference.fill('Weekly handoff');
+  await reference.evaluate((field) => (field as HTMLInputElement).setSelectionRange(0, 6));
+  await expect.poll(
+    () => page.evaluate(() => window.__app.releaseRpcResponses?.('packs.connections.recipe')),
+  ).toBe(1);
+  await expect(dialog.locator('[data-recued-run-modal-connection]')).toBeVisible();
+  await expect(reference).toBeFocused();
+  expect(await reference.evaluate((field) => (field as HTMLInputElement).selectionEnd)).toBe(6);
+  await reference.press('Tab');
+  await expect(dialog.getByRole('textbox', { name: 'Assignee', exact: true })).toBeFocused();
+
+  await dialog.getByRole('spinbutton', { name: 'Maximum items' }).fill('12');
+  await dialog.getByRole('combobox', { name: 'Report grouping' }).selectOption('Customer');
+  const file = dialog.getByRole('combobox', { name: 'Choose Supporting file' });
+  await file.fill('Handoff');
+  await dialog.getByRole('option', { name: 'Handoff.pdf' }).click();
+  const record = dialog.getByRole('combobox', { name: 'Choose Project record' });
+  await record.fill('Northwind');
+  await dialog.getByRole('option', { name: /Northwind/ }).click();
+
+  const notes = dialog.getByRole('textbox', { name: 'Handoff notes' });
+  await notes.fill('Send on Monday.');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(notes).toBeFocused();
+  await expect(file).toHaveValue('Handoff.pdf');
+  await expect(record).toHaveValue('Northwind');
+
+  const json = dialog.getByRole('textbox', { name: /Config JSON/ });
+  const config = JSON.parse(await json.inputValue()) as Record<string, unknown>;
+  await json.fill(JSON.stringify({ ...config, filters: { include_archived: false } }));
+  await dialog.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect.poll(() => page.evaluate(() =>
+    JSON.parse(sessionStorage.getItem('project-handoff-request') ?? 'null'),
+  )).toMatchObject({
+    recipe_id: recipeId,
+    config: {
+      reference: 'Weekly handoff', limit: 12, grouping: 'Customer',
+      notes: 'Send on Monday.', attachment: 'file:handoff', project: 'project-42',
+      filters: { include_archived: false },
+    },
+  });
+  await expect(dialog.locator('[data-recued-run-modal-result]')).toContainText('Run completed');
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(opener).toBeFocused();
 });
 

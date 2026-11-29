@@ -60,6 +60,20 @@ describe('D-261 encrypted governed draft storage', () => {
       await expect(f.store.list(request, owner)).rejects.toMatchObject({ code: 'BAD_INPUT' });
     }
   });
+  it('finds saved replies by exact Message-ID and mailbox across old and new header spellings', async () => {
+    const { store } = fixture();
+    const save = (key: string, header: string, sender = 'work') => store.create({ idempotency_key: key,
+      content: { ...content, sender_mail_instance: sender, in_reply_to: header } }, owner);
+    const first = await save('bracketed', '<original@example.test>');
+    const second = await save('bare', 'original@example.test');
+    await save('another-message', '<another@example.test>');
+    await save('another-mailbox', '<original@example.test>', 'personal');
+    const deleted = await save('deleted', '<original@example.test>');
+    store.delete({ draft_id: deleted.draft_id, expected_revision: deleted.revision }, owner);
+    const matches = await store.list({ sender_mail_instance: 'work', in_reply_to: 'original@example.test' }, owner);
+    expect(matches.drafts.map(row => row.draft_id).sort()).toEqual([first.draft_id, second.draft_id].sort());
+    await expect(store.list({ in_reply_to: '<original@example.test>' }, owner)).rejects.toMatchObject({ code: 'BAD_INPUT' });
+  });
   it.each(['edit', 'delete', 'revoke'] as const)('does not return an earlier match after a later decrypt yields to %s', async action => {
     const f = fixture(); let live = true, opened = 0;
     const saved = await Promise.all(['one', 'two'].map(idempotency_key => f.store.create({ idempotency_key, content }, owner)));

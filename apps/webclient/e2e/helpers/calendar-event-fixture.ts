@@ -87,6 +87,14 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
       replaceCalendar() { saved.incarnation = 'replacement-calendar'; },
       setReadAvailable(available: boolean) { readAvailable = available; },
       removeOnDecline() { removeOnDecline = true; },
+      /** As an Outlook invitation: a decline without a reply is offered, and a decline removes it. */
+      offerDeclineWithoutReply() { if (saved.invitation) saved.invitation.can_decline_without_reply = true; removeOnDecline = true; },
+      /** An invitation its calendar can remove without a reply but cannot answer. */
+      offerOnlyDeclineWithoutReply() {
+        if (saved.invitation) Object.assign(saved.invitation, { can_respond: false, can_decline_without_reply: true,
+          unavailable_reason: 'Organizer notification could not be verified for this invitation.' });
+        removeOnDecline = true;
+      },
       allowResponses(allowed: boolean) { if (saved.invitation) { saved.invitation.can_respond = allowed; saved.invitation.unavailable_reason = allowed ? '' : 'This calendar is read-only.'; } },
       failNextSave() { next = 'fail'; }, loseNextReply() { next = 'lost'; }, holdNextSave() { next = 'hold'; },
       releaseSave(fail = false) { if (!release) throw new Error('No calendar save is waiting.'); const done = release; release = undefined; done(fail); },
@@ -232,7 +240,8 @@ export const installCalendarEventFixture = async (page: Page, mode: CalendarEven
         const behavior = next; next = null;
         const interrupted = behavior === 'hold' && await new Promise<boolean>(done => { release = done; });
         if (behavior === 'fail' || interrupted) return { error: { code: 'unavailable', message: 'The response was interrupted.' } };
-        if (request.expected_version !== saved.resource_version || request.expected_incarnation !== saved.incarnation || !saved.invitation?.can_respond) {
+        if (request.expected_version !== saved.resource_version || request.expected_incarnation !== saved.incarnation || !saved.invitation
+          || !(request.send_reply === false ? saved.invitation.can_decline_without_reply === true : saved.invitation.can_respond)) {
           return { error: { code: 'resource_changed', message: 'The invitation changed before responding.' } };
         }
         saved.invitation.response = request.response; saved.resource_version = `v${++version}`;
@@ -276,7 +285,7 @@ declare global { interface Window { __calendarEvent: {
   setDeleteSupported(supported: boolean): void;
   replaceCalendar(): void;
   setReadAvailable(available: boolean): void;
-  removeOnDecline(): void; allowResponses(allowed: boolean): void;
+  removeOnDecline(): void; offerDeclineWithoutReply(): void; offerOnlyDeclineWithoutReply(): void; allowResponses(allowed: boolean): void;
   failNextSave(): void; loseNextReply(): void; holdNextSave(): void; releaseSave(fail?: boolean): void;
   holdNextRead(): void; releaseRead(fail?: boolean): void; readPending(): boolean;
   changeSavedTitle(title: string): void; moveSavedEvent(start: number): void; saved(): CalendarEventSnapshot;

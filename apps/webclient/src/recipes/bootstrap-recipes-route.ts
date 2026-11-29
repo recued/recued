@@ -217,6 +217,7 @@ import {
   RECIPE_RESULT_PANEL_STYLES,
   copyRecipeResultValue,
   RECIPE_RESULT_HOST_ATTR,
+  RECIPE_RESULT_WIDE_TABLE_ATTR,
   createResultActionRegistry,
   exactResultFileReadError,
   openResultPreviewWindow,
@@ -245,9 +246,11 @@ import {
 } from './spreadsheet-import/index.js';
 import {
   captureResultFilterActionFocus,
+  captureResultTableEditCellFocus,
   captureResultTableEditSubmitFocus,
   readResultTableEditCellInput,
   restoreResultFilterActionFocus,
+  restoreResultTableEditCellFocus,
   restoreResultTableEditSubmitFocus,
   syncResultTableEditChrome,
   wireResultTableEditRefPickers,
@@ -385,6 +388,8 @@ export const RECIPES_ROUTE_DETAIL_ATTR = 'data-recued-recipes-detail';
 /** The focus target for list -> detail navigation and detail repaints. */
 export const RECIPES_ROUTE_DETAIL_HEADING_ATTR =
   'data-recued-recipes-detail-heading';
+const RECIPES_ROUTE_SETUP_ATTR = 'data-recued-recipes-setup';
+const RECIPES_ROUTE_SETUP_ID = 'recued-recipe-setup';
 /** The "<- Recipes" back-to-list link on the detail. */
 export const RECIPES_ROUTE_BACK_ATTR = 'data-recued-recipes-back';
 /** The per-card "from pack X" provenance label (delta 3) + the detail's
@@ -1496,11 +1501,27 @@ const RECIPES_ROUTE_STYLES = `
   display: inline-flex;
   align-items: center;
 }
-@media (min-width: 1100px) {
+[${RECIPES_ROUTE_HOST_ATTR}] [${RECIPES_ROUTE_ACTION_ATTR}="jump-to-setup"]:not(:focus) {
+  display: none;
+}
+[${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-support:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (min-width: 1100px) and (hover: hover) and (pointer: fine) {
   [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-workspace {
     grid-template-columns: minmax(0, 1fr) 310px;
     align-items: start;
     gap: 20px;
+  }
+}
+@media ${RECIPES_DESKTOP_MEDIA} and (min-height: 560px) {
+  [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-workspace:has([${RECIPE_RESULT_WIDE_TABLE_ATTR}]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-workspace:has([${RECIPE_RESULT_WIDE_TABLE_ATTR}]) [${RECIPES_ROUTE_ACTION_ATTR}="jump-to-setup"] {
+    display: inline-flex;
+    align-items: center;
   }
 }
 [${RECIPES_ROUTE_HOST_ATTR}] .recipes-detail-header {
@@ -2789,6 +2810,10 @@ const renderRecipeDetail = (
                 ${RECIPES_ROUTE_ACTION_ATTR}="open-run"
                 ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"${missingPackRunAttrs(missingPacks)}>${renderActionLabel('play', 'Run with overrides')}</button>` : ''}
               <button type="button" class="recipes-button"
+                ${RECIPES_ROUTE_ACTION_ATTR}="jump-to-setup"
+                ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}"
+                aria-controls="${RECIPES_ROUTE_SETUP_ID}">Recipe setup</button>
+              <button type="button" class="recipes-button"
                 ${RECIPES_ROUTE_ACTION_ATTR}="open-schedule"
                 ${RECIPES_ROUTE_RECIPE_ID_ATTR}="${e(entry.recipe_id)}">${renderActionLabel('schedule', 'Schedule')}</button>` : ''}
               ${actionKind === 'autorun' && autoRun?.preapproval
@@ -2824,7 +2849,8 @@ const renderRecipeDetail = (
             selectStates,
           )}
         </div>
-        <aside class="recipes-detail-support" aria-label="Recipe setup and information">
+        <aside class="recipes-detail-support" aria-label="Recipe setup and information"
+          id="${RECIPES_ROUTE_SETUP_ID}" ${RECIPES_ROUTE_SETUP_ATTR}="${e(entry.recipe_id)}">
           ${dishes.markup}
           <section class="recipes-detail-section">
             <h2 class="recipes-detail-section-title">Runs &amp; automation</h2>
@@ -2901,6 +2927,14 @@ export const bootstrapRecipesRoute = (
   opts.root.appendChild(routeRoot);
   const scrollRoot = opts.scrollRoot ?? opts.root;
   const desktopMedia = doc.defaultView?.matchMedia?.(RECIPES_DESKTOP_MEDIA);
+  const focusRecipeSetup = (reveal = false): void => {
+    const setup = routeRoot.querySelector?.<HTMLElement>(`[${RECIPES_ROUTE_SETUP_ATTR}]`);
+    if (!setup) return;
+    // An always-focusable aside takes focus on pointer clicks on its buttons in WebKit.
+    setup.setAttribute('tabindex', '-1');
+    setup.addEventListener('blur', () => setup.removeAttribute('tabindex'), { once: true });
+    if (focusListTarget(setup) && reveal) setup.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+  };
   const workspaceList = () => routeRoot.querySelector?.<HTMLElement>(`[${RECIPES_WORKSPACE_LIST_ATTR}]`) ?? null;
   const workspacePreview = () => routeRoot.querySelector?.<HTMLElement>(`[${RECIPES_WORKSPACE_PREVIEW_ATTR}]`) ?? null;
   const listFocusTarget = (recipeId: string, workspace = desktopMedia?.matches === true): HTMLElement | null => {
@@ -3089,6 +3123,7 @@ export const bootstrapRecipesRoute = (
   let recipePreapprovalsShownFor: string | null = null;
   let autoRunErrors = new Map<string, string>();
   let resultPanel: RecipesResultPanelSnapshot | null = null;
+  let paintedResultPanel: RecipesResultPanelSnapshot | null = null;
   // D-display-mode P1/P2 — this device keeps its board current on its own.
   // Per-device because prefs are stored per instance: the owner's laptop and
   // the wall screen hold different values, and the screen keeps its own across
@@ -3264,7 +3299,7 @@ export const bootstrapRecipesRoute = (
       recipePreapprovals = { recipe_id, host, mount: mountCallerPreapprovalPanel({
         host, document: doc, callers, only: { recipe_id },
         heading: 'Runs without asking', headingLevel: 2, headingClassName: 'recipes-detail-section-title',
-        intro: 'Who may run this recipe without asking you, because you answered “Always”. End one and it asks '
+        intro: 'Who or what may run this recipe without asking you, because you answered “Always”. Stop one and it asks '
           + 'again from then on.',
         ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
       }) };
@@ -3303,10 +3338,13 @@ export const bootstrapRecipesRoute = (
     const focusedDetailRecipeId = activeElement?.getAttribute?.(
       RECIPES_ROUTE_DETAIL_HEADING_ATTR,
     ) ?? null;
-    const focusedDefaultRunRecipeId = activeElement?.getAttribute?.(
-      RECIPES_ROUTE_ACTION_ATTR,
-    ) === 'run-defaults'
-      ? activeElement.getAttribute(RECIPES_ROUTE_RECIPE_ID_ATTR)
+    const focusedSetupRecipeId = activeElement?.getAttribute?.(RECIPES_ROUTE_SETUP_ATTR) ?? null;
+    const focusedAction = activeElement?.getAttribute?.(RECIPES_ROUTE_ACTION_ATTR);
+    const focusedSetupShortcutRecipeId = focusedAction === 'jump-to-setup'
+      ? activeElement?.getAttribute(RECIPES_ROUTE_RECIPE_ID_ATTR) ?? null
+      : null;
+    const focusedDefaultRunRecipeId = focusedAction === 'run-defaults'
+      ? activeElement?.getAttribute(RECIPES_ROUTE_RECIPE_ID_ATTR) ?? null
       : null;
     // D-319 — a "Running as" control keeps the focus its own click moved:
     // the same control where it survives the repaint, else its line's menu.
@@ -3402,6 +3440,10 @@ export const bootstrapRecipesRoute = (
     if (selected !== null) {
       const shownPanel = resultPanel?.route_recipe_id === selected.recipe_id
         ? resultPanel : null;
+      // An editor's row address belongs to the result that drew it.
+      const focusedCell = shownPanel !== null && shownPanel === paintedResultPanel
+        && routeRoot.contains?.(activeElement ?? null)
+        ? captureResultTableEditCellFocus(activeElement) : null;
       const renderedEntry = shownPanel === null
         ? null
         : recipes.find((entry) => entry.recipe_id === shownPanel.render_recipe_id) ?? null;
@@ -3448,6 +3490,7 @@ export const bootstrapRecipesRoute = (
         resultSelectStates,
         definitionFor(selected),
       );
+      paintedResultPanel = shownPanel;
       mountFilePreviews();
       resultActions = resultActionRegistry.actions;
       resultFiles = resultActionRegistry.files;
@@ -3480,6 +3523,9 @@ export const bootstrapRecipesRoute = (
       if (restoreResultTableEditSubmitFocus(routeRoot, focusedResultGridSubmitKey)) {
         return;
       }
+      if (restoreResultTableEditCellFocus(routeRoot, focusedCell)) {
+        return;
+      }
       if (restoreResultFilterActionFocus(routeRoot, focusedResultFilterAction)) {
         return;
       }
@@ -3492,6 +3538,16 @@ export const bootstrapRecipesRoute = (
           made[0]!.focus?.({ preventScroll: true });
           return;
         }
+      }
+      if (focusedSetupRecipeId === selected.recipe_id) {
+        focusRecipeSetup();
+        return;
+      }
+      if (focusedSetupShortcutRecipeId === selected.recipe_id) {
+        const shortcut = routeRoot.querySelector?.<HTMLElement>(
+          `[${RECIPES_ROUTE_ACTION_ATTR}="jump-to-setup"]`,
+        );
+        if (shortcut && focusListTarget(shortcut) && doc.activeElement === shortcut) return;
       }
       if (focusedRunningAs !== null && focusedRunningAs.key !== null) {
         const controls = Array.from(routeRoot.querySelectorAll?.(
@@ -3564,7 +3620,7 @@ export const bootstrapRecipesRoute = (
         return;
       }
       const detailFocusRecipeId = pendingDetailFocusRecipeId
-        ?? focusedDetailRecipeId;
+        ?? focusedDetailRecipeId ?? focusedSetupShortcutRecipeId;
       if (
         detailFocusRecipeId !== null
         && detailFocusRecipeId === selected.recipe_id
@@ -3583,6 +3639,7 @@ export const bootstrapRecipesRoute = (
       }
       return;
     }
+    paintedResultPanel = null;
     resultActions = new Map();
     resultFiles = new Map();
     const workspace = desktopMedia?.matches === true;
@@ -4512,6 +4569,7 @@ export const bootstrapRecipesRoute = (
       recipe: entry,
       document: doc,
       initialTab: tab,
+      desktopFieldGrid: true,
       // D-319 — a run, schedule or trigger made here is a dish's.
       ...(automationData.dishes !== null
         ? { dishes: automationData.dishes.filter((dish) => dish.recipe_id === recipe_id) }
@@ -5478,6 +5536,10 @@ export const bootstrapRecipesRoute = (
     }
     if (action === 'open-recipe-list') {
       closeDetail();
+      return;
+    }
+    if (action === 'jump-to-setup') {
+      focusRecipeSetup(true);
       return;
     }
     if (action === 'open-run') {

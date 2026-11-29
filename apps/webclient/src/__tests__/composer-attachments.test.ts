@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import { createComposerAttachments, mediaClassForBrowserFile } from '../chat/composer-attachments.js';
+import { createComposerAttachments, mediaClassForBrowserFile, uploadFailureWords } from '../chat/composer-attachments.js';
 
 // The controller reaches @recued/ui-shared for the engine; rather than mock the
 // module graph, drive it through the seam it already exposes by faking the two
@@ -265,6 +265,25 @@ describe('D-172 P2 — composer attachments', () => {
     } finally {
       restore();
     }
+  });
+
+  it("a refusal from the server reads in the owner's words, not as its code", async () => {
+    const { engines, restore } = await withFakeEngine();
+    try {
+      const a = createComposerAttachments({
+        callers: {} as never, connect: {} as never, onChange: () => {},
+      });
+      a.attach(file('scan.pdf'));
+      // D-403 — the disk has no room for this file above the free space Recued keeps.
+      engines[0].listener?.({ sent: 0, total: 10, error: 'insufficient_disk' });
+      expect(a.rows()[0]).toMatchObject({ phase: 'failed', error: "Not enough room on your server's disk" });
+      expect(a.payload()).toEqual([]);
+    } finally {
+      restore();
+    }
+    expect(uploadFailureWords('size_cap_exceeded')).toBe('Too large to upload');
+    expect(uploadFailureWords('pending_bytes_exceeded')).toBe('Your server is busy. Try again in a moment.');
+    expect(uploadFailureWords('socket closed')).toBe('socket closed');
   });
 
   it('a failed upload is surfaced and never sent', async () => {

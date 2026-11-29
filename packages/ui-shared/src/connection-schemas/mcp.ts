@@ -1,11 +1,4 @@
-/** D-125 P7.2 — schemas for `connection.mcp` enrollment.
- *
- *  One schema per transport (sse / websocket / stdio). The connection.mcp
- *  handler (P4.2) implements `sse` end-to-end; `websocket` and `stdio`
- *  raise `MCP_TRANSPORT_NOT_IMPLEMENTED` until their handlers ship. The
- *  dialog still surfaces the picker so the user can enroll the record
- *  ahead of handler readiness — the rpc accepts subtype freely; only
- *  the call-time dispatch is gated. */
+/** D-125 P7.2 — setup and edit forms for MCP connections. */
 
 import type { ConnectionSchema } from './types.js';
 
@@ -59,7 +52,7 @@ const websocket: ConnectionSchema = {
   kind: 'mcp',
   subtype: 'websocket',
   label: 'MCP — WebSocket',
-  description: 'Over a live web connection. Recued cannot use this yet, but you can set it up now.',
+  description: 'Uses a custom WebSocket transport for MCP.',
   fields: [
     {
       key: 'name',

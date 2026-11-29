@@ -48,6 +48,8 @@ export interface SingleOperationAdmissionDeps {
 
 export const createSingleOperationAdmission = (deps: SingleOperationAdmissionDeps) => (
   slug: string, input: Record<string, unknown>, operationId?: string,
+  /** D-409 — the dispatch is a write an AI step decided, in a run the owner started by hand. */
+  options?: { readonly ai_decided?: boolean; readonly owner_only?: boolean },
 ): AdmissionDecision | null => {
   const manifest = deps.manifest(slug);
   if (!manifest) return null;
@@ -67,6 +69,8 @@ export const createSingleOperationAdmission = (deps: SingleOperationAdmissionDep
     ...(deps.granted_recipe_steps ? { granted_recipe_steps: true } : {}),
     ...(scope !== null ? { scope_path: scope } : {}),
     ...(override !== undefined ? { owner_override: override } : {}),
+    ...(options?.ai_decided === true ? { ai_decided: true } : {}),
+    ...(options?.owner_only === true ? { owner_only: true } : {}),
   });
   if (decision.verdict !== 'deny' && deps.opAdmissionGate?.isFrozenByPause(deps.source)) {
     return Object.freeze({ verdict: 'deny', code: 'server_paused',

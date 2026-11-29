@@ -342,6 +342,38 @@ test('keeps read-only invitations out of RSVP and confirms a provider-removed de
   expect(await page.evaluate(() => window.__calendarEvent.responses.length)).toBe(1);
 });
 
+test('removes an invitation it cannot answer without replying, the only action it offers', async ({ page }) => {
+  await boot(page, 'invitation');
+  // An invitation its calendar can remove without a reply but cannot answer.
+  await page.evaluate(() => window.__calendarEvent.offerOnlyDeclineWithoutReply());
+  await page.getByRole('button', { name: '← Back', exact: true }).click();
+  await page.locator('[data-collection-record]').first().click();
+  const invitation = page.getByRole('region', { name: 'Invitation response' });
+  await expect(invitation).toContainText('Organizer notification could not be verified for this invitation.');
+  for (const name of ['Accept', 'Maybe', 'Decline']) await expect(invitation.getByRole('button', { name, exact: true })).toHaveCount(0);
+  await expect(invitation).toContainText('the organizer is not told');
+  await invitation.getByRole('button', { name: 'Remove without replying', exact: true }).click();
+  await expect(page.locator('.calendar-event')).toContainText('Removed without replying. The organizer was not told.');
+  expect(await page.evaluate(() => window.__calendarEvent.responses))
+    .toEqual([expect.objectContaining({ response: 'declined', send_reply: false })]);
+});
+
+test('removes an Outlook invitation without replying; one that offers no such way shows none', async ({ page }) => {
+  await boot(page, 'invitation');
+  // An invitation that offers no quiet way (a Google organizer's): only the ordinary answers.
+  await expect(page.getByRole('button', { name: 'Remove without replying', exact: true })).toHaveCount(0);
+  await page.evaluate(() => window.__calendarEvent.offerDeclineWithoutReply());
+  await page.getByRole('button', { name: '← Back', exact: true }).click();
+  await page.locator('[data-collection-record]').first().click();
+  const invitation = page.getByRole('region', { name: 'Invitation response' });
+  await expect(invitation).toContainText('the organizer is not told');
+  await invitation.getByRole('button', { name: 'Remove without replying', exact: true }).click();
+  await expect(page.locator('.calendar-event')).toContainText('Removed without replying. The organizer was not told.');
+  await expect(page.getByRole('button', { name: 'Remove without replying', exact: true })).toHaveCount(0);
+  const responses = await page.evaluate(() => window.__calendarEvent.responses);
+  expect(responses).toEqual([expect.objectContaining({ response: 'declined', send_reply: false })]);
+});
+
 test('edits a timed local event on its own clock, saves once, and returns to the updated list', async ({ page }) => {
   await boot(page);
   await expect(page.locator('.calendar-event')).toContainText('1 hour');

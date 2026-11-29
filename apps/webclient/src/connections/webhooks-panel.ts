@@ -36,6 +36,8 @@ import {
   type WebhookDeliveryListResponse,
   type WebhookDeliveryRetentionPruneRequest,
   type WebhookDeliveryRetentionPruneResponse,
+  type WebhookDeliveryKeepRequest,
+  type WebhookDeliveryKeepResponse,
   type WebhookRejectedDeliveryListCursor,
   type WebhookRejectedDeliveryListRequest,
   type WebhookRejectedDeliveryListResponse,
@@ -270,6 +272,10 @@ export type WebhooksTestDeliveryCaller = (
 export type WebhooksRetentionPruneCaller = (
   args: WebhookDeliveryRetentionPruneRequest,
 ) => Promise<WebhookDeliveryRetentionPruneResponse>;
+/** D-201 (2026-11-28) — "Keep this message": keep one delivery past retention, or stop keeping it. */
+export type WebhooksDeliveryKeepCaller = (
+  args: WebhookDeliveryKeepRequest,
+) => Promise<WebhookDeliveryKeepResponse>;
 export type WebhooksDeliveryListCaller = (
   args: WebhookDeliveryListRequest,
 ) => Promise<WebhookDeliveryListResponse>;
@@ -314,6 +320,8 @@ export interface WebhooksPanelOptions {
   runTestDelivery?: WebhooksTestDeliveryCaller;
   runRetire?: WebhooksRetireCaller;
   runRetentionPrune?: WebhooksRetentionPruneCaller;
+  /** D-201 (2026-11-28) — "Keep this message" on a message's own view. Absent: not offered. */
+  runDeliveryKeep?: WebhooksDeliveryKeepCaller;
   runDeliveryList?: WebhooksDeliveryListCaller;
   runDeliveryGet?: WebhooksDeliveryGetCaller;
   runDeliveryEventGet?: WebhooksDeliveryEventGetCaller;
@@ -1230,7 +1238,7 @@ export const mountWebhooksPanel = (
     if (kept !== undefined) return kept.host;
     const host = doc.createElement('details');
     (preapprovalSupport ??= createTriggerPreapprovalSupport((args) => callers.choices(args)))
-      .show(host, { kind: 'webhook', ingress_id: ingress.ingress_id });
+      .show(host, { kind: 'webhook', ingress_id: ingress.ingress_id }, { openWhenOn: true });
     const summary = doc.createElement('summary');
     summary.textContent = 'What it may do without asking';
     host.appendChild(summary);
@@ -1919,6 +1927,32 @@ export const mountWebhooksPanel = (
     });
   };
 
+  /** D-201 (2026-11-28) — keep a message past the time it would be cleared out, or stop keeping it. */
+  const keepDelivery = (ingressId: string, deliveryId: string, keep: boolean): void => {
+    if (!canInspectDeliveries || options.runDeliveryKeep === undefined) return;
+    void inspect(ingressId, async () => {
+      const response = await options.runDeliveryKeep!({ ingress_id: ingressId, delivery_id: deliveryId, keep });
+      const state = deliveryInspectors.get(ingressId);
+      if (disposed || state === undefined) return;
+      if (response.delivery_id !== deliveryId) {
+        throw new Error('This message came back from the wrong delivery');
+      }
+      const marked = <T extends WebhookDeliveryListResponse['deliveries'][number]>(item: T): T => {
+        if (item.delivery_id !== deliveryId) return item;
+        const { kept_at: _was, ...rest } = item;
+        void _was;
+        return (response.kept_at === null ? rest : { ...rest, kept_at: response.kept_at }) as T;
+      };
+      deliveryInspectors.set(ingressId, {
+        ...state,
+        deliveries: state.deliveries.map(marked),
+        detail: state.detail !== null && state.detail.delivery.delivery_id === deliveryId
+          ? { ...state.detail, delivery: marked(state.detail.delivery) }
+          : state.detail,
+      });
+    });
+  };
+
   const loadRejectedDeliveries = (
     ingressId: string,
     cursor?: WebhookRejectedDeliveryListCursor,
@@ -2198,8 +2232,25 @@ export const mountWebhooksPanel = (
       appendRow(deliveryMeta, 'Checked it was recent', delivery.freshness_checked ? 'Yes' : 'No');
       appendRow(deliveryMeta, 'What was sent', delivery.raw_body_retained ? 'Retained' : 'Not kept');
       appendRow(deliveryMeta, 'Fingerprint of what was sent (SHA-256)', delivery.raw_body_sha256);
-      appendRow(deliveryMeta, 'The labels around it can be cleared out', timestamp(delivery.metadata_expires_at));
+      // D-201 (2026-11-28) — a message the owner keeps is not cleared out, whatever its dates say.
+      const kept = delivery.kept_at !== undefined;
+      appendRow(deliveryMeta, 'The labels around it can be cleared out',
+        kept ? 'Not while you keep it' : timestamp(delivery.metadata_expires_at));
+      if (kept) appendRow(deliveryMeta, 'Kept', `Since ${timestamp(delivery.kept_at!)}, until you stop keeping it`);
       inspector.appendChild(deliveryMeta);
+      if (options.runDeliveryKeep !== undefined) {
+        // One action name for both states, so focus stays on it once it turns.
+        const keepButton = button(doc, kept ? 'Stop keeping it' : 'Keep this message', 'delivery-keep');
+        keepButton.title = kept
+          ? 'Lets it be cleared out again once its time has passed'
+          : 'Keeps this message, its events and what was sent until you stop keeping it, past the time they would be cleared out';
+        keepButton.setAttribute('aria-pressed', kept ? 'true' : 'false');
+        keepButton.disabled = busy;
+        keepButton.addEventListener('click', () => {
+          keepDelivery(ingress.ingress_id, delivery.delivery_id, !kept);
+        });
+        inspector.appendChild(keepButton);
+      }
 
       if (state.detail.events.length === 0) {
         const empty = doc.createElement('p');
@@ -2217,7 +2268,8 @@ export const mountWebhooksPanel = (
         appendRow(eventMeta, 'Event at the service', event.provider_event_id ?? 'Not given');
         appendRow(eventMeta, 'What it was about', event.provider_resource_id ?? 'Not given');
         appendRow(eventMeta, 'Occurred', timestamp(event.provider_occurred_at));
-        appendRow(eventMeta, 'What was sent can be cleared out', timestamp(event.payload_expires_at));
+        appendRow(eventMeta, 'What was sent can be cleared out',
+          kept && event.payload_retained ? 'Not while you keep it' : timestamp(event.payload_expires_at));
         eventNode.appendChild(eventMeta);
 
         const loaded = state.payloads.get(event.event_id);
@@ -2267,6 +2319,7 @@ export const mountWebhooksPanel = (
       appendRow(deliveryMeta, 'Assurance', delivery.transport_assurance);
       appendRow(deliveryMeta, 'Events', String(delivery.event_count));
       appendRow(deliveryMeta, 'What was sent', delivery.raw_body_retained ? 'Retained' : 'Not kept');
+      if (delivery.kept_at !== undefined) appendRow(deliveryMeta, 'Kept', 'Until you stop keeping it');
       deliveryNode.appendChild(deliveryMeta);
       const open = button(doc, 'Look at this message', 'delivery-open');
       open.setAttribute(
@@ -3432,7 +3485,7 @@ export const mountWebhooksPanel = (
       notice.setAttribute(WEBHOOKS_PANEL_RETENTION_ATTR, ingress.ingress_id);
       notice.className = 'wh-note';
       const result = retentionNotice.result;
-      notice.textContent = `Cleared out: ${result.payloads_deleted} things that were sent, ${result.outbox_rows_deleted} finished outgoing rows, ${result.events_deleted} events, ${result.deliveries_deleted} messages, and ${result.rejected_summaries_deleted} turned-away summaries. Anything still waiting, being worked on, stuck, or pinned is kept safe.`;
+      notice.textContent = `Cleared out: ${result.payloads_deleted} things that were sent, ${result.outbox_rows_deleted} finished outgoing rows, ${result.events_deleted} events, ${result.deliveries_deleted} messages, and ${result.rejected_summaries_deleted} turned-away summaries. Anything still waiting, being worked on, stuck or pinned, and every message you keep, is kept safe.`;
       card.appendChild(notice);
     }
 

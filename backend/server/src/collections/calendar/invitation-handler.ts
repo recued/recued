@@ -56,23 +56,42 @@ const checkPayload = (ref: CalendarEventRef, calendar_id: string, payload: Provi
     throw new RpcError('upstream_error', 'The calendar returned a different invitation.', 502);
   }
 };
+/** What a fresh read of the invitation in its calendar proved. */
+interface InvitationSupport {
+  /** A response reaches the organizer. */
+  notify: boolean;
+  /** A decline can go without one (`decline_without_reply`). */
+  quiet: boolean;
+}
+const UNPROVEN: InvitationSupport = { notify: false, quiet: false };
+const supportOf = (context: { notification_supported?: boolean; decline_without_reply?: boolean } | undefined): InvitationSupport =>
+  ({ notify: context?.notification_supported === true, quiet: context?.decline_without_reply === true });
+const NOT_NOTIFIABLE = 'Organizer notification could not be verified for this invitation.';
 const invitationView = (
   deps: CalendarDispatcherDeps, ref: CalendarEventRef, collection: CalendarCollection,
-  notificationSupported: boolean,
+  support: InvitationSupport,
   view: CalendarEventSnapshot = getCalendarEvent(deps, ref),
 ): CalendarEventSnapshot => {
   const row = collection.table.get(ref.source_id)!;
   const self = selfOf(collection, { event: row.event, description_bytes: 0 });
   const organizer = row.event.organizer;
   if (!self || !organizer?.email || organizer.email.toLowerCase() === self.email.toLowerCase()) return view;
-  const reason = unavailable(deps, ref, collection)
-    ?? (row.event.status === 'cancelled' ? 'This invitation was cancelled.' : undefined)
-    ?? (!notificationSupported ? 'Organizer notification could not be verified for this invitation.' : undefined)
-    ?? (!view.incarnation ? 'Refresh this calendar before responding.' : undefined);
+  // What stops any change to the invitation, a decline without a reply too.
+  const blocked = unavailable(deps, ref, collection)
+    ?? (row.event.status === 'cancelled' ? 'This invitation was cancelled.' : undefined);
+  const stale = !view.incarnation ? 'Refresh this calendar before responding.' : undefined;
+  const reason = blocked ?? (!support.notify ? NOT_NOTIFIABLE : undefined) ?? stale;
+  // Outlook declines without a reply when asked (`sendResponse: false`) and
+  // still takes the invitation off the calendar. Google does it only for an
+  // invitation from outside Google, its private copy (`decline_without_reply`).
+  // CalDAV has no quiet path.
+  const quiet = blocked === undefined && stale === undefined
+    && (collection.provider.kind === 'graph' ? support.notify : collection.provider.kind === 'gcal' && support.quiet);
   return { ...view, invitation: {
     organizer, attendee_email: self.email, response: self.response_status,
     scope: row.event.recurring_event_id ? 'occurrence' : row.event.recurrence_rule ? 'series' : 'event',
     can_respond: reason === undefined, ...(reason ? { unavailable_reason: reason } : {}),
+    ...(quiet ? { can_decline_without_reply: true as const } : {}),
   } };
 };
 
@@ -90,7 +109,7 @@ export const getOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, ref: C
   // D-188 — the emergency stop: nothing reaches the calendar. The owner still sees the event as
   // last synced, read-only, the shape a calendar that cannot be reached already gives.
   if (deps.isPaused?.() === true) {
-    const view = invitationView(deps, ref, collection, false, { ...before, editable: false, editable_fields: [],
+    const view = invitationView(deps, ref, collection, UNPROVEN, { ...before, editable: false, editable_fields: [],
       read_only_reason: CALENDAR_EVENT_PAUSED.edit, refresh_error: CALENDAR_EVENT_PAUSED.refresh });
     return view.invitation
       ? { ...view, invitation: { ...view.invitation, can_respond: false, unavailable_reason: CALENDAR_EVENT_PAUSED.respond } }
@@ -98,9 +117,9 @@ export const getOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, ref: C
   }
   if (collection.provider.readEventForEdit) {
     const result = await readCalendarEventForEdit(deps, ref);
-    return invitationView(deps, ref, collection, result.context?.notification_supported === true, result.view);
+    return invitationView(deps, ref, collection, supportOf(result.context), result.view);
   }
-  if (unavailable(deps, ref, collection)) return invitationView(deps, ref, collection, false);
+  if (unavailable(deps, ref, collection)) return invitationView(deps, ref, collection, UNPROVEN);
   let context: Awaited<ReturnType<NonNullable<typeof collection.provider.readInvitation>>>;
   try {
     context = await callCalendarAdapter(ref.slug, 'read-invitation', () =>
@@ -111,13 +130,13 @@ export const getOwnerCalendarEvent = async (deps: CalendarDispatcherDeps, ref: C
     const message = error instanceof RpcError && error.code === 'not_found'
       ? 'This event is unavailable in its connected calendar. Showing the last synced details.'
       : 'The calendar could not be refreshed. Showing the last synced details.';
-    return { ...invitationView(deps, ref, collection, false), refresh_error: message };
+    return { ...invitationView(deps, ref, collection, UNPROVEN), refresh_error: message };
   }
   checkBinding(deps, ref, collection, before.incarnation, before.resource_version);
   checkPayload(ref, before.event.calendar_id, context.payload);
   await mirror(deps, ref, collection, context.payload, before.incarnation, before.resource_version);
   checkBinding(deps, ref, collection, before.incarnation);
-  return { ...invitationView(deps, ref, collection, context.notification_supported), provider_verified: true };
+  return { ...invitationView(deps, ref, collection, supportOf(context)), provider_verified: true };
 };
 
 export const respondToCalendarEvent = async (
@@ -127,6 +146,9 @@ export const respondToCalendarEvent = async (
     || typeof input.expected_version !== 'string' || !input.expected_version
     || typeof input.expected_incarnation !== 'string' || !input.expected_incarnation) {
     throw new RpcError('invalid_args', 'An invitation response and its current version are required.', 400);
+  }
+  if (input.send_reply !== undefined && (input.send_reply !== false || input.response !== 'declined')) {
+    throw new RpcError('invalid_args', 'Only a decline can be sent without a reply.', 400);
   }
   const before = getCalendarEvent(deps, input);
   const collection = deps.getCollection(input.slug)!;
@@ -145,10 +167,17 @@ export const respondToCalendarEvent = async (
     checkPayload(input, before.event.calendar_id, context.payload);
     await mirror(deps, input, collection, context.payload, input.expected_incarnation, input.expected_version);
     const editContext = 'editable_fields' in context ? context : undefined;
-    const view = invitationView(deps, input, collection, context.notification_supported === true,
+    const view = invitationView(deps, input, collection, supportOf(context),
       editContext ? calendarEventEditView(deps, input, collection, editContext) : undefined);
     const invitation = view.invitation;
-    if (!invitation?.can_respond) throw new RpcError('forbidden', invitation?.unavailable_reason ?? 'The connected account is not an invited attendee.', 403);
+    if (!invitation) throw new RpcError('forbidden', 'The connected account is not an invited attendee.', 403);
+    // A decline without a reply needs no word to reach the organizer, so only
+    // what stops every change refuses it.
+    if (input.send_reply === false ? invitation.can_decline_without_reply !== true : !invitation.can_respond) {
+      throw new RpcError('forbidden', input.send_reply === false && (invitation.can_respond || invitation.unavailable_reason === NOT_NOTIFIABLE)
+        ? 'This invitation cannot be declined without telling the organizer. Decline it, or remove it in its calendar.'
+        : invitation.unavailable_reason ?? 'This invitation cannot be answered from Recued.', 403);
+    }
     // A lost reply followed by another request must not send the same RSVP twice.
     if (invitation.response === input.response) return { removed: false, snapshot: { ...view, provider_verified: true } };
     if (view.resource_version !== input.expected_version) changed();
@@ -161,6 +190,7 @@ export const respondToCalendarEvent = async (
     const result = await callCalendarAdapter(input.slug, 'calendar-rsvp', () => collection.provider.rsvpEvent({
       calendar_id: view.event.calendar_id, source_id: input.source_id, response: input.response,
       self_email: invitation.attendee_email, before_send: beforeSend,
+      ...(input.send_reply === false ? { send_reply: false as const } : {}),
       ...(context.payload.etag ? { expected_etag: context.payload.etag } : {}),
     }));
     checkBinding(deps, input, collection, input.expected_incarnation);
@@ -172,7 +202,7 @@ export const respondToCalendarEvent = async (
     checkPayload(input, view.event.calendar_id, result);
     await mirror(deps, input, collection, result, input.expected_incarnation, view.resource_version);
     checkBinding(deps, input, collection, input.expected_incarnation);
-    const saved = invitationView(deps, input, collection, context.notification_supported === true,
+    const saved = invitationView(deps, input, collection, supportOf(context),
       editContext ? calendarEventEditView(deps, input, collection, { ...editContext, payload: result }) : undefined);
     if (saved.invitation?.response !== input.response) throw new RpcError('upstream_error', 'The calendar has not confirmed your response. Check its status before sending again.', 502);
     return { removed: false, snapshot: { ...saved, provider_verified: true } };

@@ -93,6 +93,10 @@ export interface CollectionRetention {
    *  execution. Throws when the underlying table rejects a delete;
    *  callers that want the no-throw variant use `runSafe`. */
   run(): Promise<CollectionPruneResult>;
+  /** D-403 slice 4 — prune the rows from before `cutoff`, the owner's choice rather than the
+   *  configured age, through the same steps (`beforePrune`, the table, `onPruned`, the activity).
+   *  Shares the in-flight guard with `run`. */
+  runBefore(cutoff: number): Promise<CollectionPruneResult>;
   /** Cron-ready wrapper — never throws. Logs the error via a
    *  `collection_retention_prune` activity with a `detail=error:…`
    *  string so the user sees the failure in the audit log. Returns
@@ -128,8 +132,10 @@ export const createCollectionRetention = (
         skipped_reason: 'retention_disabled',
       };
     }
+    return pruneAt(started - retentionDays * MS_PER_DAY, started);
+  };
 
-    const cutoff = started - retentionDays * MS_PER_DAY;
+  const pruneAt = async (cutoff: number, started: number): Promise<CollectionPruneResult> => {
     if (deps.beforePrune) await deps.beforePrune(cutoff);
     const { pruned_count, bytes_freed, blob_hashes_freed, record_ids } =
       deps.table.pruneOlderThan(cutoff);
@@ -165,6 +171,17 @@ export const createCollectionRetention = (
     async run() {
       if (inflight) return inflight;
       inflight = runOnce().finally(() => {
+        inflight = null;
+      });
+      return inflight;
+    },
+
+    async runBefore(cutoff) {
+      if (!Number.isSafeInteger(cutoff) || cutoff <= 0) throw new RangeError('runBefore: cutoff must be an epoch ms');
+      // One prune at a time: a retention pass in flight finishes first.
+      while (inflight) await inflight.catch(() => undefined);
+      const started = nowOf();
+      inflight = pruneAt(cutoff, started).finally(() => {
         inflight = null;
       });
       return inflight;

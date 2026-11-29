@@ -47,16 +47,17 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
     return field;
   };
   const units = [['days', 'days'], ['weeks', 'weeks'], ['months', 'months']] as const;
+  host.dataset.yoursRuleEditor = '';
   if (scheduleRule) node('p', host, 'This proposal changes reminder times only. Edit the rule on the asset to change its deadline or behavior.');
-  const title = input(host, 'Title', 'title', own?.title ?? (options.initialField ? `Check ${options.initialField.field.replaceAll('_', ' ')}` : 'Renew or service')); title.required = true; title.maxLength = 500;
+  const trigger = node('div', host); trigger.className = 'yours-rule-trigger';
+  const title = input(trigger, 'Title', 'title', own?.title ?? (options.initialField ? `Check ${options.initialField.field.replaceAll('_', ' ')}` : 'Renew or service')); title.required = true; title.maxLength = 500;
   const when = own?.when;
-  const kind = select(host, 'When', 'kind', [['expiry', 'On an asset date'], ['interval', 'An interval after last done'],
+  const kind = select(trigger, 'When', 'kind', [['expiry', 'On an asset date'], ['interval', 'An interval after last done'],
     ['objective', 'A reading approaches a target'], ['condition', 'A condition is active']], when?.kind
       ?? (options.initialField ? options.initialField.group === 'readings' ? 'objective' : options.initialField.group === 'observations' ? 'condition' : 'expiry'
         : Object.keys(asset.dates).length ? 'expiry' : Object.keys(asset.readings).length ? 'objective' : Object.keys(asset.observations).length ? 'condition' : 'expiry'));
-  const fact = select(host, 'Asset date', 'field', [], ''); fact.required = true;
-  const hint = node('p', host); hint.className = 'yours-muted'; hint.dataset.yoursRuleFactHint = '';
-  const preview = node('p', host); preview.className = 'yours-rule-preview'; preview.dataset.yoursRulePreview = ''; preview.setAttribute('role', 'status');
+  const fact = select(trigger, 'Asset date', 'field', [], ''); fact.required = true;
+  const hint = node('p', trigger); hint.className = 'yours-muted'; hint.dataset.yoursRuleFactHint = '';
   const factLabel = fact.parentElement!;
   const savedFields = new Map<string, string>();
   const category = (kind: string) => kind === 'objective' ? 'readings' : kind === 'condition' ? 'observations' : 'dates';
@@ -67,27 +68,44 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
   const group = (parent: HTMLElement, title: string, ...kinds: string[]) => {
     const root = node('fieldset', parent); node('legend', root, title); groups.push({ node: root, kinds }); return root;
   };
-  const interval = group(host, 'Service interval', 'interval');
+  const interval = group(trigger, 'Service interval', 'interval'); interval.className = 'yours-rule-amounts';
   const every = amount(interval, 'Interval amount', 'every', when?.kind === 'interval' ? String(when.every.amount) : '12', 1);
   const everyUnit = select(interval, 'Interval unit', 'unit', units, when?.kind === 'interval' ? when.every.unit : 'months');
-  const objective = group(host, 'Reading target', 'objective');
+  const objective = group(trigger, 'Reading target', 'objective'); objective.className = 'yours-rule-amounts';
   const target = input(objective, 'Target', 'target', when?.kind === 'objective' ? String(when.target) : '', 'number'); target.step = 'any'; target.required = true;
   const readingUnit = input(objective, 'Reading unit', 'reading-unit', when?.kind === 'objective' ? when.unit : ''); readingUnit.required = true; readingUnit.maxLength = 80;
   const unitDrafts = new Map<string, string>(); let readingKey: string | undefined;
   if (when?.kind === 'objective') unitDrafts.set(when.field, when.unit);
   const direction = select(objective, 'Direction', 'direction', [['rising', 'Rising toward the target'], ['falling', 'Falling toward the target']], when?.kind === 'objective' ? when.direction : 'rising');
   const mode = select(objective, 'After completion', 'mode', [['usage', 'Wait for the next service'], ['condition', 'Wait for the reading to recover']], when?.kind === 'objective' ? when.mode : 'usage');
-  const condition = group(host, 'Condition evidence', 'condition');
+  const condition = group(trigger, 'Condition evidence', 'condition');
   const certainty = select(condition, 'Observation certainty', 'certainty', [['confirmed', 'Confirmed'], ['conditional', 'Confirmed or conditional']], when?.kind === 'condition' ? when.certainty : 'confirmed');
-  const before = input(host, 'Remind before (for example 6 months, 1 week)', 'before', own ? own.schedule.before.map(ruleOffsetWords).join(', ') : '1 month');
-  const onDay = check(host, 'On the day', 'on-day', own?.schedule.on_day ?? true);
-  const consequence = select(host, 'Consequence', 'consequence', [['routine', 'Routine'], ['floor', 'Safety, legal or travel']], own?.consequence ?? 'routine');
-  const expiry = select(host, 'Expiry', 'expiry', [['strict_expire', 'Lapse on the due day'], ['escalate_overdue', 'Keep overdue'], ['indefinite', 'No expiry']], own?.expiry_policy ?? 'strict_expire');
+  const outcome = node('div', host); outcome.className = 'yours-rule-outcome';
+  const preview = node('p', outcome); preview.className = 'yours-rule-preview'; preview.dataset.yoursRulePreview = ''; preview.setAttribute('role', 'status');
+  const effects = node('div', outcome); effects.className = 'yours-rule-effects';
+  const view = doc.defaultView;
+  const scrollHost = host.closest<HTMLElement>('[data-recued-webclient-content]');
+  if (view && scrollHost && host.hasAttribute('data-yours-asset-rule-editor')) {
+    effects.addEventListener('focusin', event => {
+      const control = event.target;
+      if (!(control instanceof view.HTMLElement)) return;
+      // Let native focus scrolling settle before measuring the pinned preview.
+      view.requestAnimationFrame(() => {
+        if (doc.activeElement !== control || view.getComputedStyle(preview).position !== 'sticky') return;
+        const overlap = preview.getBoundingClientRect().bottom + 8 - control.getBoundingClientRect().top;
+        if (overlap > 0) scrollHost.scrollTop -= overlap;
+      });
+    });
+  }
+  const before = input(effects, 'Remind before (for example 6 months, 1 week)', 'before', own ? own.schedule.before.map(ruleOffsetWords).join(', ') : '1 month');
+  const onDay = check(effects, 'On the day', 'on-day', own?.schedule.on_day ?? true);
+  const consequence = select(effects, 'Consequence', 'consequence', [['routine', 'Routine'], ['floor', 'Safety, legal or travel']], own?.consequence ?? 'routine');
+  const expiry = select(effects, 'Expiry', 'expiry', [['strict_expire', 'Lapse on the due day'], ['escalate_overdue', 'Keep overdue'], ['indefinite', 'No expiry']], own?.expiry_policy ?? 'strict_expire');
   // D-340 §4 — "Show while it holds": a condition shown while it holds, never under Due and
   // never a reminder, so it only fits a condition rule and never notifies.
-  const reaction = select(host, 'Creates', 'reaction', [['action', 'An action to complete'], ['notice', 'A notice with nothing to complete'],
+  const reaction = select(effects, 'Creates', 'reaction', [['action', 'An action to complete'], ['notice', 'A notice with nothing to complete'],
     ['state', 'Show while it holds'], ['', 'Nothing under Due']], own?.reaction.state ? 'state' : own?.reaction.occurrence ?? (own ? '' : 'action'));
-  const notify = check(host, 'Notify', 'notify', own?.reaction.notify ?? true);
+  const notify = check(effects, 'Notify', 'notify', own?.reaction.notify ?? true);
   const stateOption = [...reaction.options].find(option => option.value === 'state')!;
   const updateState = () => {
     stateOption.disabled = kind.value !== 'condition';
@@ -96,7 +114,7 @@ export const mountAssetRuleEditor = (host: HTMLFormElement, asset: Asset, own: A
     // A state never reminds, so its reminder times don't apply.
     notify.disabled = before.disabled = onDay.disabled = reaction.value === 'state';
   };
-  const more = node('details', host); more.dataset.yoursRuleMore = ''; node('summary', more, 'More rule options');
+  const more = node('details', effects); more.dataset.yoursRuleMore = ''; node('summary', more, 'More rule options');
   const date = group(more, 'Earlier deadline', 'expiry');
   const offset = amount(date, 'Date offset before its field (blank for the field date)', 'date-offset', when?.kind === 'expiry' && when.offset ? String(when.offset.amount) : '', 0, true);
   const offsetUnit = select(date, 'Date offset unit', 'date-offset-unit', units, when?.kind === 'expiry' ? when.offset?.unit ?? 'days' : 'days');

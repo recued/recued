@@ -67,12 +67,14 @@ import {
   type MailDraft, type MailDraftContent, type ServerRpcRegistry, type PreparePreapproval,
   type MailComposeAttachment,
   type MailComposeState,
+  type MailMessageSnapshot,
+  type MailReplyOriginalRequest,
   type MailReplyContext,
   type MailForwardContext,
   type MailComposeAiAction,
   type MailSenderSourceOption,
 } from '@recued/contracts';
-import { renderMailComposeDialog, stampZone } from '@recued/ui-shared';
+import { mailComposeDraftLabel, renderMailComposeDialog, stampZone } from '@recued/ui-shared';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { mailRecoveryStatusText, parseMailRecovery, type MailRecoveryEntry, type MailRecoveryStore } from './compose-recovery.js';
 import { contactContextHref, readSelectedContactContext, type SelectedContactContext } from '../contacts/contact-context.js';
@@ -174,13 +176,16 @@ export interface MailComposeDeps {
   drafts?: MailDraftCallers;
   /** Same-tab, paired-server-scoped unfinished forms. Never a send queue. */
   recovery?: MailRecoveryStore;
+  /** D-408 — hand this saved reply to its email's thread Chat. Absent: the composer offers no such action. */
+  askChatAboutDraft?: (args: { email: { slug: string; record_id: string }; draft_id: string; revision: number; body: string }) => Promise<void>;
 }
 
 export type MailDraftCallers = {
   [K in 'create' | 'get' | 'list' | 'update' | 'delete']: (
     args: ServerRpcRegistry[`mail.drafts.${K}`]['request']
   ) => Promise<ServerRpcRegistry[`mail.drafts.${K}`]['response']>;
-} & { prepare(request: PreparePreapproval): Promise<import('@recued/contracts').PreapprovalResult>;
+} & { readReplyOriginal?(request: MailReplyOriginalRequest): Promise<MailMessageSnapshot>;
+  prepare(request: PreparePreapproval): Promise<import('@recued/contracts').PreapprovalResult>;
   openReview(proposalId: string): void; changed?(): void };
 
 /** What a dispatch actually achieved. See the header — `held` is the normal
@@ -194,7 +199,8 @@ export interface MailComposeMount {
   openReply(context: MailReplyContext, recipients?: 'sender' | 'all'): boolean;
   /** Quote the complete original in a new conversation with no recipients. */
   openForward(context: MailForwardContext): boolean;
-  openSaved(draftId: string, isCurrent?: () => boolean): Promise<boolean>;
+  openSaved(draftId: string, isCurrent?: () => boolean, matches?: (draft: MailDraft) => boolean,
+    review?: { original: MailMessageSnapshot; newerMessage: boolean }): Promise<boolean>;
   restoreRecovery(id: string, isCurrent?: () => boolean, expected?: MailRecoveryEntry): Promise<boolean>;
   /** Current state — exposed for the route's own empty-state decisions. */
   state(): MailComposeState;
@@ -452,6 +458,7 @@ export const mountMailCompose = (
   let brief = '';
   let selectedMailContact: SelectedContactContext | null = null;
   let replyContext: MailReplyContext | null = null;
+  let savedOriginal: MailMessageSnapshot | 'loading' | null = null;
   let messageSender: { id: string; email: string } | null = null;
   let discardConfirm = false;
   let copyRecipientsOpen = false;
@@ -489,6 +496,7 @@ export const mountMailCompose = (
   let recoveredFollowUpId: string | undefined;
   const valuesSignature = (values: MailComposeValues): string => JSON.stringify([values, followUp]);
   let draftStatus = '';
+  let newerReplyNotice = false;
   let scheduleVisible = false;
   let scheduleTime = '';
   let scheduledNoReplyAvailable = false, scheduleOnlyIfNoReply = false;
@@ -562,6 +570,7 @@ export const mountMailCompose = (
     messageSender = null;
     outcome = null;
     saved = null; savedValues = ''; savedBrief = ''; draftStatus = ''; scheduleVisible = false; scheduleTime = ''; mailboxStatus = '';
+    newerReplyNotice = false;
     scheduleOnlyIfNoReply = false;
     pendingSave = null; pendingSchedule = null; followUp = null; followUpShown = false; pendingFollowUp = null; recoveredFollowUpId = undefined;
     taskContext = null; taskContextLoading = false; taskContextError = '';
@@ -589,6 +598,26 @@ export const mountMailCompose = (
     return true;
   };
 
+  const activeReplyContext = (): MailReplyContext | null => {
+    const original = savedOriginal;
+    if (!original || original === 'loading') return replyContext;
+    const restored = original.reply;
+    const sender = sources.find(source => source.id === original.slug);
+    return sender?.send_capable && restored?.mailbox_address?.trim().toLowerCase() === sender.account_email.trim().toLowerCase()
+      ? restored : null;
+  };
+
+  const replyDraftUnavailable = (): string | null => {
+    if (savedOriginal === 'loading') return 'Checking the original email…';
+    const context = activeReplyContext();
+    if (composeDialog(state)?.values.in_reply_to && !context) {
+      return savedOriginal?.reply_unavailable_reason ?? 'The original email is unavailable for AI drafting. You can keep editing your reply.';
+    }
+    return context?.original_message.body_truncated
+      ? 'This email exceeds the AI reply context limit. Write your reply manually, then use the rewrite controls.'
+      : null;
+  };
+
   /** Preserve the owner's focused control and textarea selection when an
    * asynchronous AI or draft operation repaints the shared dialog. */
   const render = (): void => {
@@ -606,10 +635,16 @@ export const mountMailCompose = (
     const active = host.ownerDocument.activeElement;
     const ownerWindow = host.ownerDocument.defaultView;
     const scrollTop = host.querySelector('.mail-compose-body')?.scrollTop ?? 0;
+    const optionsOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-more]')?.open ?? followUp !== null;
+    const assistOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-ai]')?.open ?? false;
+    const refineOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-refine]')?.open ?? false;
+    const originalOpen = host.querySelector<HTMLDetailsElement>('[data-mail-compose-original]')?.open ?? false;
+    const originalMessage = savedOriginal === 'loading' ? undefined : savedOriginal ?? replyContext?.original_message;
     const revealError = dialog.submit_error !== null
       && dialog.submit_error !== host.querySelector('.mail-compose-submit-error')?.textContent;
     const focusAttributes = ['data-mail-compose-ai-brief', 'data-form-field', 'data-form-array-item',
-      'data-mail-draft-time', 'data-mail-follow-up-control', 'data-mail-schedule-condition', 'data-action'];
+      'data-mail-draft-time', 'data-mail-follow-up-control', 'data-mail-schedule-condition',
+      'data-mail-compose-disclosure', 'data-action'];
     const hadFocus = ownerWindow !== null && active instanceof ownerWindow.HTMLElement && host.contains(active);
     const focusAttribute = hadFocus
       ? focusAttributes.find(attribute => active.hasAttribute(attribute)) : undefined;
@@ -631,17 +666,25 @@ export const mountMailCompose = (
         error: assistState.error,
         canUndo: assistState.undo !== null,
         brief,
+        refineOpen,
+        open: assistOpen,
         ...(selectedMailContact ? { context: { label: selectedMailContact.name, href: contactContextHref(selectedMailContact) } } : {}),
-        draftUnavailableReason: dialog.values.in_reply_to && !replyContext
-          ? 'Open the original email to draft an AI reply. You can still rewrite this saved message.'
-          : replyContext?.original_message.body_truncated
-            ? 'This email exceeds the AI reply context limit. Write your reply manually, then use the rewrite controls.'
-            : null,
+        draftUnavailableReason: replyDraftUnavailable(),
+        ...(askChatAvailable() ? { askChat: true, askChatBusy } : {}),
       },
       discardConfirm,
       discardError: keepLaterError,
       copyRecipientsOpen,
-      ...(replyContext ? { replySubject: replyContext.original_message.subject } : {}),
+      optionsOpen,
+      newerReplyNotice,
+      ...(dialog.values.in_reply_to ? { originalEmail: {
+        open: originalOpen,
+        message: originalMessage,
+        ...(!originalMessage ? {
+          status: savedOriginal === 'loading' ? 'Loading the original email…' : 'The original email could not be loaded.',
+          canRetry: savedOriginal !== 'loading' && Boolean(deps.drafts?.readReplyOriginal) && !recoveryLocked,
+        } : {}),
+      } } : {}),
       attachmentBusy,
       ...(deps.recovery ? { recovery: { message: recoveryMessage(), locked: recoveryLocked !== null,
         approvalsHref: serializeShellRoute('approvals'), historyHref: serializeShellRoute('logs', 'recipe', SEND_COMPOSED_MAIL_RECIPE_ID) } } : {}),
@@ -743,6 +786,34 @@ export const mountMailCompose = (
     });
   };
 
+  const loadReplyOriginal = async (): Promise<void> => {
+    const dialog = composeDialog(state);
+    const read = deps.drafts?.readReplyOriginal;
+    const id = dialog?.values.in_reply_to;
+    if (!dialog || !id || !read || savedOriginal === 'loading' || recoveryLocked) return;
+    const slug = dialog.values.sender_source;
+    const generation = draftGeneration;
+    savedOriginal = 'loading';
+    render();
+    let original: MailMessageSnapshot | null = null;
+    try {
+      const snapshot = await read({ slug, rfc_message_id: id });
+      const reply = snapshot.reply;
+      const mailbox = sources.find(source => source.id === slug);
+      const bareId = id.trim().replace(/^<|>$/g, '');
+      if (snapshot.slug === slug && (!reply || (
+        reply.original_source_id === slug && reply.original_message.id === `<${bareId}>`
+        && (!mailbox || reply.mailbox_address?.trim().toLowerCase() === mailbox.account_email.trim().toLowerCase())
+      ))) original = snapshot;
+    } catch { /* The draft can still be edited if its source is unavailable. */ }
+    // Once a draft is open, its composer owns the read across draft-list refreshes.
+    const current = composeDialog(state)?.values;
+    if (destroyed || generation !== draftGeneration || current?.sender_source !== slug || current.in_reply_to !== id) return;
+    syncFromDom();
+    savedOriginal = original;
+    render();
+  };
+
   const draftContent = (): MailDraftContent | null => {
     const dialog = composeDialog(state); if (!dialog) return null;
     const result = mailDraftContentFromCompose(withoutBlankRecipients(dialog.values), {
@@ -808,6 +879,33 @@ export const mountMailCompose = (
     }
   };
 
+  /** D-408 — a reply whose original email is read can go to that email's thread Chat. */
+  let askChatBusy = false;
+  const askChatAvailable = (): boolean => {
+    const original = savedOriginal;
+    return !!deps.askChatAboutDraft && !!deps.drafts && !!composeDialog(state)?.values.in_reply_to
+      && original !== null && original !== 'loading';
+  };
+  const askChatAboutDraft = async (): Promise<void> => {
+    const original = savedOriginal;
+    if (!askChatAvailable() || askChatBusy || original === null || original === 'loading') return;
+    askChatBusy = true; render();
+    try {
+      // Save first, so the Chat revises exactly what is on screen.
+      await saveDraft(false);
+      const dialog = composeDialog(state);
+      let content: MailDraftContent | null = null;
+      try { content = draftContent(); } catch { content = null; }
+      if (destroyed || !dialog || !saved || !content || JSON.stringify(saved.content) !== JSON.stringify(content)) return;
+      await deps.askChatAboutDraft!({ email: { slug: original.slug, record_id: original.record_id },
+        draft_id: saved.draft_id, revision: saved.revision, body: saved.content.body });
+    } catch (error) {
+      if (!destroyed) assistState = { ...assistState, error: humanizeRpcError(error) };
+    } finally {
+      askChatBusy = false;
+      if (!destroyed) render();
+    }
+  };
   const saveDraft = async (schedule: boolean): Promise<void> => {
     syncFromDom(); const dialog = composeDialog(state);
     if (!deps.drafts || !dialog || dialog.submitting || attachmentBusy || assistState.busyAction) return;
@@ -1073,6 +1171,7 @@ export const mountMailCompose = (
 
   const resetAssist = (): void => {
     selectedMailContact = null;
+    savedOriginal = null;
     assistGeneration += 1;
     assistState = { busyAction: null, error: null, undo: null };
   };
@@ -1140,9 +1239,7 @@ export const mountMailCompose = (
     const draftError = !brief.trim() ? 'Describe what you want the email to say.'
       : instructions.length > MAIL_DRAFT_BRIEF_MAX ? 'Shorten your instructions before drafting.'
       : dialog.values.body.length > MAIL_DRAFT_SOURCE_MAX ? 'Shorten the current message before drafting.'
-      : dialog.values.in_reply_to && !replyContext ? 'Open the original email to draft an AI reply.'
-      : replyContext?.original_message.body_truncated ? 'The original email is too long for AI drafting. Write a reply manually.'
-      : null;
+      : replyDraftUnavailable();
     if ((drafting && draftError) || (!drafting && dialog.values.body.trim().length === 0)) {
       assistState = {
         busyAction: null,
@@ -1184,7 +1281,7 @@ export const mountMailCompose = (
           sender_email: source?.account_email ?? '',
           };
           return action === 'compose' || action === 'draft-reply'
-            ? composeDraftRecipeConfig({ ...input, brief: instructions, reply: replyContext })
+            ? composeDraftRecipeConfig({ ...input, brief: instructions, reply: activeReplyContext() })
             : composeRewriteRecipeConfig(input, action);
         })(),
       });
@@ -1341,6 +1438,8 @@ export const mountMailCompose = (
     if (action === 'back-from-mail-schedule') {
       scheduleVisible = false;
       setState(setComposeSubmitErrorTransition(state, null));
+      const options = host.querySelector<HTMLDetailsElement>('[data-mail-compose-more]');
+      if (options) options.open = true;
       host.querySelector<HTMLElement>('[data-action="schedule-mail-draft"]')?.focus();
       return;
     }
@@ -1364,7 +1463,16 @@ export const mountMailCompose = (
       return;
     }
     if (action === 'mail-compose-ai-draft') {
-      void runAssist(replyContext ? 'draft-reply' : 'compose');
+      void runAssist(composeDialog(state)?.values.in_reply_to ? 'draft-reply' : 'compose');
+      return;
+    }
+    if (action === 'mail-compose-ai-chat') {
+      void askChatAboutDraft();
+      return;
+    }
+    if (action === 'retry-mail-reply-original') {
+      host.querySelector<HTMLElement>('[data-mail-compose-disclosure="original-email"]')?.focus();
+      void loadReplyOriginal();
       return;
     }
     const rewriteAction = MAIL_COMPOSE_REWRITE_ACTIONS.find(
@@ -1415,9 +1523,17 @@ export const mountMailCompose = (
   host.addEventListener('click', onClick);
   host.addEventListener('change', onChange);
   const onInput = (event: Event): void => {
+    if (recoveryLocked || destroyed) return;
+    if (event.target instanceof HTMLTextAreaElement && event.target.getAttribute('data-form-field') === 'body') {
+      const hasBody = event.target.value.trim().length > 0;
+      const refine = host.querySelector<HTMLDetailsElement>('[data-mail-compose-refine]');
+      if (refine) refine.hidden = !hasBody;
+      const draft = host.querySelector<HTMLButtonElement>('[data-action="mail-compose-ai-draft"]:not([aria-busy="true"])');
+      if (draft) draft.textContent = mailComposeDraftLabel(hasBody);
+    }
     const recipientEdit = followUp && waitingForAvailable && event.target instanceof HTMLInputElement
       && ['to', 'cc'].includes(event.target.getAttribute('data-form-array-item') ?? '');
-    if (recoveryLocked || destroyed || !deps.recovery && !selectedMailContact && !recipientEdit) return;
+    if (!deps.recovery && !selectedMailContact && !recipientEdit) return;
     syncFromDom();
     if (recipientEdit) render();
     if (deps.recovery) { clearTimeout(recoveryTimer); recoveryTimer = setTimeout(checkpoint, 180); }
@@ -1449,10 +1565,12 @@ export const mountMailCompose = (
     else if (!event.shiftKey && (active === last || outsideControl)) { event.preventDefault(); first?.focus(); }
   };
   host.addEventListener('keydown', onKeyDown);
-  const focusCompose = (preferBody = false): void => {
+  const focusCompose = (preferBody?: boolean): void => {
+    const assist = host.querySelector<HTMLDetailsElement>('[data-mail-compose-ai]');
+    if (preferBody === false && assist) assist.open = true;
     const body = host.querySelector<HTMLElement>('[data-form-field="body"]:not(:disabled)');
-    const instructions = host.querySelector<HTMLElement>('[data-mail-compose-ai-brief]:not(:disabled)');
-    const target = (preferBody ? body ?? instructions : instructions ?? body)
+    const instructions = assist?.open ? assist.querySelector<HTMLElement>('[data-mail-compose-ai-brief]:not(:disabled)') : null;
+    const target = ((preferBody ?? !assist?.open) ? body ?? instructions : instructions ?? body)
       ?? host.querySelector<HTMLElement>('[data-action="close-mail-compose"]:not(:disabled)');
     target?.focus();
   };
@@ -1530,8 +1648,7 @@ export const mountMailCompose = (
           ...(options?.to ? { to: options.to } : {}),
         }),
       );
-      focusCompose();
-      if (options?.focusAi) host.querySelector<HTMLTextAreaElement>('[data-mail-compose-ai-brief]')?.focus();
+      focusCompose(!options?.focusAi && !brief.trim());
       return true;
     },
     openReply(context, recipients = 'sender') {
@@ -1559,7 +1676,7 @@ export const mountMailCompose = (
       copyRecipientsOpen = recipients === 'all' && next.dialog.values.cc.length > 0;
       opener = host.ownerDocument.activeElement as HTMLElement | null;
       setState(next);
-      focusCompose();
+      focusCompose(true);
       return true;
     },
     openForward(context) {
@@ -1579,13 +1696,28 @@ export const mountMailCompose = (
       host.querySelector<HTMLElement>('[data-form-array-item="to"], [data-form-array-add="to"]')?.focus();
       return true;
     },
-    async openSaved(draftId, isCurrent = () => true) {
+    async openSaved(draftId, isCurrent = () => true, matches, review) {
       if (destroyed || !isCurrent() || !deps.drafts || composeDialog(state) || attachmentBusy || assistState.busyAction) return false;
       const generation = ++draftGeneration;
       try {
         const draft = await deps.drafts.get({ draft_id: draftId });
         if (destroyed || generation !== draftGeneration || !isCurrent() || composeDialog(state)) return false;
+        if (draft.draft_id !== draftId || matches && !matches(draft)) {
+          throw new Error('The saved draft no longer matches this email or mailbox. Refresh drafts and try again.');
+        }
+        const verifiedReply = review?.original.reply;
+        const sender = verifiedReply && sendCapable().find(source => source.id === draft.content.sender_mail_instance
+          && source.id === verifiedReply.original_source_id
+          && source.account_email.trim().toLowerCase() === verifiedReply.mailbox_address?.trim().toLowerCase());
+        if (review && (!sender || verifiedReply?.original_message.id !== draft.content.in_reply_to)) {
+          throw new Error('The draft is saved. The original sending mailbox could not be verified for review.');
+        }
         beginRecovery(); resetSaved(); resetAssist(); brief = ''; replyContext = null; discardConfirm = false; saved = draft;
+        if (review && sender) {
+          savedOriginal = review.original;
+          messageSender = { id: sender.id, email: sender.account_email.trim().toLowerCase() };
+          newerReplyNotice = review.newerMessage;
+        }
         followUp = draft.content.follow_up === undefined ? null : parseMailFollowUpPreference(draft.content.follow_up);
         copyRecipientsOpen = (Array.isArray(draft.content.cc) && draft.content.cc.length > 0)
           || (Array.isArray(draft.content.bcc) && draft.content.bcc.length > 0);
@@ -1600,6 +1732,7 @@ export const mountMailCompose = (
         savedValues = valuesSignature(composeDialog(state)!.values); draftStatus = draft.delivery_replacement
           ? 'Replacement draft for the failed recipient only, copied as plain text. Review the recipient and attachments before sending. The original email and failure report are kept.' : 'Draft saved.'; render();
         focusCompose(true);
+        if (!review) void loadReplyOriginal();
         loadTaskContext(draft, generation, isCurrent);
         return true;
       } catch (error) { if (!destroyed) throw error; return false; }
@@ -1636,6 +1769,7 @@ export const mountMailCompose = (
       opener = host.ownerDocument.activeElement as HTMLElement | null;
       state = { dialog: { ...entry.dialog, errors: {}, submitting: false, submit_error: null } };
       files = []; render(); focusCompose(true);
+      if (!replyContext) void loadReplyOriginal();
       loadTaskContext(original, generation, isCurrent);
       if (deps.listFiles) void deps.listFiles().then(listed => {
         if (!destroyed && generation === draftGeneration) { syncFromDom(); files = [...listed]; render(); }

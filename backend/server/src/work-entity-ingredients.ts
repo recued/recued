@@ -75,6 +75,7 @@ import {
   qualifyWorkEntityId,
   QualifiedWorkEntityIdError,
   isTaskIdempotencyKey,
+  type TaskRepeatChangeRequest, type TaskRepeatOptions,
   RECUED_BUILTIN_SOURCE_ID,
   taskIdFromIdempotencyKey,
   workEntityIdFromIdempotencyKey,
@@ -91,6 +92,7 @@ import {
   type Note,
   type PlannedDependencyCreate,
   type Project,
+  type ProjectUpdateInput,
   type SourceRegistration,
   type Task,
   type WorkEntity,
@@ -1426,6 +1428,7 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
   async (input: {
     title: string;
     idempotency_key?: string;
+    repeat?: TaskRepeatOptions;
     body?: string;
     due_at?: number;
     priority?: import('@recued/contracts').TaskPriority;
@@ -1472,6 +1475,8 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
       idempotencyKey === null ? input.source_id : localTaskSource,
       input,
     );
+    if (input.repeat !== undefined && source.id !== localTaskSource)
+      throw new WorkEntityValidationError('Repeat is available for Recued tasks.', 'repeat');
     // The vendor patch carries only the projection-lane candidates —
     // the executor intersects with the declared writable fields (FK /
     // relationship fields never push; origin fields steer Source
@@ -1551,6 +1556,7 @@ const taskCreate = (deps: WorkEntityIngredientDeps) =>
     // throw at commit time. Keep `false` / `0` / `""` valid values.
     if (input.body != null) writeInput.body = input.body;
     if (input.due_at != null) writeInput.due_at = input.due_at;
+    if (input.repeat !== undefined) writeInput.repeat = input.repeat;
     if (input.priority != null) writeInput.priority = input.priority;
     if (input.state != null) writeInput.state = input.state;
     if (input.progress != null) writeInput.progress = input.progress;
@@ -1627,6 +1633,7 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
     title?: string;
     body?: string;
     due_at?: number;
+    repeat?: TaskRepeatOptions;
     priority?: import('@recued/contracts').TaskPriority;
     state?: string;
     progress?: number;
@@ -1660,6 +1667,8 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
     // one: a recipe's unset input would remove a partner's deadline.
     const dueForSource = clearDue ? null : (input.due_at ?? undefined);
     const readThrough = resolveReadThroughWriteTarget(deps, 'task', input.id);
+    if (readThrough !== null && input.repeat !== undefined)
+      throw new WorkEntityValidationError('Repeat is available for Recued tasks.', 'repeat');
     if (readThrough !== null && clearContact) {
       throw new WorkEntityValidationError('An assigned contact cannot be removed from a read-through task.', 'clear_assigned_contact');
     }
@@ -1707,6 +1716,8 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
     const localId = resolveWorkEntityInputId(deps, 'task', input.id);
     const existing = deps.store.readTask(localId);
     if (!existing) throw new WorkEntityNotFoundError('task', input.id);
+    if (input.repeat !== undefined && existing.source_id !== RECUED_BUILTIN_SOURCE_ID('task'))
+      throw new WorkEntityValidationError('Repeat is available for Recued tasks.', 'repeat');
     const sourceReg = deps.store.getSource(existing.source_id);
     // Phase 1 BEFORE the local write — a structurally-unpushable
     // Source refuses here (no silent local edit); a vendor-relevant
@@ -1757,6 +1768,7 @@ const taskUpdate = (deps: WorkEntityIngredientDeps) =>
     if (input.progress != null) writeInput.progress = input.progress;
     else if (existing.progress !== undefined) writeInput.progress = existing.progress;
     writeInput.done = existing.done;
+    if (input.repeat !== undefined) writeInput.repeat = input.repeat;
     if (existing.completed_at !== undefined) writeInput.completed_at = existing.completed_at;
     if (!clearContact) {
       if (input.assigned_contact_id != null) writeInput.assigned_contact_id = input.assigned_contact_id;
@@ -1857,9 +1869,10 @@ const taskDelete = (deps: WorkEntityIngredientDeps) =>
         });
       }
     }
-    const ok = deps.store.deleteTask(localId, { tombstone, ...(deps.now ? { now: deps.now() } : {}) });
-    if (!ok) throw new WorkEntityNotFoundError('task', input.id);
+    const { removed, next } = deps.store.taskRepeats.remove(localId, { tombstone, now: deps.now?.() ?? Date.now() });
+    if (!removed) throw new WorkEntityNotFoundError('task', input.id);
     emitWorkEntityEvent(deps, 'task', 'deleted', tagWorkEntity('task', existing), tagWorkEntity('task', existing));
+    emitRepeatTask(deps, next);
     cascadeOnWrite(deps, 'task', existing.id, 'delete');
     return { ok: true as const, id: input.id, tombstoned: tombstone };
   };
@@ -1982,7 +1995,7 @@ const taskMarkDone = (deps: WorkEntityIngredientDeps) =>
     if (existing.source_version_token !== undefined) writeInput.source_version_token = existing.source_version_token;
     if (existing.source_updated_at !== undefined) writeInput.source_updated_at = existing.source_updated_at;
     if (existing.source_extension_blob !== undefined) writeInput.source_extension_blob = existing.source_extension_blob;
-    const task = deps.store.writeTask(writeInput, now);
+    const { task, next } = deps.store.taskRepeats.complete({ ...writeInput, id: existing.id, done }, now);
     // PA4 — emission discipline:
     //  - `updated` always fires (callers diff via prev.prior).
     //  - `completed` fires only on the false → true transition so
@@ -2006,6 +2019,7 @@ const taskMarkDone = (deps: WorkEntityIngredientDeps) =>
         tagWorkEntity('task', existing),
       );
     }
+    emitRepeatTask(deps, next);
     cascadeOnWrite(deps, 'task', task.id, 'update');
     if (route !== null && sourceReg !== null) {
       await dispatchVendorWrite(deps, sourceReg, 'task', route, {
@@ -2018,6 +2032,10 @@ const taskMarkDone = (deps: WorkEntityIngredientDeps) =>
     }
     return { task };
   };
+
+const emitRepeatTask = (deps: WorkEntityIngredientDeps, task: Task | undefined): void => {
+  if (task) emitWorkEntityEvent(deps, 'task', 'created', tagWorkEntity('task', task));
+};
 
 // ────────────────────────────────────────────────────────────────
 // note-* dispatchers
@@ -3136,19 +3154,17 @@ const projectCreate = (deps: WorkEntityIngredientDeps) =>
   };
 
 const projectUpdate = (deps: WorkEntityIngredientDeps) =>
-  async (input: {
-    id: string;
-    title?: string;
-    description?: string;
-    state?: import('@recued/contracts').ProjectState;
-    target_completion_at?: number;
-    related_contact_ids?: readonly string[];
-    parent_project_id?: string;
-    source_extension_blob?: Record<string, unknown>;
-  }): Promise<{ project: Project }> => {
+  async (input: ProjectUpdateInput): Promise<{ project: Project }> => {
     input = withDateInputs(input, ['target_completion_at']);
+    const clearParent = input.clear_parent_project === true;
+    if (clearParent && input.parent_project_id != null) {
+      throw new WorkEntityValidationError('Choose either parent_project_id or clear_parent_project.', 'clear_parent_project');
+    }
     const readThrough = resolveReadThroughWriteTarget(deps, 'project', input.id);
     if (readThrough !== null) {
+      if (clearParent) {
+        throw new WorkEntityValidationError('Removing a parent is unavailable for read-through projects.', 'clear_parent_project');
+      }
       const projected = await dispatchReadThroughVendorWrite(
         deps,
         readThrough,
@@ -3208,14 +3224,12 @@ const projectUpdate = (deps: WorkEntityIngredientDeps) =>
     else if (existing.description !== undefined) writeInput.description = existing.description;
     if (input.target_completion_at !== undefined) writeInput.target_completion_at = input.target_completion_at;
     else if (existing.target_completion_at !== undefined) writeInput.target_completion_at = existing.target_completion_at;
-    if (input.parent_project_id !== undefined) {
-      writeInput.parent_project_id = resolveWorkEntityInputId(
-        deps,
-        'project',
-        input.parent_project_id,
-      );
-    } else if (existing.parent_project_id !== undefined) {
-      writeInput.parent_project_id = existing.parent_project_id;
+    if (!clearParent) {
+      if (input.parent_project_id !== undefined) {
+        writeInput.parent_project_id = resolveWorkEntityInputId(deps, 'project', input.parent_project_id);
+      } else if (existing.parent_project_id !== undefined) {
+        writeInput.parent_project_id = existing.parent_project_id;
+      }
     }
     if (existing.source_record_id !== undefined) writeInput.source_record_id = existing.source_record_id;
     if (existing.connection_id !== undefined) writeInput.connection_id = existing.connection_id;
@@ -3419,6 +3433,12 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
       throw new WorkEntityValidationError('Not a current local task');
     emitWorkEntityEvent(deps, 'task', 'created', tagWorkEntity('task', after));
   },
+  /** Project copies publish after the project and every task are committed. */
+  ownerProjectWritten: (after: Project): void => {
+    if (after.source_id !== RECUED_BUILTIN_SOURCE_ID('project') || after.sync_state !== 'live' || after.deleted_at != null)
+      throw new WorkEntityValidationError('Not a current local project');
+    emitWorkEntityEvent(deps, 'project', 'created', tagWorkEntity('project', after));
+  },
   /** A paired owner's accepted recall is a declared task, not a clock rule. */
   ownerCommitmentWritten: (after: Commitment, owner: import('@recued/contracts').ExecutionSource): void => {
     if (owner.channel !== 'user' || owner.actor !== 'user_self' || after.derivation !== 'user_declared' || after.source_id !== RECUED_BUILTIN_SOURCE_ID('commitment'))
@@ -3499,6 +3519,9 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
     if (kind === 'task') {
       emitWorkEntityEvent(deps, kind, 'updated', tagWorkEntity(kind, after as Task), tagWorkEntity(kind, before as Task));
       emitWorkEntityEvent(deps, kind, 'completed', tagWorkEntity(kind, after as Task), tagWorkEntity(kind, before as Task));
+      const repeat = deps.store.taskRepeats.read(after.id);
+      if (repeat?.mode === 'after_completion' && repeat.head_task_id !== after.id)
+        emitRepeatTask(deps, deps.store.readTask(repeat.head_task_id) ?? undefined);
     } else {
       emitWorkEntityEvent(deps, kind, 'updated', tagWorkEntity(kind, after as Commitment), tagWorkEntity(kind, before as Commitment));
       emitWorkEntityEvent(deps, kind, 'state_changed', tagWorkEntity(kind, after as Commitment), tagWorkEntity(kind, before as Commitment));
@@ -3509,6 +3532,19 @@ export const createWorkEntityDispatchers = (deps: WorkEntityIngredientDeps) => (
   taskUpdate: taskUpdate(deps),
   taskDelete: taskDelete(deps),
   taskMarkDone: taskMarkDone(deps),
+  taskRepeatChange: (input: TaskRepeatChangeRequest) => {
+    const change = deps.store.taskRepeats.change(input, deps.now?.() ?? Date.now());
+    if (change.skipped) {
+      const task = tagWorkEntity('task', change.skipped);
+      emitWorkEntityEvent(deps, 'task', 'deleted', task, task);
+      cascadeOnWrite(deps, 'task', task.id, 'delete');
+    }
+    emitRepeatTask(deps, change.next);
+    return change.repeat;
+  },
+  taskRepeatTick: () => {
+    for (const task of deps.store.taskRepeats.tick(deps.now?.() ?? Date.now())) emitRepeatTask(deps, task);
+  },
   taskMarkReminderFired: taskMarkReminderFired(deps),
   noteCreate: noteCreate(deps),
   noteUpdate: noteUpdate(deps),

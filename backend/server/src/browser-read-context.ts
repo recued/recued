@@ -158,7 +158,7 @@ export const projectBrowserObservationOrder = (calls: readonly ChatPriorToolCall
         ...(item.invalidated ? { invalidated_by_call: item.invalidated, note: 'Historical view: an action, failed condition or newer page observation followed it. Its controls are not current. Retained data remains usable.' } : {}),
         ...(item.superseded ? { superseded_by: item.superseded } : {}) } };
       if (item.invalidated !== undefined || item.superseded !== undefined) {
-        const obsolete = ['loading_recovery', 'next_read', 'next_step'].filter(key => value[key] !== undefined);
+        const obsolete = ['loading_recovery', 'next_read', 'next_step', 'section_read_links'].filter(key => value[key] !== undefined);
         for (const key of obsolete) delete value[key];
         // 2026-11-20 — a partial preview (the view after an action, cut at 3,000 characters) whose every line a complete
         //   read of the same page later in this same result shows adds only a partial list, and it comes first. On task I

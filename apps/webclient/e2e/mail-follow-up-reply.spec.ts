@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions, openMailAi } from './helpers/mail-compose.js';
 import { mailFollowUpReplyHref } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installMailFollowUpFixture } from './helpers/mail-follow-up-fixture.js';
@@ -13,7 +14,7 @@ const boot = async (page: Page, optIn = false) => {
   const f = await installMailFollowUpFixture(page, { verifyMessages: true });
   await page.goto(`${HARNESS_URL}?journey=verification&review_clock=browser&server_profiles=multiple#data/mail/record/work/sent-1`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
+  await openMailActions(page); await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
   await expect(preference(page)).not.toBeChecked(); if (optIn) await preference(page).check();
   await watchDialog(page).getByRole('button', { name: 'In 1 hour', exact: true }).click();
   await watchDialog(page).getByRole('button', { name: 'Start reply watch', exact: true }).click();
@@ -35,9 +36,11 @@ test('opens the actual received reply from a watch and continues with Reply all 
     const message = page.getByRole('article', { name: 'Email message', exact: true });
     await expect(page.getByRole('region', { name: 'Email conversation', exact: true })).toContainText('Renewal terms confirmed');
     await expect(message).toContainText('Please confirm the revised terms.');
+    await openMailActions(page);
     await message.getByRole('button', { name: 'Reply all', exact: true }).click(); await expect(editor(page)).toBeVisible();
     await expect.poll(() => editor(page).locator('[data-form-array-item="to"]').evaluateAll(nodes => nodes.map(node => (node as HTMLInputElement).value)))
       .toEqual(['alex@example.test', 'copy@example.test']);
+    await openMailAi(editor(page));
     await expect(editor(page).locator('[data-mail-compose-ai-brief]')).toBeVisible();
     await expect(editor(page).getByRole('button', { name: 'Draft with AI', exact: true })).toBeVisible();
     await editor(page).getByRole('textbox', { name: 'Body', exact: true }).fill('Thanks, I will review the revised terms today.');
@@ -112,5 +115,24 @@ test('a reply replaced during the reader handoff shows an unavailable state inst
     await expect(page.getByRole('article', { name: 'Email message', exact: true })).toHaveCount(0);
     await expect(page.locator('body')).not.toContainText('Replacement message must stay hidden.');
     expect(f.calls.filter(call => call.method === 'execute')).toEqual([]);
+  } finally { f.dispose(); }
+});
+
+test('D-408: a watch can prepare a reply in Chat, chosen when it starts or later, and says that nothing is sent', async ({ page }) => {
+  const f = await installMailFollowUpFixture(page, { verifyMessages: true });
+  try {
+    await page.goto(`${HARNESS_URL}?journey=verification&review_clock=browser&server_profiles=multiple#data/mail/record/work/sent-1`);
+    await page.waitForFunction(() => window.__app?.ready === true);
+    await openMailActions(page); await page.getByRole('article', { name: 'Email message', exact: true }).getByRole('button', { name: 'Follow up if no reply', exact: true }).click();
+    const prepare = watchDialog(page).getByRole('checkbox', { name: /^Prepare a reply in Chat when they reply/ });
+    await expect(prepare).not.toBeChecked();
+    await expect(watchDialog(page)).toContainText('AI reads it and proposes an answer in this conversation’s Chat. Nothing is sent.');
+    await prepare.check();
+    await watchDialog(page).getByRole('button', { name: 'In 1 hour', exact: true }).click();
+    await watchDialog(page).getByRole('button', { name: 'Start reply watch', exact: true }).click();
+    await expect(watchDialog(page).getByRole('status')).toHaveText('Waiting for a reply');
+    await expect(prepare).toBeChecked();
+    await prepare.uncheck(); await expect(prepare).toBeEnabled(); await expect(prepare).not.toBeChecked(); await expect(prepare).toBeFocused();
+    await prepare.check(); await expect(prepare).toBeEnabled(); await expect(prepare).toBeChecked();
   } finally { f.dispose(); }
 });

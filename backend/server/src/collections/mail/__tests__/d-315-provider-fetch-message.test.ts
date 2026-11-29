@@ -168,6 +168,21 @@ describe('Graph', () => {
     await expect(graphWith(async () => response(500, { error: 'down' })).fetchMessage!('AAMk-1'))
       .rejects.toThrow(/read failed \(500\)/);
   });
+
+  it('can read the reply parent of a Sent message from its Exchange property', async () => {
+    const provider = graphWith(async url => {
+      const request = new URL(url);
+      if (request.pathname.includes('/me/mailFolders/')) return response(200, { id: request.pathname });
+      const expand = request.searchParams.get('$expand');
+      return response(200, {
+        id: 'sent-reply', internetMessageId: '<reply@example.com>',
+        ...(expand === "singleValueExtendedProperties($filter=id eq 'String 0x1042')"
+          ? { singleValueExtendedProperties: [{ id: 'String 0x1042', value: '<original@example.com>' }] } : {}),
+      });
+    });
+    await expect(provider.fetchMessage!('sent-reply', { includeReplyParent: true }))
+      .resolves.toMatchObject({ source_id: 'sent-reply', in_reply_to: '<original@example.com>' });
+  });
 });
 
 // ── Gmail ───────────────────────────────────────────────────────────────────

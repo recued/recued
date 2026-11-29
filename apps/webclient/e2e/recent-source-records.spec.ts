@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
+import { openMailActions } from './helpers/mail-compose.js';
 import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../src/shell/route.js';
 
@@ -176,6 +177,7 @@ for (const kind of ['mail', 'calendar'] as const) test(`a ${kind} note detour re
   const f = await boot(page);
   try {
     await visit(page, f, kind); await search(page); await open(page, kind, title(f, kind)).click();
+    if (kind === 'mail') await openMailActions(page);
     await detail(page, kind).getByRole('button', { name: 'Add note', exact: true }).click();
     const editor = page.locator('.work-entity-dialog[data-kind="note"][data-mode="create"]');
     await editor.getByRole('button', { name: 'Save', exact: true }).click();

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installCalendarRecoveryFixture } from './helpers/calendar-recovery-fixture.js';
 import { installMailCalendarEventFixture } from './helpers/mail-calendar-event-fixture.js';
@@ -138,7 +139,7 @@ test('keeps an email event on Cancel and resumes with its source link and exact 
   await page.clock.setFixedTime(new Date('2026-10-31T12:00Z')); const f = await installMailCalendarEventFixture(page);
   try {
     const href = serializeSourceRecordAddress(f.source()); await go(page, href);
-    await page.locator('.data-mail-message').getByRole('button', { name: 'Create event', exact: true }).click();
+    await openMailActions(page); await page.locator('.data-mail-message').getByRole('button', { name: 'Create event', exact: true }).click();
     const editor = form(page, 'Event from email'); await editor.getByLabel('Starts', { exact: true }).fill('2026-11-02T09:00'); await editor.getByLabel('Ends', { exact: true }).fill('2026-11-02T10:00');
     const notes = await editor.getByLabel('Notes (optional)', { exact: true }).inputValue();
     await editor.getByRole('button', { name: 'Cancel', exact: true }).click(); await later(page).click(); await expect(editor).toHaveCount(0);

@@ -16,11 +16,11 @@ import type {
   CollectionRecord,
   CollectionSearchMatch,
 } from '@recued/contracts';
-import type { StorageGate } from '@recued/storage-gate';
+import type { DiskRoom, StorageGate } from '@recued/storage-gate';
 
 import { createSQLiteCollection } from '../sqlite-collection.js';
 import { createGateRegistry, type GateRegistry } from '../storage-gates.js';
-import { createPressureStateStore } from '../pressure-state.js';
+import { createPressureStateStore, type PressureStateStore } from '../pressure-state.js';
 import {
   createEvictionCascade,
   DEFAULT_CASCADE_CONFIG,
@@ -42,6 +42,7 @@ let db: Database.Database;
 let registry: GateRegistry;
 let auditLog: AuditLogStore;
 let collectionRegistry: CollectionRegistry;
+let pressureState: PressureStateStore;
 let cascade: EvictionCascade;
 
 beforeEach(() => {
@@ -65,11 +66,11 @@ beforeEach(() => {
     },
   });
   collectionRegistry = createCollectionRegistry();
+  pressureState = createPressureStateStore(db);
   cascade = createEvictionCascade({
     registry,
-    state: createPressureStateStore(db),
+    state: pressureState,
     auditLog,
-    collectionRegistry,
     config: () => DEFAULT_CASCADE_CONFIG,
   });
 });
@@ -176,6 +177,35 @@ describe('GateRegistry — dynamic gates', () => {
     registry.register('collection:mail:archive', { quota: 100, reservePct: 1, initialUsage: 0 });
     expect(seen).toEqual(['collection:mail:work', 'collection:file:downloads']);
   });
+
+  // D-403 — the owner's mail and calendar copies have no quota of their own (2026-11-27).
+  it('a disk-limited surface takes the disk\'s room as its limit, and moves when the disk does', () => {
+    let room: DiskRoom = { headroom: 4_000, level: 'ok' };
+    const diskRegistry = createGateRegistry({
+      config: mkConfig(),
+      initialUsage: { vault: 0, account_store: 0, shared_store: 0, cache: 0, audit: 0, schedules: 0 },
+      diskRoom: () => room,
+    });
+    const gate = diskRegistry.register('collection:mail:work', { limit: 'disk', initialUsage: 400 });
+    expect(gate.info()).toMatchObject({ limit: 'disk', used: 400, quota: 4_400, state: 'running' });
+    const seen: string[] = [];
+    gate.onStateChange((event) => { seen.push(`${event.previous}->${event.next}`); });
+    // The disk filled from elsewhere: nothing wrote to this surface, the refresh still moves it.
+    room = { headroom: 0, level: 'full' };
+    diskRegistry.refreshDiskGates();
+    expect(seen).toEqual(['running->writes_blocked']);
+    // A quota surface beside it is not touched by the disk.
+    const files = diskRegistry.register('collection:file:downloads', { quota: 100_000_000, reservePct: 1, initialUsage: 0 });
+    diskRegistry.refreshDiskGates();
+    expect(files.info()).toMatchObject({ state: 'running', quota: 100_000_000 });
+    expect(files.info().limit).toBeUndefined();
+  });
+
+  it('with no disk wired, a disk-limited surface is open: unmeasured, never full', () => {
+    const gate = registry.register('collection:calendar:home', { limit: 'disk', initialUsage: 10 });
+    expect(gate.info()).toMatchObject({ limit: 'disk', quota: 0, state: 'running' });
+    expect(gate.canWrite(1_000_000_000).ok).toBe(true);
+  });
 });
 
 // ────────────────────────────────────────────────────────────────
@@ -194,93 +224,27 @@ describe('EvictionCascade — collection:file:*', () => {
   });
 });
 
-describe('EvictionCascade — collection:mail:*', () => {
-  it('runs runRetention on a mail collection surface', async () => {
-    const gate = registry.register('collection:mail:work', {
-      quota: 1000, reservePct: 1, initialUsage: 800,
-    });
+// D-403 ruling 1, "manual for owner to take action": until 2026-11-27 a mailbox past 80% of a
+// fixed 512 MB had its old mail deleted here, on its own. Now the owner deletes copies in Storage.
+describe('EvictionCascade — the owner\'s copies are never reclaimed', () => {
+  it('⛔ never runs a mailbox\'s retention: not under pressure, not on a manual reclaim', async () => {
+    const gate = registry.register('collection:mail:work', { quota: 100 * 1024 * 1024, reservePct: 10, initialUsage: 0 });
     let retentionCalls = 0;
     collectionRegistry.register(stubCollection('mail', 'work', {
-      runRetention: async () => {
-        retentionCalls++;
-        // Mimic the retention actually freeing bytes by syncing the gate.
-        gate.subUsed(600);
-        return {
-          pruned_count: 3,
-          bytes_freed: 600,
-          blob_hashes_freed: [],
-          duration_ms: 5,
-        };
-      },
+      runRetention: async () => { retentionCalls++; return { pruned_count: 3, bytes_freed: 600, blob_hashes_freed: [], duration_ms: 1 }; },
     }));
-    const res = await cascade.reclaim('collection:mail:work');
-    expect(retentionCalls).toBe(1);
-    expect(res.ran).toBe(true);
-    expect(res.steps_run).toContain('collection_retention');
-    expect(res.bytes_freed).toBe(600);
+    gate.setUsed(85 * 1024 * 1024);
+    expect(gate.info().state).toBe('pressure_managed');
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    const res = await cascade.reclaim('collection:mail:work', { force: true });
+    expect(res).toMatchObject({ ran: false, reason_if_skipped: 'not_evictable', steps_run: [] });
+    expect(retentionCalls).toBe(0);
   });
 
-  it('eagerly deletes freed CAS blobs when a blob store is wired', async () => {
-    const deleted: string[] = [];
-    const blobs = {
-      put: async () => 'h',
-      get: async () => null,
-      has: async () => false,
-      delete: async (hash: string) => { deleted.push(hash); },
-      sizeOf: async () => 0,
-      sweepOrphans: async () => 0,
-      totalBytes: async () => 0,
-      root: '/tmp',
-    };
-    const localCascade = createEvictionCascade({
-      registry,
-      state: createPressureStateStore(db),
-      auditLog,
-      collectionRegistry,
-      // Collection bodies live in the encrypted cache_blobs root, so the eager
-      // retention delete now targets `cacheBlobs` (blob-encryption Phase 1).
-      cacheBlobs: blobs,
-      config: () => DEFAULT_CASCADE_CONFIG,
-    });
-    try {
-      registry.register('collection:mail:archive', {
-        quota: 1000, reservePct: 1, initialUsage: 500,
-      });
-      collectionRegistry.register(stubCollection('mail', 'archive', {
-        runRetention: async () => ({
-          pruned_count: 2,
-          bytes_freed: 200,
-          blob_hashes_freed: ['h1', 'h2'],
-          duration_ms: 3,
-        }),
-      }));
-      const res = await localCascade.reclaim('collection:mail:archive');
-      expect(res.steps_run).toContain('collection_retention');
-      expect(res.steps_run).toContain('collection_cas_delete');
-      expect(deleted).toEqual(['h1', 'h2']);
-    } finally {
-      await localCascade.close();
-    }
-  });
-
-  it('skipped_reason=retention_disabled suppresses the collection_retention step name', async () => {
-    registry.register('collection:mail:dormant', {
-      quota: 1000, reservePct: 1, initialUsage: 900,
-    });
-    collectionRegistry.register(stubCollection('mail', 'dormant', {
-      runRetention: async () => ({
-        pruned_count: 0,
-        bytes_freed: 0,
-        blob_hashes_freed: [],
-        duration_ms: 1,
-        skipped_reason: 'retention_disabled',
-      }),
-    }));
-    const res = await cascade.reclaim('collection:mail:dormant');
-    // Ran the pipeline, but the step was a no-op — so the step name
-    // doesn't appear. Useful signal for the heartbeat envelope.
-    expect(res.ran).toBe(true);
-    expect(res.steps_run).not.toContain('collection_retention');
+  it('nor a calendar\'s', async () => {
+    registry.register('collection:calendar:home', { limit: 'disk', initialUsage: 50 });
+    const res = await cascade.reclaim('collection:calendar:home');
+    expect(res).toMatchObject({ ran: false, reason_if_skipped: 'not_evictable' });
   });
 
   it('returns no_such_surface when the gate is unregistered', async () => {
@@ -305,52 +269,25 @@ describe('EvictionCascade — late-registered gates', () => {
   const BIG_QUOTA = 100 * 1024 * 1024; // 100 MB
   const AT_PRESSURE = 85 * 1024 * 1024; // 85 MB — above 72 MB pressureAt, below blockedAt.
 
-  it('state-change on a post-creation gate drives the cascade', async () => {
-    // The cascade subscribes to `onGateRegistered` at construction;
-    // gates added after bin.ts creates the cascade must still wire
-    // up correctly or pressure events would be missed.
+  it('a post-creation gate\'s time under pressure is still recorded', async () => {
+    // The cascade subscribes to `onGateRegistered` at construction; a gate added after it must
+    // still have its pressure window recorded (the heartbeat's "pressure since"), though a
+    // collection is never reclaimed.
     const gate = registry.register('collection:mail:work', {
       quota: BIG_QUOTA, reservePct: 10, initialUsage: 0,
     });
-    let ran = 0;
-    collectionRegistry.register(stubCollection('mail', 'work', {
-      runRetention: async () => {
-        ran++;
-        gate.subUsed(AT_PRESSURE);
-        return { pruned_count: 1, bytes_freed: AT_PRESSURE, blob_hashes_freed: [], duration_ms: 1 };
-      },
-    }));
-
-    // Hook an independent listener to verify the state-change actually
-    // fires on the newly-registered gate — proving the cascade's own
-    // onGateRegistered-driven subscription covers the same event.
-    const stateChanges: string[] = [];
-    gate.onStateChange((ev) => { stateChanges.push(`${ev.previous}->${ev.next}`); });
+    expect(pressureState.getEnteredAt('collection:mail:work')).toBeNull();
     gate.setUsed(AT_PRESSURE);
-    expect(stateChanges).toContain('running->pressure_managed');
-
-    // The cascade's fire-and-forget reclaim runs the async pipeline.
-    // Drain the microtask queue until the stub's runRetention lands.
-    for (let i = 0; ran === 0 && i < 50; i++) {
-      await new Promise((r) => setTimeout(r, 0));
-    }
-    expect(ran).toBeGreaterThanOrEqual(1);
+    expect(pressureState.getEnteredAt('collection:mail:work')).not.toBeNull();
   });
 
-  it('manual reclaim works on a late-registered gate', async () => {
-    // Sanity complement to the state-change path — the direct rpc
-    // call (`server.runPressureReclaim` → `cascade.reclaim`) must
-    // also resolve the newly-registered surface without a restart.
+  it('manual reclaim resolves a late-registered gate without a restart', async () => {
+    // The direct rpc call (`server.runPressureReclaim` → `cascade.reclaim`) finds the surface: it
+    // answers not_evictable, never no_such_surface.
     registry.register('collection:mail:late', {
       quota: BIG_QUOTA, reservePct: 10, initialUsage: 0,
     });
-    collectionRegistry.register(stubCollection('mail', 'late', {
-      runRetention: async () => ({
-        pruned_count: 1, bytes_freed: 100, blob_hashes_freed: [], duration_ms: 1,
-      }),
-    }));
     const result = await cascade.reclaim('collection:mail:late');
-    expect(result.ran).toBe(true);
-    expect(result.steps_run).toContain('collection_retention');
+    expect(result.reason_if_skipped).toBe('not_evictable');
   });
 });

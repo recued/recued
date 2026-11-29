@@ -1,5 +1,6 @@
 import { mountPermissionRegressionPanel } from './permission-regression-panel.js';
 import {
+  CALLER_PREAPPROVAL_PANEL_ATTR,
   CALLER_PREAPPROVAL_PANEL_STYLES,
   mountCallerPreapprovalPanel,
   type CallerPreapprovalPanelCallers,
@@ -246,6 +247,9 @@ const CONTRACTS_PREVIEW_ATTR = 'data-recued-contracts-preview';
 const CONTRACTS_PREVIEW_OPEN_ATTR = 'data-recued-contracts-preview-open';
 const CONTRACTS_PINNED_SELF_ATTR = 'data-recued-contracts-pinned-self';
 const CONTRACTS_RULES_OPEN_ATTR = 'data-recued-contracts-rules-open';
+const CONTRACTS_GLOBAL_APPROVALS_ATTR = 'data-recued-contracts-global-preapprovals';
+const CONTRACTS_APPROVALS_OPEN_ATTR = 'data-recued-contracts-global-approvals-open';
+const CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR = 'data-recued-contracts-inventory-workspace-open';
 
 // ── Connect tab (delta 2) ───────────────────────────────────────────
 /** The Connect tab's content host (snippets + the contract-credential panel). */
@@ -1367,7 +1371,7 @@ const CONTRACTS_ROUTE_CHROME_STYLES = `
 }
 `;
 
-const CONTRACTS_RULES_STYLES = `
+const CONTRACTS_INVENTORY_WORKSPACE_STYLES = `
 [${CONTRACTS_ROUTE_RULES_ATTR}] {
   margin-top: 24px;
   padding: 14px;
@@ -1381,11 +1385,11 @@ const CONTRACTS_RULES_STYLES = `
   font-weight: 600;
   cursor: pointer;
 }
-[${CONTRACTS_ROUTE_HOST_ATTR}] :is(.contracts-rules-action, .contracts-rules-head) {
+[${CONTRACTS_ROUTE_HOST_ATTR}] :is(.contracts-list-actions, .contracts-inventory-workspace-head) {
   display: none;
 }
 @media ${CONTRACTS_PREVIEW_MEDIA} {
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-toolbar:has(> [${CONTRACTS_RULES_OPEN_ATTR}]) {
+  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-toolbar:where(:has(> .contracts-list-actions > button:not([hidden]))) {
     display: flex;
     justify-content: space-between;
     align-items: end;
@@ -1393,11 +1397,18 @@ const CONTRACTS_RULES_STYLES = `
     margin-bottom: 18px;
     border-bottom: 1px solid var(--border);
   }
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-toolbar:has(> [${CONTRACTS_RULES_OPEN_ATTR}]) > .contracts-list-tabs {
+  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-toolbar:where(:has(> .contracts-list-actions > button:not([hidden]))) > .contracts-list-tabs {
     margin: 0;
     border: 0;
   }
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-rules-action {
+  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-list-actions:has(> button:not([hidden])) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-action:not([hidden]) {
     display: inline-flex;
     align-items: center;
     min-height: 36px;
@@ -1411,23 +1422,24 @@ const CONTRACTS_RULES_STYLES = `
     font-weight: 600;
     cursor: pointer;
   }
-  [${CONTRACTS_RULES_OPEN_ATTR}] { margin-bottom: 4px; }
-  .contracts-rules-action:hover:not(:disabled) { background: var(--surface-subtle); }
-  .contracts-rules-action:disabled { opacity: 0.6; cursor: default; }
-  .contracts-rules-action:focus-visible, .contracts-rules-head h2:focus-visible {
+  .contracts-inventory-action:hover:not(:disabled) { background: var(--surface-subtle); }
+  .contracts-inventory-action:disabled { opacity: 0.6; cursor: default; }
+  .contracts-inventory-action:focus-visible, .contracts-inventory-workspace-head h2:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
-  [${CONTRACTS_ROUTE_BODY_ATTR}]:has(> [${CONTRACTS_ROUTE_RULES_ATTR}][open]) > :not([${CONTRACTS_ROUTE_RULES_ATTR}]),
+  [${CONTRACTS_ROUTE_BODY_ATTR}]:has(> [${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]) > :not([${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]),
   [${CONTRACTS_ROUTE_RULES_ATTR}]:not([open]),
-  [${CONTRACTS_ROUTE_RULES_ATTR}] > summary { display: none; }
+  [${CONTRACTS_ROUTE_RULES_ATTR}] > summary,
+  [${CONTRACTS_GLOBAL_APPROVALS_ATTR}]:not([${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]),
+  [${CONTRACTS_GLOBAL_APPROVALS_ATTR}] [${CALLER_PREAPPROVAL_PANEL_ATTR}] > h2 { display: none; }
   [${CONTRACTS_ROUTE_RULES_ATTR}] {
     margin: 0;
     padding: 0;
     border: 0;
     background: transparent;
   }
-  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-rules-head {
+  [${CONTRACTS_ROUTE_HOST_ATTR}] .contracts-inventory-workspace-head {
     position: sticky;
     inset-block-start: 0;
     z-index: 1;
@@ -1439,7 +1451,9 @@ const CONTRACTS_RULES_STYLES = `
     border-bottom: 1px solid var(--border);
     background: var(--bg, var(--surface));
   }
-  .contracts-rules-head h2 { margin: 0; font-size: 17px; font-weight: 650; }
+  .contracts-inventory-workspace-head h2 { margin: 0; font-size: 17px; font-weight: 650; }
+  [${CONTRACTS_GLOBAL_APPROVALS_ATTR}] [${CALLER_PREAPPROVAL_PANEL_ATTR}] { padding-block: 12px; }
+  [${CONTRACTS_GLOBAL_APPROVALS_ATTR}] [${CALLER_PREAPPROVAL_PANEL_ATTR}] > .cpa-copy { max-width: 78ch; }
   [${CONTRACTS_ROUTE_RULES_ATTR}] > .contracts-section-copy { max-width: 78ch; margin: 12px 0 16px; }
   [${CONTRACTS_ROUTE_RULES_ATTR}] .perm-layout:has([${PERMISSIONS_CREATE_FORM_ATTR}]) {
     display: grid;
@@ -1494,7 +1508,7 @@ export const CONTRACTS_ROUTE_STYLES = [
   // Bundle their scoped CSS here so a cold Contracts deep link does not render
   // either as native controls in one collapsed line.
   PERMISSIONS_PANEL_STYLES,
-  CONTRACTS_RULES_STYLES,
+  CONTRACTS_INVENTORY_WORKSPACE_STYLES,
   CONTRACT_KEY_PANEL_STYLES,
   CONTRACTS_DETAIL_STYLES,
 ].join('\n');
@@ -2124,6 +2138,7 @@ export const bootstrapContractsRoute = (
   let detailGrantPanel: ContractGrantsPanelMount | null = null;
   let permissionPanel: ReturnType<typeof mountPermissionRegressionPanel> | null = null;
   let onDetailViewportChange: (() => void) | null = null;
+  let closeInventoryWorkspace: ((focus: HTMLElement | null, restoreScroll?: boolean) => void) | null = null;
   let routeOwnedMutationCount = 0;
 
   const beginRouteOwnedMutation = (): (() => void) => {
@@ -2154,6 +2169,7 @@ export const bootstrapContractsRoute = (
 
   const clearBody = (): void => {
     onDetailViewportChange = null;
+    closeInventoryWorkspace = null;
     newContractEditor = null;
     permissionPanel?.dispose(); permissionPanel = null;
     standingTasksPanel?.dispose(); standingTasksPanel = null;
@@ -2181,8 +2197,83 @@ export const bootstrapContractsRoute = (
     while (body.firstChild !== null) body.removeChild(body.firstChild);
   };
 
+  const mountInventoryWorkspace = (options: {
+    host: HTMLElement;
+    actions: HTMLElement;
+    title: string;
+    openAttr: string;
+    onOpenChange?: (open: boolean) => void;
+  }) => {
+    const { host, actions, title, openAttr, onOpenChange } = options;
+    const opener = makeEl(doc, 'button', 'contracts-inventory-action', title);
+    opener.type = 'button';
+    opener.setAttribute(openAttr, '');
+    opener.setAttribute('aria-controls', host.id);
+    opener.setAttribute('aria-expanded', 'false');
+    if (listPageBusy) opener.disabled = true;
+    actions.appendChild(opener);
+
+    const header = makeEl(doc, 'header', 'contracts-inventory-workspace-head');
+    const workspaceTitle = makeEl(doc, 'h2', undefined, title);
+    workspaceTitle.tabIndex = -1;
+    const back = makeEl(doc, 'button', 'contracts-inventory-action', 'Back to inventory');
+    back.type = 'button';
+    header.appendChild(workspaceTitle);
+    header.appendChild(back);
+    host.appendChild(header);
+
+    // The inventory stays mounted while a workspace is open. Save its offsets
+    // before hiding it so browsers that clear hidden scroll positions can return.
+    const roster = inventoryList();
+    const preview = body.querySelector<HTMLElement>(`[${CONTRACTS_PREVIEW_ATTR}]`);
+    let returnPosition: {
+      page: ListScrollPosition;
+      roster?: ListScrollPosition;
+      preview?: ListScrollPosition;
+    } | undefined;
+    const close = (target: HTMLElement | null, restoreScroll = true): void => {
+      if (closeInventoryWorkspace === close) {
+        closeInventoryWorkspace = null;
+        host.removeAttribute(CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR);
+        opener.setAttribute('aria-expanded', 'false');
+        onOpenChange?.(false);
+      }
+      focusListTarget(target);
+      if (restoreScroll) {
+        restoreListScroll(opts.root, returnPosition?.page);
+        if (roster) restoreListScroll(roster, returnPosition?.roster);
+        if (preview) restoreListScroll(preview, returnPosition?.preview);
+      }
+      returnPosition = undefined;
+    };
+    const reveal = (fromToolbar: boolean): void => {
+      if (disposed || host.parentNode !== body || closeInventoryWorkspace === close) return;
+      closeInventoryWorkspace?.(null, false);
+      if (fromToolbar) {
+        returnPosition = {
+          page: readListScroll(opts.root),
+          ...(roster ? { roster: readListScroll(roster) } : {}),
+          ...(preview ? { preview: readListScroll(preview) } : {}),
+        };
+      }
+      closeInventoryWorkspace = close;
+      host.setAttribute(CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR, '');
+      opener.setAttribute('aria-expanded', 'true');
+      onOpenChange?.(true);
+      if (fromToolbar) {
+        restoreListScroll(opts.root, { top: 0, left: 0 });
+        focusListTarget(workspaceTitle);
+      }
+    };
+    opener.addEventListener('click', () => {
+      if (!listPageBusy && (opener.getClientRects?.().length ?? 0) > 0) reveal(true);
+    });
+    back.addEventListener('click', () => close(opener));
+    return { opener, reveal, close };
+  };
+
   // ── Proposals (ambient, dormant when empty) — list view only ──
-  const mountProposals = (): void => {
+  const mountProposals = (actions: HTMLElement, activeTabLink: HTMLElement | undefined): void => {
     if (opts.standingTasks) {
       const section = doc.createElement('section'); section.setAttribute(CONTRACTS_ROUTE_PROPOSALS_ATTR, ''); body.append(section);
       standingTasksPanel = mountStandingTasksPanel({ host: section, ...opts.standingTasks, ...(opts.subscribe ? { subscribe: opts.subscribe } : {}) });
@@ -2250,18 +2341,39 @@ export const bootstrapContractsRoute = (
     if (opts.callerPreapprovals !== undefined) {
       const section = doc.createElement('section');
       section.setAttribute(CONTRACTS_ROUTE_PROPOSALS_ATTR, '');
+      section.setAttribute(CONTRACTS_GLOBAL_APPROVALS_ATTR, '');
+      section.setAttribute('aria-label', 'Runs without asking');
+      section.id = 'recued-contracts-global-preapprovals';
+      section.hidden = true;
+      const workspace = mountInventoryWorkspace({
+        host: section,
+        actions,
+        title: 'Runs without asking',
+        openAttr: CONTRACTS_APPROVALS_OPEN_ATTR,
+      });
+      workspace.opener.hidden = true;
+      body.appendChild(section);
       callerPreapprovalPanel = mountCallerPreapprovalPanel({
         host: section,
         document: doc,
         callers: opts.callerPreapprovals,
         heading: 'Recipes that run without asking',
         headingLevel: 2,
-        intro: 'Each is an “Always” you answered when your chats or an AI app asked to run a recipe. End one and '
+        ...(previewMedia ? { callerColumns: previewMedia } : {}),
+        intro: 'Each is an “Always” you answered when your chats or an AI app asked to run a recipe. Stop allowing one and '
           + 'it asks again from then on; its site passes and rules for that recipe end with it.',
         onEnded: () => { void writeRulesPanel?.refresh(); },
+        onVisibilityChange: (visible) => {
+          const focused = doc.activeElement;
+          const reviewing = section.hasAttribute(CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR);
+          workspace.opener.hidden = !visible;
+          if (visible) return;
+          const restoreFocus = focused === workspace.opener
+            || (reviewing && (focused === doc.body || section.contains(focused)));
+          workspace.close(restoreFocus ? activeTabLink ?? null : null);
+        },
         ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
       });
-      body.appendChild(section);
     }
     // D-348 — a request the owner repeats, and its rule, beside the write rules.
     if (opts.chainRules !== undefined) {
@@ -2278,7 +2390,7 @@ export const bootstrapContractsRoute = (
   // agreement at once. It sat on each agreement's Connect tab as "Extra rules",
   // where it read as that agreement's own. It lives here, beside the inventory,
   // collapsed and loaded on first open (most owners never write one).
-  const mountRules = (toolbar: HTMLElement): void => {
+  const mountRules = (actions: HTMLElement): void => {
     const list = opts.permissionsListOverridesCaller;
     const remove = opts.permissionsDeleteOverrideCaller;
     if (list === undefined || remove === undefined) return;
@@ -2289,14 +2401,16 @@ export const bootstrapContractsRoute = (
     const summary = doc.createElement('summary');
     summary.textContent = title;
     section.appendChild(summary);
-    const workspaceHeader = makeEl(doc, 'header', 'contracts-rules-head');
-    const workspaceTitle = makeEl(doc, 'h2', undefined, title);
-    workspaceTitle.tabIndex = -1;
-    const back = makeEl(doc, 'button', 'contracts-rules-action', 'Back to inventory');
-    back.type = 'button';
-    workspaceHeader.appendChild(workspaceTitle);
-    workspaceHeader.appendChild(back);
-    section.appendChild(workspaceHeader);
+    const workspace = mountInventoryWorkspace({
+      host: section,
+      actions,
+      title,
+      openAttr: CONTRACTS_RULES_OPEN_ATTR,
+      onOpenChange: (open) => {
+        section.open = open;
+        if (open) loadRules();
+      },
+    });
     section.appendChild(makeEl(
       doc,
       'p',
@@ -2322,48 +2436,11 @@ export const bootstrapContractsRoute = (
           : {}),
       });
     };
-    const open = makeEl(doc, 'button', 'contracts-rules-action', title);
-    open.type = 'button';
-    open.setAttribute(CONTRACTS_RULES_OPEN_ATTR, '');
-    open.setAttribute('aria-controls', section.id);
-    open.setAttribute('aria-expanded', 'false');
-    if (listPageBusy) open.disabled = true;
-
-    // Keep the list and preview mounted under the rules workspace. A hidden
-    // scroll container can lose its offset, so save each scroll position here.
-    const roster = inventoryList();
-    const preview = body.querySelector<HTMLElement>(`[${CONTRACTS_PREVIEW_ATTR}]`);
-    let returnPosition: {
-      page: ListScrollPosition;
-      roster?: ListScrollPosition;
-      preview?: ListScrollPosition;
-    } | undefined;
-    open.addEventListener('click', () => {
-      if (disposed || section.parentNode !== body || listPageBusy) return;
-      returnPosition = {
-        page: readListScroll(opts.root),
-        ...(roster ? { roster: readListScroll(roster) } : {}),
-        ...(preview ? { preview: readListScroll(preview) } : {}),
-      };
-      section.open = true;
-      loadRules();
-      restoreListScroll(opts.root, { top: 0, left: 0 });
-      focusListTarget(workspaceTitle);
-    });
-    back.addEventListener('click', () => {
-      section.open = false;
-      focusListTarget(open);
-      restoreListScroll(opts.root, returnPosition?.page);
-      if (roster) restoreListScroll(roster, returnPosition?.roster);
-      if (preview) restoreListScroll(preview, returnPosition?.preview);
-      returnPosition = undefined;
-    });
     section.addEventListener('toggle', () => {
-      open.setAttribute('aria-expanded', String(section.open));
-      if (!section.open) returnPosition = undefined;
-      loadRules();
+      if (section.parentNode !== body) return;
+      if (section.open) workspace.reveal(false);
+      else workspace.close(null, false);
     });
-    toolbar.appendChild(open);
     body.appendChild(section);
   };
 
@@ -2873,6 +2950,8 @@ export const bootstrapContractsRoute = (
     }
     const toolbar = makeEl(doc, 'div', 'contracts-list-toolbar');
     toolbar.appendChild(listTabs);
+    const actions = makeEl(doc, 'div', 'contracts-list-actions');
+    toolbar.appendChild(actions);
     body.appendChild(toolbar);
 
     if (loadErrorMessage !== null) {
@@ -3103,8 +3182,8 @@ export const bootstrapContractsRoute = (
 
     // Staged-trust proposals are user decisions, not contract inventory. Keep
     // their existing dormant-when-empty behavior after the active inventory.
-    mountProposals();
-    mountRules(toolbar);
+    mountProposals(actions, tabLinks.find((entry) => entry.id === activeListTab)?.link);
+    mountRules(actions);
 
     if (returnPosition !== undefined) {
       const target = findInventoryRow(returnPosition.contractId) ?? heading;
@@ -3194,6 +3273,7 @@ export const bootstrapContractsRoute = (
     sibling?.setAttribute('disabled', '');
     body.querySelector(`[${CONTRACTS_PREVIEW_OPEN_ATTR}]`)?.setAttribute('aria-disabled', 'true');
     body.querySelector(`[${CONTRACTS_RULES_OPEN_ATTR}]`)?.setAttribute('disabled', '');
+    body.querySelector(`[${CONTRACTS_APPROVALS_OPEN_ATTR}]`)?.setAttribute('disabled', '');
     body.querySelector(`[${CONTRACTS_ROUTE_NEW_BUTTON_ATTR}]`)?.setAttribute('disabled', '');
     body.querySelector(`[${CONTRACTS_ROUTE_NEW_SUBMIT_ATTR}]`)?.setAttribute('aria-disabled', 'true');
   };
@@ -3936,6 +4016,7 @@ export const bootstrapContractsRoute = (
         ...(opts.operationFilterDebounceMs !== undefined
           ? { operationFilterDebounceMs: opts.operationFilterDebounceMs }
           : {}),
+        ...(previewMedia !== undefined ? { recipeFilterMedia: previewMedia } : {}),
         ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
       });
       return detailGrantPanel;
@@ -4126,7 +4207,7 @@ export const bootstrapContractsRoute = (
         only: { contract_id: row.contract_id },
         endAll: true,
         heading: label,
-        intro: 'Recipes this app runs without asking you, because you answered “Always”. End one and it asks '
+        intro: 'Recipes this app runs without asking you, because you answered “Always”. Stop allowing one and it asks '
           + 'again from then on.',
         onVisibilityChange: (visible) => {
           const focused = doc.activeElement;
@@ -4203,10 +4284,10 @@ export const bootstrapContractsRoute = (
     const leavingPreview = !canPreview() && pane?.contains(doc.activeElement);
     positionSelfRow();
     paintContractPreview();
-    const rules = body.querySelector<HTMLDetailsElement>(`[${CONTRACTS_ROUTE_RULES_ATTR}]`);
+    const workspace = body.querySelector(`[${CONTRACTS_INVENTORY_WORKSPACE_OPEN_ATTR}]`);
     const editor = body.querySelector(`[${CONTRACTS_ROUTE_NEW_FORM_ATTR}]`);
     const focused = doc.activeElement;
-    if (focused && ((rules?.open && rules.contains(focused)) || editor?.contains(focused))) {
+    if (focused && (workspace?.contains(focused) || editor?.contains(focused))) {
       focused.scrollIntoView({ block: 'center', inline: 'nearest' });
     }
     if (leavingPreview && previewedContractId !== null) {
@@ -4269,7 +4350,7 @@ export const bootstrapContractsRoute = (
     cursor: string | undefined,
     direction: 'next' | 'previous',
   ): Promise<void> => {
-    if (listPageBusy || newContractEditor?.pending()) return;
+    if (listPageBusy || newContractEditor?.pending() || callerPreapprovalPanel?.pending()) return;
     listPageBusy = true;
     pendingPageFocus = direction;
     const roster = canPreview() ? inventoryList() : null;
@@ -4358,7 +4439,7 @@ export const bootstrapContractsRoute = (
   })();
 
   const retryRecoveryContext = async (): Promise<void> => {
-    if (disposed || listPageBusy || newContractEditor?.pending()) return;
+    if (disposed || listPageBusy || newContractEditor?.pending() || callerPreapprovalPanel?.pending()) return;
     listPageBusy = true;
     loadErrorMessage = null;
     renderList();
@@ -4421,6 +4502,7 @@ export const bootstrapContractsRoute = (
       disposed = true;
       previewMedia?.removeEventListener?.('change', onPreviewViewportChange);
       onDetailViewportChange = null;
+      closeInventoryWorkspace = null;
       permissionPanel?.dispose(); permissionPanel = null;
       standingTasksPanel?.dispose(); standingTasksPanel = null;
       if (suggestedRulesPanel !== null) {

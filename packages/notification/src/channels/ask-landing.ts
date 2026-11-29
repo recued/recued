@@ -217,6 +217,8 @@ export interface AskLandingDetail {
    *  the submitted value will mean, and only the side that can also PARSE
    *  it back can make that promise. Absent ⇒ the 3d-2b read-only row. */
   edit?: AskLandingEditControl;
+  /** D-409 — an AI step wrote this value, so it is shown whole (`ServerPendingAskDetail.ai_written`). */
+  ai_written?: true;
 }
 
 /** The rendered form control for one editable arg. */

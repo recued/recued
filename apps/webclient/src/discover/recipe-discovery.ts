@@ -113,6 +113,7 @@ export type RecipePackInstallCaller = (args: {
 export interface MountRecipeDiscoveryOptions {
   host: HTMLElement;
   document?: Document;
+  scrollRoot?: HTMLElement;
   installBySlug: RecipeInstallBySlugCaller;
   listInstalled: RecipeInstalledListCaller;
   /** Deps box (owner: "combine with the consent dialog + install missing
@@ -495,6 +496,7 @@ export const mountRecipeDiscovery = (
       : null;
     dialog = mountRecipeInstallDialog({
       ...(programDialog !== null ? { programAccess: programDialog } : {}),
+      ...(opts.scrollRoot !== undefined ? { scrollRoot: opts.scrollRoot } : {}),
       host: opts.host,
       document: doc,
       installPack: async (slug, requires, installScope) => {

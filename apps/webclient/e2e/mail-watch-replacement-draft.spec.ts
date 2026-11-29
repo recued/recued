@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
+import { openMailAi, openMailOptions } from './helpers/mail-compose.js';
 import { canonicalizeGmail } from '../../../backend/server/src/collections/mail/gmail-provider.js';
 import { buildRecord } from '../../../backend/server/src/collections/mail/mail-collection.js';
 import { deliveryReportMime } from '../../../backend/server/src/__tests__/fixtures/mail-delivery-report-fixture.js';
@@ -36,8 +37,10 @@ test('reviews a fresh replacement in the integrated composer and transfers the t
     await expect(editor(page).getByRole('textbox', { name: 'Body', exact: true })).toHaveValue('Can you confirm the renewal?');
     await expect(editor(page).locator('[data-form-array-item="to"]')).toHaveValue('alex@example.test');
     await expect(editor(page).locator('[data-form-array-item="cc"]')).toHaveCount(0);
+    await openMailOptions(editor(page));
     await expect(editor(page)).toContainText('Replacement draft'); await expect(watchChoice(page)).not.toBeChecked();
-    await expect(editor(page).getByRole('button', { name: 'Draft with AI', exact: true })).toBeVisible();
+    await openMailAi(editor(page));
+    await expect(editor(page).getByRole('button', { name: 'Revise with AI', exact: true })).toBeVisible();
     await editor(page).locator('[data-form-array-item="to"]').fill('new-alex@example.test'); await watchChoice(page).check();
     await expect(keep(page)).not.toBeChecked(); await keep(page).check();
     await editor(page).getByRole('button', { name: 'Send', exact: true }).click(); await expect(editor(page)).toHaveCount(0);
@@ -64,6 +67,7 @@ test('preserves owner edits and explicit task consent through a delayed context 
     await expect.poll(() => f.isHeld()).toBe(true);
     const body = editor(page).getByRole('textbox', { name: 'Body', exact: true }); await body.fill('Replacement with the owner’s edits.');
     f.release(); await expect(body).toHaveValue('Replacement with the owner’s edits.'); await expect(body).toBeFocused();
+    await openMailOptions(editor(page));
     await editor(page).locator('[data-form-array-item="to"]').fill('new-alex@example.test'); await watchChoice(page).check(); await keep(page).check();
     await editor(page).getByRole('button', { name: 'Save draft', exact: true }).click(); await expect(editor(page).locator('[data-mail-draft-status]')).toContainText('Draft saved.');
     await editor(page).getByRole('button', { name: 'Cancel', exact: true }).click(); await expect(editor(page)).toHaveCount(0);
@@ -78,6 +82,7 @@ test('keeping a new watch without task consent leaves the existing task on its f
   const f = await boot(page);
   try {
     await manager(page).getByRole('button', { name: 'Draft replacement', exact: true }).click();
+    await openMailOptions(editor(page));
     await editor(page).locator('[data-form-array-item="to"]').fill('new-alex@example.test'); await watchChoice(page).check(); await expect(keep(page)).not.toBeChecked();
     await editor(page).getByRole('button', { name: 'Send', exact: true }).click(); await expect(editor(page)).toHaveCount(0);
     await f.compose.answer('approve'); f.compose.syncSent(); await f.compose.send().sweep();

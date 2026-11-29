@@ -54,11 +54,11 @@ export const projectReferenceLabel = (id: string, response: WorkEntityGetRpcResp
 export const taskReferenceLabel = (id: string, response: WorkEntityGetRpcResponse, sources: readonly SourceRegistration[]) => referenceLabel('task', id, response, sources);
 
 type Dependencies<K extends Kind> = { search?: Search; get?: Get<K>; recent?: RecentReferenceChoices; sources: () => readonly SourceRegistration[]; changed: () => void;
-  clearArrayItem: (field: string, index: number) => void };
+  clearArrayItem: (field: string, index: number) => void; currentId?: () => string | undefined };
 
 /** A dialog owns its pickers and label reads. Repaints reattach the same
  * handles, preserving a typed query; array removals migrate remaining slots. */
-const createWorkReferencePickers = <K extends Kind>(kind: K, deps: Dependencies<K> & { currentTaskId?: () => string | undefined }) => {
+const createWorkReferencePickers = <K extends Kind>(kind: K, deps: Dependencies<K>) => {
   type Entry = { shell: HTMLElement; handle: RefPicker.RefPickerHandle; selection: RefPicker.RefPickerSelection | null; rejection?: string; field?: string; index?: number };
   type Snapshot = { selection: RefPicker.RefPickerSelection | null; query: string; rejection?: string };
   const entries = new Map<string, Entry>(), names = new Map<string, Lookup>(), shifted = new Map<string, Snapshot>();
@@ -109,8 +109,18 @@ const createWorkReferencePickers = <K extends Kind>(kind: K, deps: Dependencies<
       paintAll();
     })();
   };
-  const excluded = (key: string): Set<string> => new Set(kind === 'task'
-    ? [deps.currentTaskId?.(), ...[...entries].filter(([other]) => other !== key).map(([, entry]) => entry.handle.getValue()?.id)].filter((id): id is string => Boolean(id)) : []);
+  const excluded = (key: string): Set<string> => {
+    const ids = new Set<string>();
+    const currentId = deps.currentId?.();
+    if (currentId) ids.add(currentId);
+    if (kind === 'task') {
+      for (const [other, entry] of entries) {
+        const selected = entry.handle.getValue();
+        if (other !== key && selected) ids.add(selected.id);
+      }
+    }
+    return ids;
+  };
   return { reset, getHandle: (key: string) => entries.get(key)?.handle,
     captureBeforeRender() {
       focused = undefined;
@@ -169,7 +179,8 @@ const createWorkReferencePickers = <K extends Kind>(kind: K, deps: Dependencies<
             // were open. Recheck at commit before the host captures any id.
             if (selection && excluded(key).has(selection.id)) {
               currentEntry.handle.setValue(currentEntry.selection);
-              currentEntry.rejection = selection.id === deps.currentTaskId?.() ? 'A task cannot depend on itself.' : 'This task is already selected.';
+              currentEntry.rejection = kind === 'project' ? 'Choose a different project as the parent.'
+                : selection.id === deps.currentId?.() ? 'A task cannot depend on itself.' : 'This task is already selected.';
               paint(currentEntry); return;
             }
             currentEntry.selection = selection; currentEntry.rejection = undefined;
@@ -199,4 +210,5 @@ const createWorkReferencePickers = <K extends Kind>(kind: K, deps: Dependencies<
 };
 
 export const createWorkProjectPickers = (deps: Dependencies<'project'>) => createWorkReferencePickers('project', deps);
-export const createWorkTaskPickers = (deps: Dependencies<'task'> & { currentTaskId: () => string | undefined }) => createWorkReferencePickers('task', deps);
+export const createWorkTaskPickers = ({ currentTaskId, ...deps }: Dependencies<'task'> & { currentTaskId: () => string | undefined }) =>
+  createWorkReferencePickers('task', { ...deps, currentId: currentTaskId });

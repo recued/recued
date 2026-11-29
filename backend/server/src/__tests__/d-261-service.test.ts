@@ -11,6 +11,7 @@ import { createInternalToolRegistry } from '@recued/middleware/internal-tool-reg
 import { createAuditLogStore, createCheckpointStore, createCommitStore, type AuditEntry } from '@recued/storage';
 import type { Checkpoint, Commit } from '@recued/contracts';
 import { RpcError, isMcpInboundTokenToolAuthorized, opGrantEntry, preapprovalChildPath, type MailDraft } from '@recued/contracts';
+import { parseMailDraftCreate, type StepMeta } from '@recued/contracts';
 import type { IngredientManifest, PreparePreapproval, PreapprovalDecisionRequest, PreapprovalInspection, PreapprovalReview, RecipeDefinition } from '@recued/contracts';
 import { createManifestRegistry } from '../manifest-loader.js';
 import { createRecipeStore } from '../recipe-store.js';
@@ -390,6 +391,23 @@ if (existsSync(process.argv[2] + '.fail')) process.exit(1); process.stdout.write
 };
 
 describe('D-261 production preparation and owner-decision service', () => {
+  // D-408 slice 7c — the owner's "Save" on Telegram goes through the kernel draft door as a run from that chat.
+  it('D-408 slice 7c — a Telegram run from the owner saves the owner\'s draft, once per key; the mailbox says why it cannot', async () => {
+    const f = await fixture('ask', false, true, true);
+    const meta = { execution_source: { channel: 'messenger', actor: 'user_self', vendor: 'telegram', from: '42' } } as StepMeta;
+    const request = parseMailDraftCreate({ idempotency_key: 'chat-reply:answer-1', content: { sender_mail_instance: 'work',
+      to: ['anna@example.com'], subject: 'Re: Lease renewal', body: 'Two years works for me.', body_format: 'text',
+      in_reply_to: '<offer@example.test>', references: ['<offer@example.test>'] } });
+    const saved = await f.execution.mailDraft!('create', request, meta) as MailDraft;
+    expect(saved).toMatchObject({ revision: 1, origin_contract_id: null,
+      content: { to: ['anna@example.com'], subject: 'Re: Lease renewal', in_reply_to: '<offer@example.test>' } });
+    const again = await f.execution.mailDraft!('create', request, meta) as MailDraft;
+    expect(again.draft_id).toBe(saved.draft_id);
+    // The fixture's mailbox takes no drafts: the copy is refused, with the reason the owner sees.
+    await expect(f.execution.mailDraftSaveToMailbox!({ draft_id: saved.draft_id }, meta))
+      .rejects.toMatchObject({ code: 'MAIL_DRAFT_NOT_CAPABLE' });
+  });
+
   // D-201 Slice 10AZ (10AW finding 1) — what the production runtime answers a
   // run with no pre-approval. The restart keeps read `resume`'s answer, and the
   // harnesses that drive them wire a runtime giving these answers

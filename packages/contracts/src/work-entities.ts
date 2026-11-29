@@ -196,6 +196,8 @@ export interface Task extends SourceRowIdentity {
    *  display/inspection metadata; no semantics attached. */
   progress?: number;
   due_at?: number;
+  /** Returned with task detail and mutations on a Recued repeat series. */
+  repeat_series?: import('./task-repeat.js').TaskRepeatSnapshot;
   priority?: TaskPriority;
   created_at: number;
   updated_at: number;
@@ -971,6 +973,8 @@ export interface ProjectUpdateInput {
   target_completion_at?: number;
   related_contact_ids?: readonly string[];
   parent_project_id?: string;
+  /** Remove the saved parent project. Omit to preserve it during other edits. */
+  clear_parent_project?: boolean;
   source_extension_blob?: Record<string, unknown>;
 }
 

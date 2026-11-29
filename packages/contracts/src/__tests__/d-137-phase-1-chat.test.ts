@@ -437,6 +437,7 @@ describe('D-137 P1 — CHAT_RPC_METHODS closed list (§ Wire A)', () => {
       'chat.messages.search',
       'chat.session.get',
       'chat.session.create',
+      'chat.session.branch',
       'chat.session.rename',
       'chat.session.delete',
       'chat.session.export',
@@ -766,12 +767,13 @@ describe('D-137 P1 — CHAT_SESSION_CHANGED_FIELDS closed list (§ Wire A)', () 
 });
 
 describe('D-137 P1 — CHAT_TABLES inventory', () => {
-  it('lists the core thread tables plus durable reviewed-action recovery', () => {
+  it('lists the thread, reviewed-action and branch recovery tables', () => {
     expect(CHAT_TABLES).toEqual([
       'chat_sessions',
       'chat_messages',
       'chat_plans',
+      'chat_session_branches',
     ]);
-    expect(CHAT_TABLE_SET.size).toBe(3);
+    expect(CHAT_TABLE_SET.size).toBe(CHAT_TABLES.length);
   });
 });

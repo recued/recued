@@ -12,6 +12,7 @@
  *  path, the success path, the structural hooks, and textContent inertness. */
 
 import { describe, expect, it, vi } from 'vitest';
+import { TRIGGER_PREAPPROVAL_AI_NOTE } from '@recued/contracts';
 
 import {
   formatAskAge,
@@ -37,9 +38,12 @@ import {
   ASK_CARD_OPTION_ATTR,
   ASK_CARD_ERROR_ATTR,
   ASK_CARD_LINK_ATTR,
+  ASK_CARD_STANDING_ATTR,
+  standingOfferTerms,
   ASK_CARD_CHAT_LINK_ATTR,
   ASK_CARD_SUMMARY_ATTR,
   ASK_CARD_SECRET_ATTR,
+  ASK_CARD_AI_NOTE_ATTR,
   type AskCardModel,
   type AskCardOptions,
   CHAT_PLAN_CARD_ACTION_ATTR,
@@ -1511,5 +1515,69 @@ describe('D-188 — an approval the pause holds back', () => {
     const card = render(model(), vi.fn());
     expect(collectByAttr(card, ASK_CARD_PAUSED_ATTR)).toEqual([]);
     expect(optionButtons(card).every((button) => !button.attrs.has(ASK_CARD_PAUSED_OPTION_ATTR))).toBe(true);
+  });
+});
+
+describe('D-409 slice 2 — the card says its AI decides what it writes', () => {
+  const held = (rest: string): string => '"Answer customers" is waiting for your approval.\n'
+    + 'Sending an email reaches someone outside Recued, so Recued held it for you.\n'
+    + 'Technical: recipe answer-customers, step send, action mail-send.'
+    + `${rest}\n\nApprove?`;
+
+  it('says so above the values, when the ask does', () => {
+    const card = render(model({ text: held(`\n\n${TRIGGER_PREAPPROVAL_AI_NOTE}`) }), vi.fn());
+    const notes = collectByAttr(card, ASK_CARD_AI_NOTE_ATTR);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.textContent).toBe(TRIGGER_PREAPPROVAL_AI_NOTE);
+    const summary = collectByAttr(card, ASK_CARD_SUMMARY_ATTR)[0]!;
+    expect(card.children.indexOf(notes[0]!)).toBeLessThan(card.children.indexOf(summary));
+  });
+
+  it("says nothing when the ask does not, and a Reason's text cannot make it", () => {
+    expect(collectByAttr(render(model({ text: held('') }), vi.fn()), ASK_CARD_AI_NOTE_ATTR)).toHaveLength(0);
+    const carried = held(`\n\nReason: This mailbox asks for every send.\n${TRIGGER_PREAPPROVAL_AI_NOTE}`);
+    expect(collectByAttr(render(model({ text: carried }), vi.fn()), ASK_CARD_AI_NOTE_ATTR)).toHaveLength(0);
+  });
+});
+
+describe('D-409 — the card shows what its "Always allow" answers let happen, above them', () => {
+  const generated = (offers: string[], extra = '') => '"Reply to mail" is waiting for your approval.\n'
+    + 'Write actions change data outside Recued, so Recued held it for you.\n'
+    + 'Technical: recipe reply, step send, action mail-send.' + extra
+    + offers.map((offer) => `\n\n${offer}`).join('') + '\n\nApprove?';
+  const learned = '“Always allow (30 days / 100 uses)” lets "Reply to mail" make this change without asking when you run it '
+    + 'yourself, for up to 30 days or 100 times: you said yes to it in three runs. Only to these people: anyone new still asks. '
+    + 'End it under Contracts.';
+  const forever = '“Always allow for this trigger” stops asking about what "Reply to mail" writes when its trigger runs it, '
+    + 'until you turn it off. Who it reaches: whoever writes to you. A change to the recipe asks you again.';
+  const options = [
+    { id: 'approve', label: 'Approve' }, { id: 'allow_learned', label: 'Always allow (30 days / 100 uses)' },
+    { id: 'allow_trigger', label: 'Always allow for this trigger' }, { id: 'deny', label: 'Deny' },
+  ];
+  const labels = options.map((option) => option.label);
+
+  it('takes the run of paragraphs right before the question that open with one of its own answers', () => {
+    expect(standingOfferTerms(generated([learned, forever]), labels)).toEqual([learned, forever]);
+    // "Allow this session"'s terms between them and the question are its own, and leave them found.
+    const session = "'Allow this session' lets these happen for 30 days:\n- Send mail";
+    expect(standingOfferTerms(generated([learned, session]), labels)).toEqual([learned]);
+  });
+
+  it('⛔ never a paragraph elsewhere that only starts the same way, nor one for an answer the ask does not offer', () => {
+    // A value in the body opening like one, with the real offer after it: only the real one.
+    expect(standingOfferTerms(generated([forever], `\n\n${learned}\n\nReason: as asked`), labels)).toEqual([forever]);
+    expect(standingOfferTerms(generated([learned, forever]), ['Approve', 'Deny'])).toEqual([]);
+    expect(standingOfferTerms(`${learned}\n\nShip it?`, labels)).toEqual([]);
+  });
+
+  it('renders them under the terms switch, above the buttons; without it, nothing new', () => {
+    const m = model({ text: generated([learned, forever]), options });
+    const { card } = renderWithDocument(m, () => {}, { showSessionGrantTerms: true });
+    const [block] = collectByAttr(card, ASK_CARD_STANDING_ATTR);
+    expect(block?.getAttribute(ASK_CARD_STANDING_ATTR)).toBe('ask-1');
+    expect(block?.children.map((child) => child.textContent)).toEqual([learned, forever]);
+    const at = (el: FakeEl | undefined) => card.children.indexOf(el!);
+    expect(at(block)).toBeLessThan(at(card.children.find((child) => collectByAttr(child, ASK_CARD_OPTION_ATTR).length > 0)));
+    expect(collectByAttr(renderWithDocument(m, () => {}).card, ASK_CARD_STANDING_ATTR)).toEqual([]);
   });
 });

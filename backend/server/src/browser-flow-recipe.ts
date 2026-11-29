@@ -84,7 +84,9 @@ export const recipeFromBrowserFlow = (flow: { flow_id: string; steps: readonly E
       value = `{{config.${key}}}`;
     }
     if (step.do === 'seek') return { do: 'seek', selector, at_seconds: step.at_seconds };
-    return step.do === 'click' ? { do: 'click', selector, ...(step.count === 2 ? { count: 2 } : {}) }
+    return step.do === 'click' ? { do: 'click', selector, ...(step.count === 2 ? { count: 2 } : {}),
+      ...(step.point !== undefined ? { point: step.point } : {}),
+      ...(step.modifiers !== undefined ? { modifiers: step.modifiers } : {}) }
       : step.do === 'press' ? { do: 'press', selector, key: step.key ?? 'Enter' }
         : step.do === 'submit' ? (value !== undefined ? { do: 'type', selector, value, submit: true } : { do: 'submit', selector })
           : step.do === 'pick' ? { do: 'type', selector, value: value!, pick: step.pick ?? '' }

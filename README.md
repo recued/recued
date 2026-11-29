@@ -133,6 +133,28 @@ read. A Linux desktop session installs a user unit and needs no root.
   needs no Recued connection; connect when you want to read and save Kitchen
   drafts.
 
+## Plugins for AI apps
+
+Ready-made installs connect an AI app to your server. Each one still needs a
+contract for the app, and the contract's key.
+
+- **Claude Code:** `claude plugin marketplace add recued/claude-plugins`,
+  then `claude plugin install recued@recued`.
+- **Gemini CLI:** `gemini extensions install https://github.com/recued/gemini-recued`.
+- **Codex:** `codex plugin marketplace add recued/agent-plugin`, then
+  `codex plugin add recued@recued`.
+- **Hermes:** `hermes plugins install recued`.
+- **OpenClaw:** `openclaw skills install @recued/recued`, then add the server
+  as its [ClawHub page](https://clawhub.ai/recued/skills/recued) shows.
+- **DeepSeek Harness:** `dsh plugin --profile web add github:recued/dsh-recued`.
+- **Raycast:** install Recued from the Model Context Protocol Registry in
+  Raycast.
+- **Any app that reads skills:** `npx skills add recued/skills` adds the skill
+  alone.
+
+What each one asks for is in
+[Connect to Recued](https://recued.com/docs/guides/connect-to-recued/#ready-made-installs).
+
 ## Packs
 
 A pack is a JSON file. It says how to connect to any resource: a CLI, a SaaS,

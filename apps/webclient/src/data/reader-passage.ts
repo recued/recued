@@ -24,7 +24,8 @@ interface Return<View> { hash: string; passage: ReaderPassage; view: View; actio
 const returns = new WeakMap<Document, WeakMap<object, Return<unknown>>>();
 export const trackReaderPassageRoute = (doc: Document, owner: object, hash: string): void => {
   const saved = returns.get(doc)?.get(owner);
-  if (saved && hash !== saved.hash && !/^#chat(?:\/|$)/u.test(hash)) returns.get(doc)?.delete(owner);
+  // D-408 — an email's question passes through its thread Chat's address, which Mail replaces with the Chat's.
+  if (saved && hash !== saved.hash && !/^#(?:chat(?:\/|$)|mail\/thread-chat\/)/u.test(hash)) returns.get(doc)?.delete(owner);
 };
 
 /** One ephemeral quote, owned by this reader and connection. Nothing is written

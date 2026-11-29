@@ -1,5 +1,14 @@
 import type { MailForwardContext, MailReplyContext } from './types.js';
 
+/** A single RFC Message-ID, in the canonical spelling used for reply drafts. */
+export const normalizeMailReplyMessageId = (value: unknown): string | null => {
+  if (typeof value !== 'string' || value.length > 998) return null;
+  const bare = value.trim().replace(/^<([^<>]+)>$/, '$1');
+  const id = `<${bare}>`;
+  return /^[^\s<>@]+@[^\s<>@]+$/u.test(bare) && !/[\u0000-\u001f\u007f]/u.test(bare)
+    && new TextEncoder().encode(id).length <= 998 ? id : null;
+};
+
 export interface MailConversationScope { thread_id: string | null; incarnation: string }
 export interface MailMessageRef {
   slug: string;
@@ -8,6 +17,11 @@ export interface MailMessageRef {
   conversation?: MailConversationScope;
   /** Reopening an email from a reminder must retain its saved identity. */
   expected_reminder_ref?: import('../reminder.js').ReminderMailReference;
+}
+/** Resolve a saved reply's RFC header within its sending mailbox. */
+export interface MailReplyOriginalRequest {
+  slug: string;
+  rfc_message_id: string;
 }
 export interface MailMessageAttachmentsRequest extends MailMessageRef {
   expected_incarnation?: string;
@@ -63,6 +77,8 @@ export interface MailConversationSnapshot {
 /** A bounded, plain-text owner read. No provider state is changed. */
 export interface MailMessageSnapshot extends MailMessageRef {
   reminder_ref?: import('../reminder.js').ReminderMailReference;
+  /** The original Message-ID when it identifies just this message in this mailbox. */
+  reply_draft_message_id?: string;
   from: string;
   to: string[];
   cc: string[];

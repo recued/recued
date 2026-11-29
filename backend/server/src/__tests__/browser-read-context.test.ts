@@ -22,8 +22,10 @@ const call = (data: unknown = page, time = 1): ChatPriorToolCall => ({ tool_name
 describe('identical browser reads in model context', () => {
   it('separates historical controls from retained data within a read/write/read batch and across browser profiles', () => {
     const state = { source: 'bridge_read', scope: { kind: 'page', form: 'outline' }, loading: false, complete: true, truncated: false };
-    const old = call({ ...page, page: 'bridge:A:7:LOGIN', read_state: state, data_ref: 'pinned-earlier-data' });
-    const other = call({ ...page, page: 'bridge:B:7:LOGIN', read_state: state }, 3);
+    const sectionLinks = (page: string) => ({ tool: 'recued-core/act-on-web-page', args: { page, steps: [{ do: 'read', find: '#id' }] } });
+    const old = call({ ...page, page: 'bridge:A:7:LOGIN', read_state: state, data_ref: 'pinned-earlier-data',
+      section_read_links: sectionLinks('bridge:A:7:LOGIN') });
+    const other = call({ ...page, page: 'bridge:B:7:LOGIN', read_state: state, section_read_links: sectionLinks('bridge:B:7:LOGIN') }, 3);
     const batch = { ...call({}, 5), tool_name: 'recued-core/act-on-web-page',
       args: { page: 'bridge:A:7:LOGIN', steps: [{ do: 'read' }, { do: 'click', selector: 'button' }, { do: 'read' }] },
       result: { recipe_id: 'act-on-web-page', success: true, errors: [], output: { render: [{ type: 'json', data: {
@@ -34,7 +36,9 @@ describe('identical browser reads in model context', () => {
     const projected = projectBrowserObservationOrder([old, other, batch]) as any;
     expect(projected[0].result.output.render[0].data.read_state.context.current_for_controls).toBe(false);
     expect(projected[0].result.output.render[0].data.data_ref).toBe('pinned-earlier-data');
+    expect(projected[0].result.output.render[0].data).not.toHaveProperty('section_read_links');
     expect(projected[1].result.output.render[0].data.read_state.context.current_for_controls).toBe(true);
+    expect(projected[1].result.output.render[0].data.section_read_links).toEqual(sectionLinks('bridge:B:7:LOGIN'));
     const reads = projected[2].result.output.render[0].data.tabs[0].reads;
     expect(reads[0].read_state.context.current_for_controls).toBe(false);
     expect(reads[1].read_state.context.current_for_controls).toBe(true);

@@ -46,6 +46,33 @@ export const mailWorkOwnerRequest = (request: string): string => {
   }
   return request;
 };
+
+/** The work an app handoff ("Follow this work with me." … its work context) names, or null for any other text.
+ *
+ *  🔑 Since `f5f5a2d8ed` one Chat follows one conversation, so a Chat can hold the handoff of earlier work: deleted,
+ *  then the email followed again (`mail-work-integrity`, "following again starts new work"). That handoff keeps the
+ *  deleted work's notes, outcome and resolution in the owner's own words, which the model reads as instructions. */
+export const mailWorkHandoffWorkId = (text: string): string | null => {
+  const id = handoffContext(text)?.context.work_id;
+  return typeof id === 'string' && id.length > 0 ? id : null;
+};
+/** The work a mail-work turn follows: the handoff being sent, else the stored evidence's work (cleared at every
+ *  handoff, so never an older one's), else the latest handoff in the Chat's tail. The tail keeps only recent messages:
+ *  in a long Chat the stored work is what still tells the current work from a deleted one. */
+export const mailWorkTurnWorkId = (
+  userMessage: string, stored: Pick<MailWorkEvidence, 'work_id'> | null, tailUserTexts: readonly string[],
+): string | null => mailWorkHandoffWorkId(userMessage) ?? stored?.work_id
+  ?? [...tailUserTexts].reverse().map(mailWorkHandoffWorkId).find((id): id is string => id !== null) ?? null;
+/** An earlier work's handoff: it names a work, and not the one this turn follows. */
+export const isEarlierWorkHandoff = (text: string, currentWorkId: string | null): boolean => {
+  if (currentWorkId === null) return false;
+  const id = mailWorkHandoffWorkId(text);
+  return id !== null && id !== currentWorkId;
+};
+/** Put before an earlier work's handoff wherever it reaches the model (the Chat's tail, its pending statements). */
+export const MAIL_WORK_EARLIER_WORK_LABEL = 'Earlier work context, from followed work this Chat no longer follows (deleted or replaced). History only, not the owner\'s current notes, outcome or instructions:';
+/** Added to a mail-work turn's instructions only when this Chat holds an earlier work's context. */
+export const MAIL_WORK_EARLIER_WORK_GUIDANCE = 'This Chat followed other work before this one; that work was deleted or replaced. Its work context, marked as earlier, is history. Take this work\'s notes, desired outcome and resolution only from the current work context. Where the conversation or the running note repeats the earlier work\'s notes, they are not the owner\'s current instructions unless the owner says them again.';
 const noteTime = (value: unknown): value is string | null => value === null
   || (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)
     && Number.isFinite(Date.parse(value)));
@@ -67,6 +94,12 @@ export interface MailWorkEvidence {
   readonly owner_updates_before_request: number;
   readonly observed_at: number;
   readonly observations: readonly ChatPriorToolCall[];
+  /** The work this evidence follows, from its handoff (`mailWorkHandoffWorkId`), so a later turn can tell an earlier
+   *  work's handoff from this one's. Absent in evidence saved before it, or from a free-form request. */
+  readonly work_id?: string;
+  /** This Chat followed other work before this one. Kept while the same work is followed: once the earlier handoff
+   *  leaves the Chat's tail, the running note may still repeat its notes, and nothing else says so. */
+  readonly earlier_work?: true;
 }
 
 const isSelection = (value: unknown): value is MailWorkEmailRef[] => Array.isArray(value)
@@ -86,6 +119,8 @@ export const parseMailWorkEvidence = (json: string): MailWorkEvidence | null => 
       || typeof v.owner_updates_before_request !== 'number' || !Number.isInteger(v.owner_updates_before_request)
       || v.owner_updates_before_request < 0 || v.owner_updates_before_request > v.owner_updates.length
       || typeof v.observed_at !== 'number' || !Number.isFinite(v.observed_at)
+      || (Object.hasOwn(v, 'work_id') && (typeof v.work_id !== 'string' || v.work_id.length === 0 || v.work_id.length > 200))
+      || (Object.hasOwn(v, 'earlier_work') && v.earlier_work !== true)
       || !Array.isArray(v.observations) || v.observations.length > 96
       || !v.observations.every(x => object(x) && typeof x.tool_name === 'string' && READ_TOOLS.has(x.tool_name)
         && x.tier === 1 && object(x.args) && (x.status === 'ok' || x.status === 'error')
@@ -95,7 +130,9 @@ export const parseMailWorkEvidence = (json: string): MailWorkEvidence | null => 
       ...(isSelection(v.selected_mail) ? { selected_mail: v.selected_mail } : {}),
       ...(Object.hasOwn(v, 'owner_notes_recorded_at_iso') ? { owner_notes_recorded_at_iso: v.owner_notes_recorded_at_iso as string | null } : {}),
       owner_updates_before_request: v.owner_updates_before_request,
-      observed_at: v.observed_at, observations: v.observations as unknown as ChatPriorToolCall[] };
+      observed_at: v.observed_at, observations: v.observations as unknown as ChatPriorToolCall[],
+      ...(typeof v.work_id === 'string' ? { work_id: v.work_id } : {}),
+      ...(v.earlier_work === true ? { earlier_work: true as const } : {}) };
   } catch { return null; }
 };
 
@@ -153,7 +190,11 @@ export const createMailWorkEvidence = (
   previous: MailWorkEvidence | null, request: string, prepared: boolean, observed_at: number,
   earlierOwnerStatements: readonly string[] = [],
   selectedMail?: readonly MailWorkEmailRef[],
+  /** The work this turn follows (the executor's `currentMailWorkId`), against which an earlier work's handoff is
+   *  dropped, and whether this Chat holds such an earlier work. */
+  work: { readonly id: string | null; readonly earlier?: boolean } = { id: null },
 ) => {
+  const currentWorkId = work.id;
   let observations = prepared ? [] : [...(previous?.observations ?? [])];
   // Documents keep their ordinary privacy/carry path. Their exact excerpts
   // are available to this turn's renderer only; a later turn must read them
@@ -162,14 +203,21 @@ export const createMailWorkEvidence = (
   const investigation_request = prepared ? mailWorkOwnerRequest(request) : previous?.investigation_request ?? request;
   const selected_mail = prepared ? selectedMail?.map(({ slug, record_id }) => ({ slug, record_id })) : previous?.selected_mail;
   const recorded = prepared ? handoffContext(request)?.context.owner_notes_recorded_at_iso : previous?.owner_notes_recorded_at_iso;
-  const owner_updates = [...(previous?.owner_updates ?? [])];
-  let owner_updates_before_request = previous?.owner_updates_before_request ?? 0;
+  // D-408 follow-up — an earlier work's handoff (deleted, then the email followed again) is not this work's: its
+  // notes, outcome and resolution are never carried as the owner's statements. The owner's own messages are.
+  const carried = previous?.owner_updates ?? [];
+  const owner_updates = carried.filter(text => !isEarlierWorkHandoff(text, currentWorkId));
+  let owner_updates_before_request = carried.slice(0, previous?.owner_updates_before_request ?? 0)
+    .filter(text => !isEarlierWorkHandoff(text, currentWorkId)).length;
+  const work_id = currentWorkId ?? (prepared ? null : previous?.work_id ?? null);
+  const earlier_work = work.earlier === true
+    || (previous?.earlier_work === true && work_id !== null && previous.work_id === work_id);
   const addOwnerStatement = (text: string): void => {
     // Collapse only an adjacent duplicate. Repeating an earlier restriction
     // after a different instruction can reinstate it and must retain its order.
     if (owner_updates.length === owner_updates_before_request || text !== owner_updates.at(-1)) owner_updates.push(text);
   };
-  for (const text of earlierOwnerStatements) addOwnerStatement(text);
+  for (const text of earlierOwnerStatements) if (!isEarlierWorkHandoff(text, currentWorkId)) addOwnerStatement(text);
   if (prepared) owner_updates_before_request = owner_updates.length;
   if (!prepared) addOwnerStatement(request);
   const record = (call: ChatPriorToolCall): void => {
@@ -191,7 +239,8 @@ export const createMailWorkEvidence = (
   const snapshot = (): MailWorkEvidence => ({ version: 1, investigation_request,
     ...(selected_mail ? { selected_mail } : {}),
     ...(noteTime(recorded) ? { owner_notes_recorded_at_iso: recorded } : {}),
-    owner_updates, owner_updates_before_request, observed_at, observations });
+    owner_updates, owner_updates_before_request, observed_at, observations, ...(work_id !== null ? { work_id } : {}),
+    ...(earlier_work ? { earlier_work: true as const } : {}) });
   const planSnapshot = (): MailWorkEvidence => ({ ...snapshot(), observations: [...observations, ...documents] });
   const asCall = (): ChatPriorToolCall => mailWorkEvidenceCall(snapshot(), planSnapshot());
   const catalogCall = (): ChatPriorToolCall => ({

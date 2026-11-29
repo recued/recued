@@ -108,7 +108,11 @@ describe('opt-in reply-arrived alerts', () => {
     await f.service.check(f.watch.id); await f.runtime.tick(); expect(f.notify).not.toHaveBeenCalled(); expect(f.draftCount()).toBe(0);
     f.add({ record_id: 'ordinary', source_id: 'ordinary-source', received_at: f.now() + 2 });
     await f.service.check(f.watch.id); await f.runtime.tick(); await f.makeRuntime().tick(); expect(f.notify).toHaveBeenCalledTimes(1);
-    expect((await f.service.getReply({ id: f.watch.id })).mail_ref.record_id).toBe('ordinary');
+    const { mail_ref } = await f.service.getReply({ id: f.watch.id });
+    expect(mail_ref.record_id).toBe('ordinary');
+    // D-408 slice 7b — the alert names the reply by its ids, never its words, so a reply to it on Telegram reads it.
+    expect(f.notify.mock.calls[0]![0]).toMatchObject({ mail_ref: { slug: mail_ref.slug, record_id: 'ordinary' } });
+    expect(JSON.stringify(f.notify.mock.calls[0]![0])).not.toContain('ordinary-source');
   });
   it('honors quiet hours and pause, then persists one private alert and delegates channels once across restarts', async () => {
     const f = await fixture(), replied = await receive(f); f.quiet(true); await f.runtime.tick();

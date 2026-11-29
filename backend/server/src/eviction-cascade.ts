@@ -6,12 +6,23 @@
  *    cache       → LRU eviction on L1 + L2
  *    audit       → retention pruner (age-based, then size-based)
  *    cache       → orphan CAS sweep of the ENCRYPTED cache_blobs root
- *                  (keepset = cache ∪ collection references)
+ *                  (keepset = cache ∪ collection references; the collection
+ *                  reader also holds a Reception drop's bytes while its record
+ *                  is the only way to them, 2026-11-28 — the owner: "the disk
+ *                  runs short, let it failed out loud for now … deletion or
+ *                  purging require more consideration")
  *    shared_store → orphan CAS sweep of the ENCRYPTED blobs root
  *                  (keepset = shared ∪ annotation references)
  *    vault       → no reclaim (per-publisher quota is the gate)
  *    account_store → no reclaim (user-writable; cleared by user or sync)
  *    schedules   → no reclaim (user content; listed and deleted manually)
+ *    collection:* → no reclaim. The owner's copies (mail, calendar, files) are
+ *                  deleted by the owner, in Settings ▸ Server ▸ Storage (D-403
+ *                  ruling 1: "manual for owner to take action"). Mail ran its
+ *                  age-based retention here until 2026-11-27, deleting the
+ *                  mailbox's old mail on its own once the mailbox passed 80% of a
+ *                  fixed 512 MB; mail and calendar now take what the disk allows
+ *                  (`storage/disk-room.ts`), and a full disk holds their sync.
  *
  *  Reclaim tuning:
  *   - **Debounce:** one pass per surface per `cascade.debounce_window_s`
@@ -36,8 +47,6 @@ import type { AuditRetention } from './audit-retention.js';
 import type { BlobStore } from './storage/blob-store.js';
 import type { CacheStore } from '@recued/cache';
 import type Database from 'better-sqlite3';
-import type { CollectionRegistry } from './collections/registry.js';
-import type { CollectionPlatform } from '@recued/contracts';
 
 export interface CascadeConfig {
   /** Cooldown between reclaim attempts on the same surface. Default 60s. */
@@ -85,12 +94,6 @@ export interface EvictionCascadeDeps {
   annotationBlobRefs?: () => Set<string>;
   /** Audit retention orchestrator (Commit 7). */
   auditRetention?: AuditRetention;
-  /** Phase D collection registry. When wired, `collection:{platform}:{slug}`
-   *  surface pressure events run the per-collection age-based pruner
-   *  inline. Without it, collection surfaces report `not_evictable`
-   *  even when they're mail — file collections always report
-   *  not_evictable (user owns the filesystem; no auto-delete). */
-  collectionRegistry?: CollectionRegistry;
   /** Live config — read on each pass so runtime reconfigure
    *  propagates without restart. */
   config: () => CascadeConfig;
@@ -121,34 +124,9 @@ export interface EvictionCascade {
   close(): Promise<void>;
 }
 
+/** The only surfaces a reclaim may delete from. Every `collection:*` surface (the owner's mail,
+ *  calendar and file copies) is left to the owner (D-403). */
 const EVICTABLE_SURFACES = new Set(['cache', 'audit', 'shared_store']);
-
-const COLLECTION_SURFACE_PREFIX = 'collection:';
-
-/** Break a `collection:{platform}:{slug}` surface name into its
- *  parts. Returns `null` when the shape doesn't match — callers
- *  treat the surface as a regular string in that case. */
-const parseCollectionSurface = (
-  surface: string,
-): { platform: CollectionPlatform; slug: string } | null => {
-  if (!surface.startsWith(COLLECTION_SURFACE_PREFIX)) return null;
-  const rest = surface.slice(COLLECTION_SURFACE_PREFIX.length);
-  const idx = rest.indexOf(':');
-  if (idx <= 0 || idx >= rest.length - 1) return null;
-  const platform = rest.slice(0, idx) as CollectionPlatform;
-  const slug = rest.slice(idx + 1);
-  if (platform !== 'mail' && platform !== 'file') {
-    return null;
-  }
-  return { platform, slug };
-};
-
-/** File collections are never auto-evictable (the user owns the
- *  filesystem). Mail runs age-based retention inline on pressure. (The
- *  Phase D webhook collection did too, until it was removed 2026-10-10.) */
-const isCollectionSurfaceEvictable = (
-  parsed: { platform: CollectionPlatform; slug: string },
-): boolean => parsed.platform === 'mail';
 
 /** Create the cascade, subscribe it to every gate's `onStateChange`,
  *  and wire the retention pruner + orphan sweep into the pipeline. */
@@ -196,12 +174,7 @@ export const createEvictionCascade = (
       };
     }
 
-    const collectionParsed = parseCollectionSurface(surface);
-    const isCollection = collectionParsed !== null;
-    const evictable = isCollection
-      ? isCollectionSurfaceEvictable(collectionParsed)
-      : EVICTABLE_SURFACES.has(surface);
-    if (!evictable) {
+    if (!EVICTABLE_SURFACES.has(surface)) {
       return {
         surface, ran: false, bytes_freed: 0, steps_run: [],
         success: false, reason_if_skipped: 'not_evictable',
@@ -272,9 +245,6 @@ export const createEvictionCascade = (
   ): Promise<ReclaimSummary> => {
     const steps_run: string[] = [];
     let bytes_freed = 0;
-    // Re-parse the surface for Phase D collection surfaces — scope
-    // local to this closure so the branch below has what it needs.
-    const collectionParsed = parseCollectionSurface(surface);
 
     try {
       if (surface === 'cache' && deps.cache) {
@@ -330,34 +300,6 @@ export const createEvictionCascade = (
           bytes_freed += freed;
           if (freed > 0) steps_run.push('orphan_cas_sweep');
         }
-      } else if (collectionParsed && deps.collectionRegistry) {
-        // Phase D: per-collection age-based retention fires inline on
-        // pressure. Mail only — file is handled by the
-        // not_evictable branch above.
-        const { platform, slug } = collectionParsed;
-        const collection = deps.collectionRegistry.get(platform, slug);
-        if (collection) {
-          const before = gate.info().used;
-          const result = await collection.runRetention();
-          if (result.skipped_reason !== 'retention_disabled') {
-            steps_run.push('collection_retention');
-          }
-          // Eager CAS cleanup for rows we just pruned. The global
-          // orphan sweep still exists for other cleanup paths
-          // (upsert-replaced blobs, partial deletes) but this pass
-          // reclaims the bytes synchronously so the gate recovers
-          // without waiting for the next cache/shared_store event.
-          // Collection bodies live in the encrypted cache_blobs root, so
-          // delete from there — NOT the separate shared root.
-          if (deps.cacheBlobs && result.blob_hashes_freed.length > 0) {
-            for (const hash of result.blob_hashes_freed) {
-              try { await deps.cacheBlobs.delete(hash); } catch { /* best-effort */ }
-            }
-            steps_run.push('collection_cas_delete');
-          }
-          const after = gate.info().used;
-          bytes_freed += Math.max(0, before - after);
-        }
       }
     } catch (_err) {
       // Pipeline failures surface via the audit activity caller writes
@@ -412,7 +354,8 @@ export const createEvictionCascade = (
   // (bin.ts creates the registry, then the cascade, then registers
   // per-collection gates as each MailCollection / FileCollection
   // boots). Auto-subscribe so the cascade never
-  // misses a state-change from a late-registered surface.
+  // misses a state-change from a late-registered surface: a collection is
+  // never reclaimed, but its time under pressure is still recorded.
   unsubscribes.push(
     deps.registry.onGateRegistered((gate) => {
       unsubscribes.push(gate.onStateChange(onEvent));

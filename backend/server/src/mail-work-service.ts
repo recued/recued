@@ -3,18 +3,27 @@ import { mailWorkSourcePlanSchema, renderMailWorkSourcePlan } from './mail-work-
 import { MAIL_WORK_SOURCE_ACTION_FORMAT, groundLinkedMailWorkClaims } from './mail-work-linked-source-review.js';
 import { mailWorkSourcePassages, type MailWorkQuoteSource } from './mail-work-source-recap.js';
 import { MAIL_WORK_SOURCE_CATALOG_NOTE } from './mail-work-evidence.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   KERNEL_AUTHOR, MAIL_WORK_CLAIM_KINDS, MAIL_WORK_REVIEW_TIMEOUT_MS, PII_ENTITY_MARKER_KEY, RpcError,
   mailWorkOwnerNotesRecordedAtIso,
   type CollectionRecord, type IngredientManifest, type MailWork, type MailWorkClaim,
   type MailWorkCreateRequest, type MailWorkDeleteRequest, type MailWorkDeleteResult, type MailWorkDetail,
-  type MailWorkEmailRef, type MailWorkListRequest, type MailWorkSearchResult, type MailWorkThread, type MailWorkUpdateRequest,
+  type MailWorkEmailRef, type MailWorkListRequest, type MailWorkSearchResult, type MailWorkThread,
+  type MailWorkThreadChatRequest, type MailWorkThreadChatResult, type MailWorkUpdateRequest,
+  type MailWorkChatThread, type MailWorkChatThreadsRequest, type MailWorkChatThreadsResult,
+  type MailWorkThreadChatStatus, type MailWorkThreadChatStatusRequest, MAIL_WORK_CHAT_THREAD_COUNT_MAX,
+  type MailWorkReviseDraftRequest, parseMailDraftId,
+  type MailWorkReplyPrepareSetRequest, type MailWorkReplyPrepareState, type ReminderMailReference,
 } from '@recued/contracts';
+import { storedReplyAutomation } from './collections/mail/reply-automation.js';
 import { holdsPiiAliasToken } from '@recued/transforms';
 import type { Collection } from './collections/types.js';
+import { linkedMailThroughBranches, type ReadLinkedMailThreads } from './chat-linked-mail.js';
 import type { MailWorkStore, StoredMailWork } from './storage/mail-work-store.js';
-import { mailWorkConflict } from './storage/mail-work-store.js';
+import {
+  mailThreadEnrollmentKey, mailThreadIdentity as threadKey, mailThreadLinkKey, mailWorkConflict, type MailThreadLocator,
+} from './storage/mail-work-store.js';
 import { mailFactAiFailure, type MailFactAiCall } from './mail-facts/ai-pass.js';
 import { mailEvidenceMetadata, mailReceivedAtIso } from './mail-evidence.js';
 import { renderMailWorkAction } from './mail-work-action-renderer.js';
@@ -39,11 +48,26 @@ export interface MailWorkServiceDeps {
   body: (record: CollectionRecord) => Promise<string | null>;
   ai?: MailFactAiCall;
   now?: () => number;
+  mailboxIncarnation?: (slug: string) => string | null;
   hasInvestigation?: (sessionId: string) => Promise<boolean>;
+  /** D-408 — the Chat a session was branched from; a branch shows its original's threads. */
+  chatBranchOrigin?: (sessionId: string) => string | undefined;
+  /** D-408 — when a Chat last answered (epoch ms), for what is new since. Undefined before its first answer. */
+  chatLastAnswerAt?: (sessionId: string) => Promise<number | undefined>;
+  /** D-408 slice 8 — a mailbox's own address, to tell a reply addressed to the owner. */
+  mailboxAddress?: (slug: string) => string | null;
+  /** D-408 slice 8 — where a Chat's "prepare an answer when a reply arrives" is kept. */
+  replyPrepare?: import('./mail-thread-reply-prepare.js').MailThreadReplyPrepareStore;
 }
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 const keyOf = (ref: MailWorkEmailRef): string => JSON.stringify([ref.slug, ref.record_id]);
-const threadKey = (thread: MailWorkThread): string => JSON.stringify([thread.slug, thread.thread_id, thread.thread_id === null ? thread.seed_record_id : null]);
+const threadLocator = ({ slug, thread_id, seed_record_id }: MailThreadLocator): MailThreadLocator => ({ slug, thread_id, seed_record_id });
+const chatSessionId = (stored: StoredMailWork): string => {
+  if (stored.chat_session_id !== undefined) return stored.chat_session_id;
+  // Older investigations opened Chat with a creation ID derived from the work ID.
+  const id = hash(`mail-work-chat-v1:${stored.work.id}`);
+  return `${id.slice(0, 8)}-${id.slice(8, 12)}-4${id.slice(13, 16)}-8${id.slice(17, 20)}-${id.slice(20, 32)}`;
+};
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const word = (value: unknown, label: string, max = 512, empty = false): string => {
   if (typeof value !== 'string' || value.length > max || (!empty && !value.trim())) {
@@ -97,9 +121,15 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
   const threadFrom = (ref: MailWorkEmailRef): MailWorkThread => {
     const record = deps.registry.get('mail', ref.slug)?.get(ref.record_id);
     if (!record) throw new RpcError('not_found', 'The selected email is no longer available.', 404);
+    const incarnation = deps.mailboxIncarnation?.(ref.slug);
     return { slug: ref.slug, seed_record_id: ref.record_id,
-      thread_id: typeof record.hot_fields.thread_id === 'string' && record.hot_fields.thread_id ? record.hot_fields.thread_id : null,
+      ...(incarnation ? { mailbox_incarnation: incarnation } : {}),
+      thread_id: typeof record.hot_fields.thread_id === 'string' && record.hot_fields.thread_id.trim() ? record.hot_fields.thread_id : null,
       subject: readable(record.hot_fields.subject) || 'Untitled conversation' };
+  };
+  const assertThread = (ref: MailWorkEmailRef, expected: MailWorkThread): void => {
+    const current = threadFrom(ref);
+    if (threadKey(current) !== threadKey(expected) || current.mailbox_incarnation !== expected.mailbox_incarnation) mailWorkConflict();
   };
   const matching = async (ref: MailWorkEmailRef): Promise<StoredMailWork[]> => {
     const thread = threadFrom(ref);
@@ -109,11 +139,52 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
     do {
       const page = await deps.store.list(before);
       result.push(...page.rows.filter(({ work }) => work.threads.some(item => item.slug === ref.slug
+        && (item.mailbox_incarnation === undefined || item.mailbox_incarnation === thread.mailbox_incarnation)
         && (item.seed_record_id === ref.record_id || (thread.thread_id !== null && item.thread_id === thread.thread_id)))));
       before = page.next_cursor ?? undefined;
     } while (before);
-    if (version !== deps.store.version() || threadKey(threadFrom(ref)) !== threadKey(thread)) mailWorkConflict();
+    if (version !== deps.store.version()) mailWorkConflict();
+    assertThread(ref, thread);
     return result;
+  };
+  const resolveThreadChat = async (ref: MailWorkEmailRef, thread: MailWorkThread, workId?: string): Promise<MailWorkThreadChatResult> => {
+    const locator = threadLocator(thread);
+    const thread_key = mailThreadLinkKey(locator);
+    const enrollment = mailThreadEnrollmentKey(thread.mailbox_incarnation);
+    const previous = await deps.store.threadChat(thread_key);
+    assertThread(ref, thread);
+    const ready = (id: string): MailWorkThreadChatResult => ({
+      state: 'ready', chat_session_id: id, title: thread.subject.slice(0, 200), thread_id: thread.thread_id,
+    });
+    if (previous?.enrollment === enrollment) {
+      if (workId && chatSessionId(await requireWork(workId)) !== previous.chat_session_id) mailWorkConflict();
+      assertThread(ref, thread);
+      if (previous.locator === undefined) {
+        await deps.store.rememberThreadLocator(previous, locator);
+        assertThread(ref, thread);
+      }
+      return ready(previous.chat_session_id);
+    }
+
+    const version = deps.store.version();
+    // A reused mailbox name can point at a different account. Keep the old
+    // conversation out of the new enrollment, even if the provider IDs match.
+    const matches = previous ? [] : await matching(ref);
+    const candidates = [...new Map(matches.map(work => [chatSessionId(work), work])).values()];
+    const selected = workId ? matches.find(({ work }) => work.id === workId) : candidates[0];
+    assertThread(ref, thread);
+    if (workId && !selected) mailWorkConflict();
+    if (!workId && candidates.length > 1) {
+      return { state: 'choose', works: candidates.map(({ work: { id, title, status, updated_at } }) => ({ id, title, status, updated_at })) };
+    }
+    const id = selected ? chatSessionId(selected) : randomUUID();
+    const linked = await deps.store.claimThreadChat({ thread_key, enrollment, chat_session_id: id, locator }, () => {
+      assertThread(ref, thread);
+      if (deps.store.version() !== version) mailWorkConflict();
+    });
+    assertThread(ref, thread);
+    if (workId && linked.chat_session_id !== id) mailWorkConflict();
+    return ready(linked.chat_session_id);
   };
   const snapshot = (work: MailWork): Snapshot => {
     const sources = new Map<string, Source>();
@@ -121,6 +192,10 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
     for (const thread of work.threads) {
       const collection = deps.registry.get('mail', thread.slug);
       if (!collection) { warnings.push(`Mailbox ${thread.slug} is unavailable.`); continue; }
+      if (thread.mailbox_incarnation !== undefined && thread.mailbox_incarnation !== deps.mailboxIncarnation?.(thread.slug)) {
+        warnings.push(`Mailbox ${thread.slug} was replaced after this conversation was linked.`);
+        continue;
+      }
       const seed = collection.get(thread.seed_record_id);
       if (!seed || (thread.thread_id !== null && seed.hot_fields.thread_id !== thread.thread_id)) {
         warnings.push(`The starting email for “${thread.subject}” is missing or has moved.`);
@@ -148,12 +223,10 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
   };
   const detail = (stored: StoredMailWork): MailWorkDetail => {
     const current = snapshot(stored.work);
-    // Namespace the work ID into a stable v4-shaped Chat creation ID. This
-    // also gives legacy encrypted work rows a durable Chat without migration
-    // or a second write racing an owner edit. Chat still owns its lifecycle.
-    const chatId = hash(`mail-work-chat-v1:${stored.work.id}`);
-    const chat_session_id = `${chatId.slice(0, 8)}-${chatId.slice(8, 12)}-4${chatId.slice(13, 16)}-8${chatId.slice(17, 20)}-${chatId.slice(20, 32)}`;
-    return { work: stored.work, chat_session_id, needs_review: stored.work.reviewed_fingerprint !== current.fingerprint,
+    return { work: stored.work, chat_session_id: chatSessionId(stored),
+      // Set only when `create` joined the conversation's Chat; a separate or older investigation has its own.
+      ...(stored.chat_session_id !== undefined ? { thread_chat: true } : {}),
+      needs_review: stored.work.reviewed_fingerprint !== current.fingerprint,
       warnings: current.warnings, sources: current.sources.map(source => ({ ...source.ref,
         subject: readable(source.record.hot_fields.subject), from: readable(source.record.hot_fields.from),
         date: readable(source.record.hot_fields.date) || new Date(source.record.received_at).toISOString(),
@@ -188,7 +261,174 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
     return { emails: emails.slice(0, 60), warnings };
   };
   const reviewing = new Set<string>();
+  const linkedChatThreadReader = async (
+    sessionId: string, pickedMail: () => Promise<readonly MailWorkEmailRef[]>,
+  ): Promise<ReadLinkedMailThreads | null> => {
+    if (!(await deps.store.threadChatsForSession(sessionId)).length) return null;
+    return async () => {
+      let links = await deps.store.threadChatsForSession(sessionId);
+      const missing = new Map(links.filter(link => link.locator === undefined).map(link => [link.thread_key, link]));
+      const recover = async (thread: MailWorkThread): Promise<void> => {
+        const locator = threadLocator(thread);
+        const key = mailThreadLinkKey(locator);
+        const link = missing.get(key);
+        const incarnation = deps.mailboxIncarnation?.(thread.slug);
+        if (!link || link.enrollment !== mailThreadEnrollmentKey(incarnation)
+          || (thread.mailbox_incarnation !== undefined && thread.mailbox_incarnation !== incarnation)) return;
+        await deps.store.rememberThreadLocator(link, locator);
+        missing.delete(key);
+      };
+      if (missing.size) {
+        for (const ref of await pickedMail()) {
+          if (!missing.size) break;
+          if (deps.registry.get('mail', ref.slug)?.get(ref.record_id)) await recover(threadFrom(ref));
+        }
+        let before: import('@recued/contracts').MailWorkCursor | undefined;
+        while (missing.size) {
+          const page = await deps.store.list(before);
+          for (const stored of page.rows) {
+            if (chatSessionId(stored) === sessionId) {
+              for (const thread of stored.work.threads) await recover(thread);
+            }
+          }
+          if (!page.next_cursor) break;
+          before = page.next_cursor;
+        }
+        links = await deps.store.threadChatsForSession(sessionId);
+      }
+      return links.flatMap(link => {
+        const locator = link.locator;
+        if (!locator || !deps.registry.get('mail', locator.slug)) return [];
+        const incarnation = deps.mailboxIncarnation?.(locator.slug);
+        return link.enrollment === mailThreadEnrollmentKey(incarnation)
+          ? [{ ...locator, ...(incarnation ? { mailbox_incarnation: incarnation } : {}) }] : [];
+      });
+    };
+  };
+  /** One linked thread as a Chat's header shows it: its subject, its newest email, how many, and how many
+   *  arrived after the Chat's last answer. Read from this server's mail only. */
+  const chatThread = (thread: Awaited<ReturnType<ReadLinkedMailThreads>>[number], since: number | undefined): MailWorkChatThread[] => {
+    const mailbox = deps.registry.get('mail', thread.slug);
+    if (!mailbox) return [];
+    const records = thread.thread_id === null
+      ? [mailbox.get(thread.seed_record_id)].filter((record): record is CollectionRecord => record !== null && record !== undefined)
+      : mailbox.list({ platform: 'mail', slug: thread.slug, filters: { thread_id: thread.thread_id }, limit: MAIL_WORK_CHAT_THREAD_COUNT_MAX + 1 });
+    const counted = [...records].sort((a, b) => b.received_at - a.received_at || a.record_id.localeCompare(b.record_id))
+      .slice(0, MAIL_WORK_CHAT_THREAD_COUNT_MAX);
+    const latest = counted[0], first = counted.at(-1);
+    if (!latest || !first) return [];
+    return [{ slug: thread.slug, thread_id: thread.thread_id,
+      subject: readable(first.hot_fields.subject) || readable(latest.hot_fields.subject) || 'Untitled conversation',
+      latest: { slug: thread.slug, record_id: latest.record_id }, latest_from: readable(latest.hot_fields.from),
+      latest_received_at: latest.received_at, message_count: counted.length,
+      ...(records.length > MAIL_WORK_CHAT_THREAD_COUNT_MAX ? { message_count_more: true as const } : {}),
+      ...(since !== undefined ? { new_since_answer: counted.filter(record => record.received_at > since).length } : {}) }];
+  };
   return {
+    linkedChatThreadReader,
+    /** D-408 — whether this email's thread already has a Chat with history. Reads the saved link only: it never
+     *  links a Chat, so opening an email leaves nothing behind. */
+    async threadChatStatus(input: MailWorkThreadChatStatusRequest): Promise<MailWorkThreadChatStatus> {
+      const ref = emailRef(isObject(input) ? input.email : undefined);
+      const thread = threadFrom(ref);
+      const link = await deps.store.threadChat(mailThreadLinkKey(threadLocator(thread)));
+      assertThread(ref, thread);
+      if (!link || link.enrollment !== mailThreadEnrollmentKey(thread.mailbox_incarnation)) return { state: 'none' };
+      return { state: 'linked', chat_session_id: link.chat_session_id,
+        has_messages: (await deps.hasInvestigation?.(link.chat_session_id)) ?? false };
+    },
+    /** D-408 slice 8 — the replies a Chat's linked threads received after `after` that ask for the owner's answer:
+     *  incoming, addressed to the mailbox (To, not only Cc), from someone else, with no automatic-reply, list or
+     *  delivery-report marks (`reply_automation` is `unmarked`). Newest first, as references a turn can attach. */
+    async newRepliesForChat(sessionId: string, after: number): Promise<ReminderMailReference[]> {
+      const read = await linkedMailThroughBranches(linkedChatThreadReader, deps.chatBranchOrigin ?? (() => undefined))(
+        sessionId, async () => []);
+      if (!read) return [];
+      const address = (value: unknown): string => {
+        const text = typeof value === 'string' ? value : '';
+        return (text.match(/<([^<>\s]+@[^<>\s]+)>/)?.[1] ?? text).trim().toLowerCase();
+      };
+      const replies: ReminderMailReference[] = [];
+      for (const thread of await read()) {
+        const mailbox = deps.registry.get('mail', thread.slug);
+        const own = address(deps.mailboxAddress?.(thread.slug));
+        if (!mailbox || !own || !thread.mailbox_incarnation || thread.thread_id === null) continue;
+        for (const record of mailbox.list({ platform: 'mail', slug: thread.slug, filters: { thread_id: thread.thread_id },
+          limit: MAIL_WORK_CHAT_THREAD_COUNT_MAX })) {
+          const hot = record.hot_fields;
+          if (record.received_at <= after || hot.thread_id !== thread.thread_id || hot.direction !== 'inbound'
+            || storedReplyAutomation(hot.reply_automation) !== 'unmarked' || address(hot.from) === own
+            || !(Array.isArray(hot.to) ? hot.to : []).some(to => address(to) === own)) continue;
+          replies.push({ slug: thread.slug, record_id: record.record_id, source_id: record.source_id,
+            received_at: record.received_at, incarnation: thread.mailbox_incarnation });
+        }
+      }
+      return replies.sort((a, b) => b.received_at - a.received_at || a.record_id.localeCompare(b.record_id));
+    },
+    /** D-408 slice 8 — turn "prepare an answer when a reply arrives" on or off for a Chat that follows email. */
+    async setReplyPrepare(input: MailWorkReplyPrepareSetRequest, ownerTokenId: string): Promise<MailWorkReplyPrepareState> {
+      if (!deps.replyPrepare) throw new RpcError('not_configured', 'Preparing answers is unavailable on this server.', 503);
+      const sessionId = word(isObject(input) ? input.session_id : undefined, 'Chat ID');
+      const enabled = isObject(input) ? input.enabled : undefined;
+      if (typeof enabled !== 'boolean') throw new RpcError('bad_request', 'Say whether to prepare answers.', 400);
+      if (enabled) {
+        const read = await linkedMailThroughBranches(linkedChatThreadReader, deps.chatBranchOrigin ?? (() => undefined))(
+          sessionId, async () => []);
+        if (!read || (await read()).length === 0) {
+          throw new RpcError('bad_request', 'This Chat follows no email. Open it from an email first.', 400);
+        }
+        deps.replyPrepare.enable(sessionId, ownerTokenId);
+      } else deps.replyPrepare.disable(sessionId);
+      return deps.replyPrepare.state(sessionId);
+    },
+    /** D-408 — the threads a Chat follows, for its header, as a branch reads them too: its original's. */
+    async chatThreads(input: MailWorkChatThreadsRequest): Promise<MailWorkChatThreadsResult> {
+      const sessionId = word(isObject(input) ? input.session_id : undefined, 'Chat ID');
+      const read = await linkedMailThroughBranches(linkedChatThreadReader, deps.chatBranchOrigin ?? (() => undefined))(
+        sessionId, async () => []);
+      if (!read) return { threads: [] };
+      const since = await deps.chatLastAnswerAt?.(sessionId);
+      const threads: MailWorkChatThread[] = [];
+      for (const thread of await read()) {
+        const [row] = chatThread(thread, since);
+        if (!row) continue;
+        const link = await deps.store.threadChat(mailThreadLinkKey(threadLocator(thread)));
+        threads.push({ ...row, ...(link?.revising_draft ? { revising_draft: link.revising_draft } : {}) });
+      }
+      const own = await deps.store.threadChatsForSession(sessionId);
+      return { threads, ...(own.length === 0 && threads.length > 0 ? { inherited: true as const } : {}),
+        ...(deps.replyPrepare && threads.length > 0 ? { reply_prepare: deps.replyPrepare.state(sessionId) } : {}) };
+    },
+    /** D-408 — hand a saved reply draft to its thread's Chat, linking the Chat if the thread has none yet. An answer
+     *  there can then revise this draft while it is still at this revision. The draft's own reply target is checked
+     *  where it is revised; here it is only a locator. */
+    async reviseDraft(input: MailWorkReviseDraftRequest): Promise<MailWorkThreadChatResult> {
+      const ref = emailRef(isObject(input) ? input.email : undefined);
+      const draft_id = parseMailDraftId(isObject(input) ? input.draft_id : undefined);
+      const revision = isObject(input) ? input.revision : undefined;
+      if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) {
+        throw new RpcError('bad_request', 'The saved draft revision is required.', 400);
+      }
+      const thread = threadFrom(ref);
+      const chosen = isObject(input) && input.work_id !== undefined ? word(input.work_id, 'Work ID', 100) : undefined;
+      const result = await resolveThreadChat(ref, thread, chosen);
+      if (result.state !== 'ready') return result;
+      const link = await deps.store.threadChat(mailThreadLinkKey(threadLocator(thread)));
+      if (!link || link.chat_session_id !== result.chat_session_id
+        || !(await deps.store.rememberRevisingDraft(link, { draft_id, revision, handed_at: now() }))) mailWorkConflict();
+      assertThread(ref, thread);
+      return result;
+    },
+    async threadChat(input: MailWorkThreadChatRequest): Promise<MailWorkThreadChatResult> {
+      const ref = emailRef(input.email);
+      const thread = threadFrom(ref);
+      const chosen = input.work_id === undefined ? undefined : word(input.work_id, 'Work ID', 100);
+      const result = await resolveThreadChat(ref, thread, chosen);
+      if (result.state !== 'ready' || !deps.hasInvestigation) return result;
+      const has_messages = await deps.hasInvestigation(result.chat_session_id);
+      assertThread(ref, thread);
+      return { ...result, has_messages };
+    },
     async list(input: MailWorkListRequest = {}) {
       if (input.before && (!Number.isSafeInteger(input.before.updated_at) || typeof input.before.id !== 'string')) {
         throw new RpcError('bad_request', 'Invalid page cursor.', 400);
@@ -220,22 +460,29 @@ export const createMailWorkService = (deps: MailWorkServiceDeps) => {
         if (previous.creation_key !== creationKey) mailWorkConflict();
         return detail(previous);
       }
+      const thread = threadFrom(ref);
+      const chat = input.separate ? null : await resolveThreadChat(ref, thread);
+      if (chat?.state === 'choose') {
+        throw new RpcError('conflict', 'Several investigations follow this conversation. Choose its linked Chat first.', 409);
+      }
       for (let attempt = 0; attempt < 3; attempt++) {
         const version = deps.store.version();
-        if (!input.separate) {
+        if (chat) {
           let matches: StoredMailWork[];
           try { matches = await matching(ref); }
           catch (error) { if (deps.store.version() !== version) continue; throw error; }
-          if (matches.length === 1) return { ...detail(matches[0]!), existing_work: true };
-          if (matches.length > 1) throw new RpcError('conflict', 'Several investigations follow this conversation. Choose one, or start a separate investigation.', 409);
+          assertThread(ref, thread);
+          const match = matches.find(stored => chatSessionId(stored) === chat.chat_session_id);
+          if (match) return { ...detail(match), existing_work: true };
         }
-        const thread = threadFrom(ref);
         const timestamp = now();
         const stored: StoredMailWork = { work: { id, revision: 1, title: title || thread.subject.slice(0, 200), goal,
           owner_notes: '', owner_notes_recorded_at: null, status: 'active', resolution_note: '', threads: [thread], brief: null, reviewed_fingerprint: null,
-          created_at: timestamp, updated_at: timestamp }, reviewed_sources: {}, creation_key: creationKey };
+          created_at: timestamp, updated_at: timestamp }, reviewed_sources: {}, creation_key: creationKey,
+          ...(chat ? { chat_session_id: chat.chat_session_id } : {}) };
         try { await deps.store.put(stored, null, () => {
-          if ((!input.separate && deps.store.version() !== version) || threadKey(threadFrom(ref)) !== threadKey(thread)) mailWorkConflict();
+          assertThread(ref, thread);
+          if (chat && deps.store.version() !== version) mailWorkConflict();
         }); }
         catch (error) {
           const winner = await deps.store.get(id);

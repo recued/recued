@@ -266,6 +266,13 @@ import { fitCatalogModeToBudget } from './chat-context-budget.js';
 import { SITUATION_PREFETCH_MIDDLEWARE_ID } from './situations/prefetch.js';
 import { NAMED_PAGES_NOTE, namedPageAddresses } from './chat-named-pages.js';
 import { pickedCalendarNote, pickedCalendarReads, pickedMailNote, pickedMailReads, type PickedCalendarRead, type PickedMailRead } from './chat-picked-mail.js';
+import { messengerReplyDraftLine } from './chat-reply-draft-messenger-line.js';
+import { chatMailRefsOf } from '@recued/contracts';
+import {
+  captureMailReplyDraft, lastChatAnswerAt, linkedMailThroughBranches, LINKED_MAIL_LAST_ANSWER_STATE_KEY,
+  LINKED_MAIL_THREADS_NOTE, LINKED_MAIL_THREADS_STATE_KEY, MAIL_REPLY_DRAFT_OFFER_STATE_KEY,
+  type MailboxIncarnation, type ReadLinkedMailThreads, type ResolveLinkedMailThreads,
+} from './chat-linked-mail.js';
 import { chatModelChoiceOf, withChatModelChoice } from './chat-model-choice.js';
 import { registerSituationPrefetchSourceCapture } from './situations/prefetch-source-citations.js';
 import { PROMPT_CACHE_MIDDLEWARE_ID } from '@recued/middleware-prompt-cache';
@@ -959,6 +966,10 @@ const setupHintWithin = async <Hint,>(hint: Promise<Hint | null>, ms: number): P
 };
 
 export interface ChatOrchestratorDeps {
+  /** Saved Mail links available to the owner's own Chat. */
+  resolveLinkedMailThreads?: ResolveLinkedMailThreads;
+  /** D-408 — a mailbox's current enrollment, carried by a reply draft proposed in any Chat. */
+  mailboxIncarnation?: MailboxIncarnation;
   /** Optional, host-registered read of exact operation receipts. No permission or assignment verdict. */
   resolveActionOutcomes?: ResolveActionOutcomes;
   /** Current canonical attachment membership; no authority to read its bytes. */
@@ -1632,7 +1643,12 @@ export interface MessengerTurnInput {
   native_reply_to?: string;
   native_reply_vendor?: string;
   native_thread_id?: string;
-  native_reply_context?: { message_id: string; role: string; text: string } | undefined;
+  /** `mail_refs` (D-408 slice 7b): the email a quoted notice is about. */
+  native_reply_context?: { message_id: string; role: string; text: string; mail_refs?: readonly ChatMailRef[] } | undefined;
+  /** D-408 slice 7 — the message came from the connection's enrolled owner (D-238 `expected_sender`), so the turn
+   *  may answer with a reply draft. Absent for anyone else in the conversation, and on a connection that bound no
+   *  owner. */
+  owner_verified?: true;
   /** The caller-built messenger `Channel` (over a BYO transport). The
    *  framework delivers the final assistant `message` over it (token /
    *  transparency / done events are dropped by the messenger surface). */
@@ -4218,6 +4234,38 @@ export const createChatOrchestrator = (
   // → the channel sink: chat streams it to the webclient, the messenger
   // channel drops `token` events and delivers only the final `message` via
   // its transport (the framework's post-`update` `out.message`).
+  /** D-408 — the reply draft an answer names: kept when the turn read that email with `mail.read`; otherwise, when
+   *  one of the turn's mail results returned that email (a `mail.search` match), it is read now through the turn's
+   *  own dispatch (the owner's switches apply) and held to the same checks. An email the turn never found is never
+   *  read for it: a read made after the answer is not held to the model's evidence rule, so this check is that rule
+   *  here. A live model named the right email after only a `mail.search`, twice running
+   *  (`d-408-telegram-save.mjs`, 2026-11-27), and the draft was lost: Telegram showed a bare reply with nothing
+   *  saying it was one. */
+  const replyDraftFor = async (
+    readThreads: ReadLinkedMailThreads | undefined, output: import('@recued/contracts').AIOutput | undefined, answer: string,
+    calls: ReadonlyArray<{ tool_name: string; args: unknown; result?: unknown }> | undefined,
+    read: (ref: { slug: string; record_id: string }) => Promise<ChatDispatchResult>,
+  ): Promise<import('@recued/contracts').ChatMailReplyDraft | undefined> => {
+    const kept = await captureMailReplyDraft(readThreads, deps.mailboxIncarnation, output, answer, calls);
+    const [target] = chatMailRefsOf([output?.mail_reply_draft]);
+    if (kept !== undefined || !target) return kept;
+    // A read the turn made and the checks refused stays refused: it is not read again.
+    if ((calls ?? []).some(call => call.tool_name === 'mail.read' && typeof call.args === 'object' && call.args !== null
+      && (call.args as { record_id?: unknown }).record_id === target.record_id)) return undefined;
+    const named = (value: unknown, depth = 0): boolean => {
+      if (depth > 8 || value === null || typeof value !== 'object') return false;
+      if (Array.isArray(value)) return value.some(item => named(item, depth + 1));
+      const row = value as Record<string, unknown>;
+      return (row.record_id === target.record_id && (row.slug === target.slug || row.collection_slug === target.slug))
+        || Object.values(row).some(item => named(item, depth + 1));
+    };
+    if (!(calls ?? []).some(call => call.tool_name.startsWith('mail.') && named(call.result))) return undefined;
+    const ref = { slug: target.slug, record_id: target.record_id };
+    const result = await read(ref).catch(() => undefined);
+    return result === undefined ? undefined : captureMailReplyDraft(readThreads, deps.mailboxIncarnation, output, answer,
+      [...(calls ?? []), { tool_name: 'mail.read', args: ref, result }]);
+  };
+
   const buildTurnDriver = (params: {
     readonly assert_active?: (() => void) | undefined;
     readonly session_id: string;
@@ -4234,6 +4282,8 @@ export const createChatOrchestrator = (
     readonly mail_work?: import('@recued/contracts').MailWorkReadRequest;
     /** D-406 — the emails the owner picked for the turn's message, read before its first round. */
     readonly mail_refs?: readonly ChatMailRef[];
+    /** D-408 slice 7 — a messenger turn from the connection's enrolled owner (`MessengerTurnInput.owner_verified`). */
+    readonly messenger_owner?: true;
     /** D-406 (Q4) — the calendar events the owner picked for the turn's message, read before its first round. */
     readonly calendar_refs?: readonly ChatCalendarRef[];
     /** D-337 — the answered calls the turn opens holding. */
@@ -4281,6 +4331,8 @@ export const createChatOrchestrator = (
     getEgressPrompts: () => readonly string[];
     getPlannerRounds: () => number;
     getRetainedCandidates: () => readonly RetainedAliasCandidate[];
+    /** D-408 — one email read after the answer through this turn's dispatch (`replyDraftFor`). */
+    readForReplyDraft: (ref: { slug: string; record_id: string }) => Promise<ChatDispatchResult>;
   } => {
     const { session_id, turn_id, picker_target, emit } = params;
     // The turn's grant-decided entries, read once for the turn. Its setup asked for them 4 or 5 times
@@ -4314,9 +4366,10 @@ export const createChatOrchestrator = (
     // The owner's ordinary turn: their own chat, no contract, their own model, not a read-only,
     // mail-work, retried or continued turn. The Yours prefetch's capture and D-405's setup hint both
     // take exactly this turn, from this one definition.
-    const ownerOrdinaryTurn = params.execution_source.channel === 'chat' && params.execution_source.actor === 'user_self'
-      && !executionSourceHasContract(params.execution_source) && picker_target === 'self' && !params.read_only
+    const ownerDirectTurn = params.execution_source.channel === 'chat' && params.execution_source.actor === 'user_self'
+      && !executionSourceHasContract(params.execution_source) && picker_target === 'self'
       && !params.mail_work && !params.retry_of_plan_id && !params.continuation_of_turn_id;
+    const ownerOrdinaryTurn = ownerDirectTurn && !params.read_only;
     const prefetchSourceCapture = ownerOrdinaryTurn ? registerSituationPrefetchSourceCapture(streamState) : undefined;
     if (params.continuation_of_turn_id !== undefined) {
       streamState.set(SPAN_ANCHOR_EXPLICIT_CONTINUATION_STATE_KEY, {
@@ -4516,12 +4569,26 @@ export const createChatOrchestrator = (
       const pickedMail: PickedMailRead[] = pickedMailReads({ ...params, picker_target });
       // D-406 (Q4) — and the calendar events, each with calendar.search by its record id.
       const pickedEvents: PickedCalendarRead[] = pickedCalendarReads({ ...params, picker_target });
+      // A branch reads the threads its original Chat links (`linkedMailThroughBranches`).
+      const readLinkedMail = ownerDirectTurn && params.held_results === undefined && deps.resolveLinkedMailThreads
+        ? await linkedMailThroughBranches(deps.resolveLinkedMailThreads,
+          id => deps.chatStore.getSession(id)?.branch_origin?.session_id)(session_id, async () =>
+          (await deps.chatStore.listMessages(session_id))
+            .flatMap(message => message.role === 'user' ? message.mail_refs ?? [] : [])).catch(() => null)
+        : null;
+      if (readLinkedMail) {
+        streamState.set(LINKED_MAIL_THREADS_STATE_KEY, readLinkedMail);
+        // D-408 — mail after the Chat's last answer is what is new to it; the linked-thread search marks it.
+        const lastAnswerAt = lastChatAnswerAt(await deps.chatStore.listRecentConversational(session_id, 20).catch(() => []));
+        if (lastAnswerAt !== undefined) streamState.set(LINKED_MAIL_LAST_ANSWER_STATE_KEY, lastAnswerAt);
+      }
       const inFlightContext = [
         deps.buildInFlightContext?.(params.execution_source, carried?.run_ids),
         carried !== undefined ? CARRIED_HELD_RESULTS_NOTE : undefined,
         namedPages.length > 0 ? NAMED_PAGES_NOTE : undefined,
         pickedMail.length > 0 ? pickedMailNote(pickedMail.length) : undefined,
         pickedEvents.length > 0 ? pickedCalendarNote(pickedEvents.length) : undefined,
+        readLinkedMail ? LINKED_MAIL_THREADS_NOTE : undefined,
       ].filter((part): part is string => part !== undefined && part.length > 0).join('\n') || undefined;
       const openingHeld = [...(params.held_results ?? []), ...(carried?.calls ?? [])];
       const priorToolPointers = await deps.buildPriorToolPointers?.(
@@ -4761,6 +4828,13 @@ export const createChatOrchestrator = (
         return results.map((result) => (result?.ok === true && result.run_id !== undefined
           ? settledByRun.get(result.run_id) ?? result : result));
       };
+      // D-408 — the owner's own turn may propose a reply draft in any Chat that can read mail, not only a linked one,
+      // and (slice 7) so may the connection's enrolled owner writing on Telegram or Slack.
+      const ownerOwnTurn = ownerDirectTurn || (params.messenger_owner === true && params.execution_source.channel === 'messenger'
+        && params.retry_of_plan_id === undefined && params.continuation_of_turn_id === undefined);
+      const offersMailReplyDraft = ownerOwnTurn && params.held_results === undefined
+        && availableTools.some(tool => tool.recipe_slug === 'mail.read');
+      if (offersMailReplyDraft) streamState.set(MAIL_REPLY_DRAFT_OFFER_STATE_KEY, true);
       // D-340 slice 4 — a managed run's own tool rounds (the streams' AI suggestions, ruling 9).
       const toolRoundCap = deps.getSituationAccess?.()?.toolRoundCap(params.execution_source);
       // D-344 slice C — the turn's model reaches the model calls of the recipes it runs, preferred.
@@ -4781,6 +4855,7 @@ export const createChatOrchestrator = (
           ...(namedPages.length > 0 ? { named_pages: namedPages } : {}),
           ...(pickedMail.length > 0 ? { picked_mail: pickedMail } : {}),
           ...(pickedEvents.length > 0 ? { picked_events: pickedEvents } : {}),
+          ...(offersMailReplyDraft ? { mail_reply_draft_offer: true as const } : {}),
           ...(picker_target === 'self' && params.mail_work === undefined
             && params.execution_source.channel === 'chat' && params.execution_source.actor === 'user_self'
             && process.env.RECUED_BROWSER_TASK_COMPLETION === '1'
@@ -5178,6 +5253,13 @@ export const createChatOrchestrator = (
       getEgressPrompts: () => egressPrompts,
       getPlannerRounds: () => plannerRounds,
       getRetainedCandidates: () => [...retainedCandidates.values()],
+      // D-408 — one email read after the answer, read-only, as a call of this turn would be (`replyDraftFor`).
+      readForReplyDraft: (ref: { slug: string; record_id: string }) => dispatchTool({
+        session_id: params.session_id, turn_id: params.turn_id, read_only: true, tool_name: 'mail.read', arg_values: ref,
+        picker_target: params.picker_target, execution_source: params.execution_source,
+        ...(params.dispatch_depth !== undefined ? { dispatch_depth: params.dispatch_depth } : {}),
+        turn_state: streamState, get_retained_candidates: () => [...retainedCandidates.values()],
+      }),
     };
   };
 
@@ -5544,6 +5626,7 @@ export const createChatOrchestrator = (
       getEgressPrompts,
       getPlannerRounds,
       getRetainedCandidates: retainedThisTurn,
+      readForReplyDraft,
     } = turnDriver;
     // ⛔ Only a row the owner's recall can read carries the aliases kept from the turn: the store
     // refuses them on any other ("recall-ineligible source cannot carry candidates"). The tool rows
@@ -5697,6 +5780,10 @@ export const createChatOrchestrator = (
     const assistantContent = input.held_results !== undefined && input.held_fallback !== undefined && !answered
       ? `${answerContent}\n\n${input.held_fallback}`
       : answerContent;
+    const readLinkedMail = streamState.get(LINKED_MAIL_THREADS_STATE_KEY) as ReadLinkedMailThreads | undefined;
+    const mailReplyDraft = answered && streamState.get(MAIL_REPLY_DRAFT_OFFER_STATE_KEY) === true ? await replyDraftFor(
+      readLinkedMail, turnResult.final_ai_output, assistantContent, turnResult.tool_results, readForReplyDraft,
+    ).catch(() => undefined) : undefined;
     const assistantToolCalls = turnResult.tool_calls;
     const assistantProvenance = turnResult.provenance;
     const totalUsage = turnResult.usage;
@@ -5859,6 +5946,7 @@ export const createChatOrchestrator = (
       turn_id,
       ts: now(),
       ...(assistantToolCalls ? { tool_calls: assistantToolCalls } : {}),
+      ...(mailReplyDraft ? { mail_reply_draft: mailReplyDraft } : {}),
       retained_alias_candidates: getRetainedCandidates(),
       ...(assistantProvenance ? { provenance: assistantProvenance } : {}),
       attachments: answerOutputAttachments(picker_target, turnResult.final_ai_output, turnResult.tool_results),
@@ -6116,6 +6204,7 @@ export const createChatOrchestrator = (
       text: string,
       result?: ReturnType<typeof getCapturedResult>,
       noModel?: { from?: ChatAnswerSource },
+      mailReplyDraft?: import('@recued/contracts').ChatMailReplyDraft,
     ): Promise<void> => {
       const message = await deps.chatStore.appendMessage({
         assert_active: input.assert_active, on_committed: input.complete_turn,
@@ -6135,6 +6224,7 @@ export const createChatOrchestrator = (
           return offers.length > 0 ? { install_offers: offers } : {};
         })(),
         ...(noModel !== undefined ? { answered_without_model: noModel } : {}),
+        ...(mailReplyDraft ? { mail_reply_draft: mailReplyDraft } : {}),
       });
       await Promise.resolve(deps.planApprovalStore?.linkTurnToMessage?.(session_id, turn_id, message.id)).catch(() => {});
       safeBroadcast(deps.broadcast, { kind: 'chat.message_complete', session_id, turn_id, final: message });
@@ -6181,6 +6271,7 @@ export const createChatOrchestrator = (
       turnExecutor,
       getCapturedResult,
       getPlannerRounds,
+      readForReplyDraft,
     } = buildTurnDriver({
       assert_active: input.assert_active,
       session_id,
@@ -6200,6 +6291,10 @@ export const createChatOrchestrator = (
       // THROUGH tool dispatches (codex fold).
       execution_source: inbound.source,
       dispatch_depth: inbound.dispatch_depth,
+      ...(input.owner_verified === true ? { messenger_owner: true as const } : {}),
+      // D-408 slice 7b — the enrolled owner's reply to a notice about an email reads that email first, as a pick.
+      ...(input.owner_verified === true && input.native_reply_context?.role === 'notice'
+        && input.native_reply_context.mail_refs?.length ? { mail_refs: input.native_reply_context.mail_refs } : {}),
       ...(userAttachments?.length ? { attachment_refs: resolvedAttachmentRefs(userAttachments,
         deps.resolveFileNames?.(userAttachments.map(file => file.file_id)) ?? new Map<string, string>()) } : {}),
       content_parts: buildChatContentPromptParts({
@@ -6283,9 +6378,15 @@ export const createChatOrchestrator = (
       try { await recordAnswerInBrief(deps.chatStore, session_id, finalText ?? turnResult.assistant_content, userText); }
       catch (error) { console.error('[chat] could not add an answer given without a model to the brief', error); }
     }
-    await persistAssistant(finalText ?? turnResult.assistant_content, turnResult, gateAnswer);
+    const answerText = finalText ?? turnResult.assistant_content;
+    // D-408 slice 7 — the enrolled owner's turn may answer with a reply draft, kept with the answer. The messenger
+    // bridge adds the line saying where it is saved; a channel the bridge does not carry gets it here.
+    const mailReplyDraft = streamState.get(MAIL_REPLY_DRAFT_OFFER_STATE_KEY) === true && captured !== undefined
+      ? await replyDraftFor(undefined, captured.final_ai_output, answerText, captured.tool_results, readForReplyDraft)
+        .catch(() => undefined) : undefined;
+    await persistAssistant(answerText, turnResult, gateAnswer, mailReplyDraft);
     await input.channel.deliver({ kind: 'message', session_id, turn_id,
-      text: finalText ?? turnResult.assistant_content });
+      text: answerText + (mailReplyDraft ? messengerReplyDraftLine(mailReplyDraft, session_id, null) : '') });
     // D-343 — the reply is out: now the turn's closing brief, which the next turn waits for.
     afterReply(session_id, turnResult);
     const totalUsage = turnResult.usage;

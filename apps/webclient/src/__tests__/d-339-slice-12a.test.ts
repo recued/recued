@@ -36,7 +36,8 @@ describe('D-339 slice 12a — the switch in the owner\'s words', () => {
 describe('⛔ D-339 slice 12a — the seams on the page', () => {
   const route = readFileSync(new URL('../yours/bootstrap-yours-route.ts', import.meta.url), 'utf8');
   const bootstrap = readFileSync(new URL('../webclient-bootstrap.ts', import.meta.url), 'utf8');
-  const block = route.slice(route.indexOf('// D-339 slice 12a — on a Body\'s page'), route.indexOf('const facts = section(panels.overview'));
+  const start = route.indexOf('// D-339 slice 12a — on a Body\'s page');
+  const block = route.slice(start, route.indexOf('// D-404 slice E — the installed recipes', start));
 
   it('shows it on a Body\'s page only, as the server read it, each choice a radio checked as it stands', () => {
     expect(block).toMatch(/if \(snapshot\.body_numbers && asset\.class_id === 'body'\) \{/u);

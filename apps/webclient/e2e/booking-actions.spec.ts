@@ -171,6 +171,101 @@ test('desktop booking row switches keep the latest selection and direct links op
   } finally { f.dispose(); }
 });
 
+test('desktop New Booking shows both time fields and saves once into the chosen source', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const otherSource = 'other.booking';
+  const f = await boot(page, { address: '#data/booking', prepare: f => { f.registerSource(otherSource, 'booking'); } });
+  try {
+    const open = page.getByRole('button', { name: '+ New Booking', exact: true });
+    const editor = page.getByRole('dialog', { name: 'New Booking', exact: true });
+    const source = editor.getByRole('combobox', { name: 'Source', exact: true });
+    const bookingTitle = editor.getByRole('textbox', { name: 'Title', exact: true });
+    const start = editor.getByLabel('Slot start at', { exact: true });
+    const end = editor.getByLabel('Slot end at', { exact: true });
+    const save = editor.getByRole('button', { name: 'Save', exact: true });
+    const cancel = editor.getByRole('button', { name: 'Cancel', exact: true });
+    await open.press('Enter');
+    for (const control of [source, bookingTitle, start, end, save, cancel]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+    const chosenSource = await source.inputValue() === 'recued.booking' ? otherSource : 'recued.booking';
+    await source.selectOption(chosenSource);
+    await bookingTitle.fill('Unsaved consultation');
+    await cancel.press('Enter');
+    const discard = page.getByRole('alertdialog', { name: 'Discard your booking changes?', exact: true });
+    await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter');
+    await expect(editor).toHaveCount(0);
+    await expect(open).toBeFocused();
+    expect(f.writes).toEqual([]);
+
+    await open.press('Enter');
+    const scheduledTitle = 'New consultation';
+    await bookingTitle.fill(scheduledTitle);
+    await start.fill('2026-11-21T13:20');
+    await end.fill('2026-11-21T14:05');
+    await source.selectOption(chosenSource);
+    await expect(source).toBeFocused();
+    await save.press('Enter');
+    await expect(editor).toHaveCount(0);
+    const row = page.getByRole('button', { name: /^New consultation/ });
+    await expect(row).toHaveAttribute('data-source-id', chosenSource);
+
+    const slot = { slot_start_at: Date.parse('2026-11-21T21:20:00Z'), slot_end_at: Date.parse('2026-11-21T22:05:00Z') };
+    expect(f.writes).toEqual([{ method: 'work_entity.upsert', args: expect.objectContaining({
+      kind: 'booking', source_id: chosenSource, title: scheduledTitle, ...slot,
+    }) }]);
+    expect(f.writes[0]?.args).not.toHaveProperty('id');
+    expect(f.booking((await row.getAttribute('data-entity-id'))!)).toMatchObject({ source_id: chosenSource, title: scheduledTitle, ...slot });
+  } finally { f.dispose(); }
+});
+
+test('desktop booking times fit on open and a reschedule keeps the selected booking', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const f = await boot(page, { address: '#data/booking' });
+  try {
+    const original = f.booking();
+    const row = bookingRow(page, original.id);
+    await row.click();
+    const edit = reader(page).getByRole('button', { name: 'Edit / reschedule', exact: true });
+    const editor = page.getByRole('dialog', { name: 'Edit Booking', exact: true });
+    const start = editor.getByLabel('Slot start at', { exact: true });
+    const end = editor.getByLabel('Slot end at', { exact: true });
+    const save = editor.getByRole('button', { name: 'Save', exact: true });
+    const cancel = editor.getByRole('button', { name: 'Cancel', exact: true });
+    await edit.click();
+    for (const control of [start, end, save, cancel]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+    await expect(start).toHaveValue('2026-11-21T11:30');
+    await expect(end).toHaveValue('2026-11-21T12:30');
+
+    await start.fill('2026-11-21T12:00');
+    await end.fill('2026-11-21T13:30');
+    await cancel.press('Enter');
+    const discard = page.getByRole('alertdialog', { name: 'Discard your booking changes?', exact: true });
+    await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter');
+    await expect(editor).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    await expect(row).toHaveAttribute('aria-current', 'true');
+    expect(f.writes).toEqual([]);
+    expect(f.booking()).toEqual(original);
+
+    await edit.press('Enter');
+    await expect(start).toHaveValue('2026-11-21T11:30');
+    await expect(end).toHaveValue('2026-11-21T12:30');
+    await start.fill('2026-11-21T12:00');
+    await end.fill('2026-11-21T13:30');
+    await save.press('Enter');
+    await expect(editor).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    await expect(row).toHaveAttribute('aria-current', 'true');
+
+    const slot = { slot_start_at: Date.parse('2026-11-21T20:00:00Z'), slot_end_at: Date.parse('2026-11-21T21:30:00Z') };
+    expect(f.writes).toEqual([{ method: 'work_entity.upsert', args: expect.objectContaining({ kind: 'booking', id: original.id, ...slot }) }]);
+    expect(f.booking()).toMatchObject(slot);
+  } finally { f.dispose(); }
+});
+
 test('a desktop Bookings return completes a list search interrupted by a customer visit', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 768 });
   const f = await boot(page, { address: '#data/booking' });
@@ -284,10 +379,15 @@ test('an existing email draft remains in place when customer or history navigati
   const f = await boot(page);
   try {
     await reader(page).getByRole('button', { name: 'Draft email', exact: true }).click();
-    const mail = page.getByRole('dialog', { name: 'New mail', exact: true }); await mail.locator('[data-form-field="body"]').fill('Keep this email.');
+    const body = page.getByRole('dialog', { name: 'New mail', exact: true }).locator('[data-form-field="body"]');
+    await body.fill('Keep this email.');
+    await expect(body).toBeFocused();
     const before = f.reads.length;
-    for (const control of [reader(page).getByRole('button', { name: 'Open contact', exact: true }), openHistory(page)]) await control.evaluate(node => (node as HTMLButtonElement).click());
-    await expect(mail.locator('[data-form-field="body"]')).toHaveValue('Keep this email.'); await expect(mail.getByRole('textbox', { name: 'What should this email say?', exact: true })).toBeFocused();
+    for (const control of [reader(page).getByRole('button', { name: 'Open contact', exact: true }), openHistory(page)]) {
+      await control.evaluate(node => (node as HTMLButtonElement).click());
+      await expect(body).toBeFocused();
+    }
+    await expect(body).toHaveValue('Keep this email.');
     expect(f.reads).toHaveLength(before); await expect(reader(page)).toHaveAttribute('data-booking-id', 'booking-one'); expect(f.executions).toEqual([]); expect(f.writes).toEqual([]);
   } finally { f.dispose(); }
 });

@@ -2465,7 +2465,7 @@ describe('Connections route (R13–R16 restructure)', () => {
     expect(runRetentionPrune).toHaveBeenCalledWith({ ingress_id: ingress.ingress_id });
     expect(collectByAttr(root, WEBHOOKS_PANEL_RETENTION_ATTR)).toHaveLength(1);
     expect(treeText(root)).toContain('Cleared out: 2 things that were sent');
-    expect(treeText(root)).toContain('Anything still waiting, being worked on, stuck, or pinned is kept safe.');
+    expect(treeText(root)).toContain('Anything still waiting, being worked on, stuck or pinned, and every message you keep, is kept safe.');
 
     findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'retire')!.click();
     expect(runRetire).not.toHaveBeenCalled();
@@ -2476,6 +2476,125 @@ describe('Connections route (R13–R16 restructure)', () => {
     expect(collectByAttr(root, WEBHOOKS_PANEL_CARD_ATTR)).toHaveLength(0);
     expect(treeText(root)).toContain('post-retirement refresh failed');
 
+    route.dispose();
+  });
+
+  // D-201 (2026-11-28, the owner: "Add a 'Keep this delivery' action") — keep a message as evidence.
+  it('keeps a message past the time it would be cleared out, says so, and lets it go again', async () => {
+    const doc = makeFakeDocument();
+    const root = doc.createElement('div');
+    const ingress = readyWebhook();
+    const delivery = {
+      delivery_id: 'whd_00000000000000000000000000000001', ingress_id: ingress.ingress_id, profile_id: ingress.profile_id,
+      environment: ingress.environment, received_at: 2_100_000_000_000, raw_body_sha256: 'a'.repeat(64), raw_body_retained: false,
+      decoded_content_type: 'application/json', decoded_schema_id: 'generic.delivery.v1', transport_assurance: 'authenticated',
+      minimum_source_truth_policy: 'delivery_payload_allowed', credential_version: '1', admission_method: 'generic-hmac-sha256',
+      freshness_checked: true, event_count: 1, metadata_expires_at: 2_200_000_000_000,
+    } satisfies WebhookDeliveryListResponse['deliveries'][number];
+    const event = {
+      event_id: 'whe_00000000000000000000000000000001', delivery_id: delivery.delivery_id, ingress_id: ingress.ingress_id,
+      event_index: 0, provider_event_id: 'provider-event-1', provider_resource_id: null, provider_event_type: 'delivery',
+      provider_occurred_at: null, selected_for_dispatch: true, dispatch_state: 'dispatched', payload_retained: true,
+      payload_expires_at: 2_150_000_000_000, metadata_expires_at: delivery.metadata_expires_at,
+    } satisfies WebhookDeliveryDetailView['events'][number];
+    const KEPT_AT = 2_120_000_000_000;
+    // The fake server remembers the keep, as the real one does: a reopened message reads it back.
+    let keptAt: number | null = null;
+    const current = () => (keptAt === null ? delivery : { ...delivery, kept_at: keptAt });
+    const runDeliveryKeep = vi.fn(async (args: { ingress_id: string; delivery_id: string; keep: boolean }) => {
+      keptAt = args.keep ? (keptAt ?? KEPT_AT) : null;
+      return { delivery_id: args.delivery_id, kept_at: keptAt };
+    });
+    const route = bootstrapConnectionsRoute({
+      root: root as unknown as HTMLElement,
+      document: doc as unknown as Document,
+      initialTab: 'webhooks',
+      webhooksListCaller: vi.fn(async () => webhookList([ingress])),
+      webhooksCreateCaller: vi.fn(async () => ({ ingress })),
+      webhooksCredentialWriteCaller: vi.fn(async () => ({ ingress, credential_version: ingress.active_credential_versions[0]! })),
+      webhooksCredentialRetireCaller: vi.fn(async () => ({ ingress })),
+      webhooksManualConfirmCaller: vi.fn(async () => ({ ingress })),
+      webhooksEnableCaller: vi.fn(async () => ({ ingress })),
+      webhooksDisableCaller: vi.fn(async () => ({ ingress })),
+      webhooksDeliveryListCaller: vi.fn(async () => ({ deliveries: [current()], next_cursor: null })),
+      webhooksDeliveryGetCaller: vi.fn(async () => ({ detail: { delivery: current(), events: [event] } })),
+      webhooksDeliveryEventGetCaller: vi.fn(async () => ({ event: { event, payload_retained: true as const, payload: {} } })),
+      webhooksRejectedDeliveryListCaller: vi.fn(async () => ({ rejections: [], next_cursor: null })),
+      webhooksDeliveryKeepCaller: runDeliveryKeep,
+    });
+    await route.webhooksPanel()!.refresh();
+    findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'deliveries')!.click();
+    await tick();
+    findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'delivery-open')!.click();
+    await tick();
+    const keep = () => findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'delivery-keep')!;
+    expect(keep().textContent).toBe('Keep this message');
+    expect(keep().getAttribute('aria-pressed')).toBe('false');
+    expect(treeText(root)).not.toContain('Not while you keep it');
+
+    keep().click();
+    await tick();
+    expect(runDeliveryKeep).toHaveBeenLastCalledWith({ ingress_id: ingress.ingress_id, delivery_id: delivery.delivery_id, keep: true });
+    expect(keep().textContent).toBe('Stop keeping it');
+    expect(keep().getAttribute('aria-pressed')).toBe('true');
+    // Neither the message nor what was sent is cleared out while it is kept.
+    expect(treeText(root).match(/Not while you keep it/gu)).toHaveLength(2);
+    expect(treeText(root)).toContain(`Since ${new Date(KEPT_AT).toLocaleString()}, until you stop keeping it`);
+    // The list marks it too, and the message reopened from the server is still kept.
+    findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'deliveries-back')!.click();
+    await tick();
+    expect(treeText(root)).toContain('Until you stop keeping it');
+    findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'delivery-open')!.click();
+    await tick();
+    expect(keep().textContent).toBe('Stop keeping it');
+    keep().click();
+    await tick();
+    expect(runDeliveryKeep).toHaveBeenLastCalledWith({ ingress_id: ingress.ingress_id, delivery_id: delivery.delivery_id, keep: false });
+    expect(keep().textContent).toBe('Keep this message');
+    expect(treeText(root)).not.toContain('Not while you keep it');
+
+    // A refusal says so and changes nothing.
+    runDeliveryKeep.mockRejectedValueOnce(new Error('keep refused'));
+    keep().click();
+    await tick();
+    expect(treeText(root)).toContain('keep refused');
+    expect(keep().textContent).toBe('Keep this message');
+    route.dispose();
+  });
+
+  it('offers no keep without the caller (a server before it)', async () => {
+    const doc = makeFakeDocument();
+    const root = doc.createElement('div');
+    const ingress = readyWebhook();
+    const delivery = {
+      delivery_id: 'whd_00000000000000000000000000000001', ingress_id: ingress.ingress_id, profile_id: ingress.profile_id,
+      environment: ingress.environment, received_at: 2_100_000_000_000, raw_body_sha256: 'a'.repeat(64), raw_body_retained: false,
+      decoded_content_type: 'application/json', decoded_schema_id: 'generic.delivery.v1', transport_assurance: 'authenticated',
+      minimum_source_truth_policy: 'delivery_payload_allowed', credential_version: '1', admission_method: 'generic-hmac-sha256',
+      freshness_checked: true, event_count: 0, metadata_expires_at: 2_200_000_000_000,
+    } satisfies WebhookDeliveryListResponse['deliveries'][number];
+    const route = bootstrapConnectionsRoute({
+      root: root as unknown as HTMLElement,
+      document: doc as unknown as Document,
+      initialTab: 'webhooks',
+      webhooksListCaller: vi.fn(async () => webhookList([ingress])),
+      webhooksCreateCaller: vi.fn(async () => ({ ingress })),
+      webhooksCredentialWriteCaller: vi.fn(async () => ({ ingress, credential_version: ingress.active_credential_versions[0]! })),
+      webhooksCredentialRetireCaller: vi.fn(async () => ({ ingress })),
+      webhooksManualConfirmCaller: vi.fn(async () => ({ ingress })),
+      webhooksEnableCaller: vi.fn(async () => ({ ingress })),
+      webhooksDisableCaller: vi.fn(async () => ({ ingress })),
+      webhooksDeliveryListCaller: vi.fn(async () => ({ deliveries: [delivery], next_cursor: null })),
+      webhooksDeliveryGetCaller: vi.fn(async () => ({ detail: { delivery, events: [] } })),
+      webhooksDeliveryEventGetCaller: vi.fn(async () => { throw new Error('unused'); }),
+      webhooksRejectedDeliveryListCaller: vi.fn(async () => ({ rejections: [], next_cursor: null })),
+    });
+    await route.webhooksPanel()!.refresh();
+    findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'deliveries')!.click();
+    await tick();
+    findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'delivery-open')!.click();
+    await tick();
+    expect(findByAttrValue(root, WEBHOOKS_PANEL_ACTION_ATTR, 'delivery-keep')).toBeNull();
     route.dispose();
   });
 

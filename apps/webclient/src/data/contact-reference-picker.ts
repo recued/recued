@@ -53,7 +53,11 @@ export const loadContactReference = async (get: DataContactGetCaller | undefined
     searchQuery: contact.name?.trim() || (isMentionOnlyEmail(contact.email) ? undefined : contact.email) };
 };
 
-export const searchContactReferences = async (search: DataContactListCaller | undefined, query: string): Promise<RefPicker.RefPickerSearchPage> => {
+export const searchContactReferences = async (
+  search: DataContactListCaller | undefined,
+  query: string,
+  toOption: (contact: ContactRecord) => RefPicker.RefPickerOption = contactRefOption,
+): Promise<RefPicker.RefPickerSearchPage> => {
   if (!search) return { options: [], retryableError: 'Contact search is unavailable on this server.' };
   if (!query.trim()) return { options: [] };
   try {
@@ -61,7 +65,7 @@ export const searchContactReferences = async (search: DataContactListCaller | un
     if (!Array.isArray(page.contacts) || page.contacts.length > 20 || !Number.isSafeInteger(page.total) || page.total < page.contacts.length
       || page.contacts.some(contact => !validContact(contact) || contact.merged_into !== undefined)
       || new Set(page.contacts.map(contact => contact.email)).size !== page.contacts.length) throw new Error('The contact search could not be confirmed. Try again.');
-    return { options: page.contacts.map(contactRefOption), truncated: page.total > page.contacts.length };
+    return { options: page.contacts.map(toOption), truncated: page.total > page.contacts.length };
   } catch (error) { return { options: [], retryableError: `Contacts could not be searched. ${humanizeRpcError(error)}` }; }
 };
 
@@ -155,6 +159,13 @@ export const createWorkContactPickers = (deps: {
         const snapshotKey = `${field}\0${index}`, snapshot = shifted.get(snapshotKey); shifted.delete(snapshotKey);
         const known = deps.known(id);
         const initialValue = id ? { id, label: names.get(id)?.label ?? (known ? contactRefOption(known).label : 'Loading contact…') } : null;
+        // Commitment readers resolve counterparties by stable contact ID.
+        const counterparty = form.getAttribute('data-form-kind') === 'commitment'
+          && mirror.getAttribute('data-form-field') === 'counterparty_contact';
+        const toOption = counterparty ? (contact: ContactRecord) => ({
+          ...contactRefOption(contact),
+          id: typeof contact.contact_id === 'string' && contact.contact_id.trim() ? contact.contact_id : contact.email,
+        }) : contactRefOption;
         const handle = RefPicker.wireRefPicker(form, {
           minChars: deps.recent && deps.get ? 0 : 1,
           config: { pickerId: key, emptyText: 'No matching contacts.', truncatedText: 'More contacts match. Type a more specific name or email.' },
@@ -164,11 +175,11 @@ export const createWorkContactPickers = (deps: {
             if (deps.recent && deps.get && !query.trim()) return recentReferencePage(deps.recent, 'contact', async (choice, owns) => {
               const { contact } = await readContactReference(deps.get, choice.id, owns);
               if (!contact || !sameReferenceChoice(choice, contactReferenceChoice(contact))) return null;
-              return contactRefOption(contact);
+              return toOption(contact);
             }, () => generation === current && entries.get(key) === owner);
             const selected = entries.get(key)?.handle.getValue();
             const actual = selected && query === selected.label ? names.get(selected.id)?.searchQuery ?? query : query;
-            return searchContactReferences(deps.search, actual);
+            return searchContactReferences(deps.search, actual, toOption);
           },
           onChange: selection => {
             const current = entries.get(key); if (!current) return;

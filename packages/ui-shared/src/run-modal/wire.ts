@@ -145,6 +145,7 @@ export const wireRunModal = (opts: WireRunModalOptions): RunModalHandle => {
 
   const caps: RunModalCaps = {
     ...(opts.prefillSource === undefined ? {} : { prefillSource: opts.prefillSource }),
+    desktopFieldGrid: opts.desktopFieldGrid === true,
     canExecute: opts.execute !== undefined,
     canSchedule: opts.schedulesList !== undefined,
     canPreapprove: opts.preapprovalPrepare !== undefined,

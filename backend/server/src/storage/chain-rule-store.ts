@@ -27,15 +27,17 @@ import {
   evaluateChainEvidence,
   isChainCallAnswer,
   isChainCallOutcome,
+  isChainRecipeStart,
   type ChainCallSignature,
   type ChainCallView,
   type ChainEvidence,
   type ChainEvidenceRequest,
+  type ChainRecipeKey,
   type ChainRuleRow,
   type ChainSuggestionRow,
 } from '@recued/contracts';
 
-import type { ChainSealing } from './chain-evidence-store.js';
+import { chainAtomSealId, type ChainSealing } from './chain-evidence-store.js';
 
 /** A refusal the rpc reports as its code. */
 export class ChainRuleError extends Error {
@@ -63,9 +65,20 @@ export interface ChainRuleStore {
    *  new one keeps its days and uses left, so a rule the owner tightened never loosens. */
   accept(
     key_hash: string,
-    options: { readonly deletes?: boolean; readonly ttl_ms?: number; readonly max_uses?: number },
+    options: {
+      readonly deletes?: boolean;
+      readonly ttl_ms?: number;
+      readonly max_uses?: number;
+      /** D-409 ruling 16 — only these of the suggestion's calls (a held call's atoms, from its ask), with the live
+       *  rule's: the rest stay offered. Each must be on the open suggestion; no deletes go with them. */
+      readonly only?: readonly string[];
+    },
     now: number,
   ): Promise<{ rule: ChainRuleRow; suggestion: ChainSuggestionRow }>;
+  /** D-409 ruling 16 — whether the key's open suggestion holds every one of these calls, not all of them on its live
+   *  rule already: a held call's ask may then offer "Always allow (30 days / 100 uses)" for it. A store that cannot
+   *  tell says no. */
+  askOfferCovers(key_hash: string, signature_hashes: readonly string[], now: number): boolean;
   /** Never suggest this key again (`all`), or never its deletes (`deletes`). */
   dismiss(key_hash: string, part: 'all' | 'deletes', now: number): void;
   /** The live rules, newest first. */
@@ -100,6 +113,19 @@ export interface ChainRuleStore {
     signature_hash: string,
     now: number,
   ): { readonly rule_id: string; readonly uses_remaining: number; readonly delete: boolean } | undefined;
+  /** D-409 slice 3 — spend one use of the key's live rule for a call learned per address, when every one of its
+   *  atoms is on it (a send to Ann and Ben, only when both are); `undefined` when any is not. */
+  useAll(
+    key_hash: string,
+    signature_hashes: readonly string[],
+    now: number,
+  ): { readonly rule_id: string; readonly uses_remaining: number; readonly delete: boolean } | undefined;
+  /** D-409 slice 3 — the recipe a key learns for, and how its runs were started; undefined for a chat's key. */
+  recipeOfKey(key_hash: string): ChainRecipeKey | undefined;
+  /** D-409 ruling 13 — the owner turned off an automation's "Always allow": the key's live rule ends, not for good,
+   *  and its count starts again from now, so it is not offered again until three runs after. Undefined when no rule
+   *  was live (the count starts again all the same). */
+  endForTurnOff(key_hash: string, now: number): { readonly rule_id: string; readonly uses_remaining: number } | undefined;
   /** Told after each change to a rule, so Live control's list of them stays current (the server
    *  fans it as `contract.chain_rule_changed`). A listener that throws changes nothing. */
   onChange(listener: (change: ChainRuleChange) => void): () => void;
@@ -163,6 +189,12 @@ export const ensureChainRuleSchema = (db: Database.Database): void => {
       at          INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_chain_rule_undos_key ON chain_rule_undos (key_hash, at);
+    -- D-409 ruling 13: a key's count started again without an undo (an automation's "Turn off").
+    CREATE TABLE IF NOT EXISTS chain_key_resets (
+      key_hash  TEXT NOT NULL,
+      at        INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_chain_key_resets_key ON chain_key_resets (key_hash, at);
     -- A chat's own write a request's rule let through, by its call: which rule an undo of it ends.
     CREATE TABLE IF NOT EXISTS chain_rule_calls (
       call_id  TEXT PRIMARY KEY,
@@ -211,16 +243,27 @@ export const createChainRuleStore = (
       (SELECT COUNT(*) FROM chain_runs u WHERE u.request_id = r.request_id) AS held_runs,
       (SELECT COUNT(DISTINCT c.run_id) FROM chain_calls c WHERE c.request_id = r.request_id) AS answered_runs
     FROM chain_requests r WHERE r.key_hash = @key_hash AND r.at >= @since`);
-  const callsOf = db.prepare(`SELECT c.request_id, c.signature_hash, c.is_delete, c.answer, c.outcome
+  const callsOf = db.prepare(`SELECT c.checkpoint_id, c.request_id, c.signature_hash, c.is_delete, c.answer, c.outcome
     FROM chain_calls c JOIN chain_requests r ON r.request_id = c.request_id
     WHERE r.key_hash = @key_hash AND r.at >= @since`);
+  // D-409 slice 3 — a call learned per address is on a chain by its atoms, not its whole signature.
+  const atomsOf = db.prepare(`SELECT a.checkpoint_id, a.signature_hash FROM chain_call_atoms a
+    JOIN chain_calls c ON c.checkpoint_id = a.checkpoint_id JOIN chain_requests r ON r.request_id = c.request_id
+    WHERE r.key_hash = @key_hash AND r.at >= @since`);
+  const latestAtomOf = db.prepare(`SELECT a.checkpoint_id, a.signature_encrypted FROM chain_call_atoms a
+    JOIN chain_calls c ON c.checkpoint_id = a.checkpoint_id JOIN chain_requests r ON r.request_id = c.request_id
+    WHERE r.key_hash = @key_hash AND a.signature_hash = @signature_hash
+    ORDER BY c.at DESC, a.checkpoint_id DESC LIMIT 1`);
+  const recipeKeyRow = db.prepare('SELECT recipe_id, started FROM chain_recipe_keys WHERE key_hash = ?');
+  const insertReset = db.prepare('INSERT INTO chain_key_resets (key_hash, at) VALUES (?, ?)');
   // Q4 — the key's latest undo, whenever the request it undid was made: it resets as of the undo.
   // A change a held call made names its request; one its rule made, the rule; one another
   // permission let through without a hold, its request's key (§7.8).
   const latestUndo = db.prepare(`SELECT MAX(at) AS at FROM (
     SELECT u.at FROM chain_undos u JOIN chain_requests r ON r.request_id = u.request_id WHERE r.key_hash = @key_hash
     UNION ALL SELECT at FROM chain_rule_undos WHERE key_hash = @key_hash
-    UNION ALL SELECT at FROM chain_unheld_undos WHERE key_hash = @key_hash)`);
+    UNION ALL SELECT at FROM chain_unheld_undos WHERE key_hash = @key_hash
+    UNION ALL SELECT at FROM chain_key_resets WHERE key_hash = @key_hash)`);
   const insertRuleUndo = db.prepare(`INSERT OR IGNORE INTO chain_rule_undos (receipt_id, rule_id, key_hash, at)
     VALUES (@receipt_id, @rule_id, @key_hash, @at)`);
   const insertRuleCall = db.prepare('INSERT OR IGNORE INTO chain_rule_calls (call_id, rule_id, at) VALUES (?, ?, ?)');
@@ -256,16 +299,23 @@ export const createChainRuleStore = (
   /** The key's evidence, read from the evidence tables. */
   const evidenceOf = (key_hash: string, now: number): ChainEvidence => {
     const since = now - CHAIN_LOOKBACK_MS;
+    const atoms = new Map<string, string[]>();
+    for (const row of atomsOf.all({ key_hash, since }) as Array<{ checkpoint_id: string; signature_hash: string }>) {
+      atoms.set(row.checkpoint_id, [...(atoms.get(row.checkpoint_id) ?? []), row.signature_hash]);
+    }
     const calls = new Map<string, ChainEvidenceRequest['calls'][number][]>();
     for (const row of callsOf.all({ key_hash, since }) as Array<Record<string, unknown>>) {
       if (!isChainCallAnswer(row.answer)) continue;
       const list = calls.get(row.request_id as string) ?? [];
-      list.push({
-        signature_hash: typeof row.signature_hash === 'string' ? row.signature_hash : null,
+      const answered = {
         delete: row.is_delete === 1,
         answer: row.answer,
         outcome: isChainCallOutcome(row.outcome) ? row.outcome : null,
-      });
+      };
+      // One per atom, each answered and ended as its call was: a send to Ann and Ben counts for each of them.
+      const hashes = atoms.get(row.checkpoint_id as string)
+        ?? [typeof row.signature_hash === 'string' ? row.signature_hash : null];
+      for (const signature_hash of hashes) list.push({ signature_hash, ...answered });
       calls.set(row.request_id as string, list);
     }
     const requests: ChainEvidenceRequest[] = (requestsOf.all({ key_hash, since }) as Array<Record<string, unknown>>)
@@ -327,18 +377,30 @@ export const createChainRuleStore = (
     return row === undefined ? undefined : opened('request', row.request_id, row.words_encrypted);
   };
 
-  /** A call as the owner reads it, from the latest time it was asked. */
+  /** A call as the owner reads it, from the latest time it was asked: its whole call, or one of its atoms. */
   const callOf = async (key_hash: string, signature_hash: string): Promise<ChainCallView> => {
     const row = latestCallOf.get({ key_hash, signature_hash }) as { checkpoint_id: string; signature_encrypted: string } | undefined;
-    const text = row === undefined ? undefined : await opened('call', row.checkpoint_id, row.signature_encrypted);
+    const atom = row !== undefined ? undefined
+      : latestAtomOf.get({ key_hash, signature_hash }) as { checkpoint_id: string; signature_encrypted: string } | undefined;
+    const text = row !== undefined ? await opened('call', row.checkpoint_id, row.signature_encrypted)
+      : atom !== undefined ? await opened('call', chainAtomSealId(atom.checkpoint_id, signature_hash), atom.signature_encrypted)
+        : undefined;
     if (text === undefined) return { signature_hash };
     try { return { signature_hash, signature: JSON.parse(text) as ChainCallSignature }; } catch { return { signature_hash }; }
+  };
+
+  const recipeOfKey = (key_hash: string): ChainRecipeKey | undefined => {
+    const row = recipeKeyRow.get(key_hash) as { recipe_id?: unknown; started?: unknown } | undefined;
+    return row !== undefined && typeof row.recipe_id === 'string' && isChainRecipeStart(row.started)
+      ? { recipe_id: row.recipe_id, started: row.started }
+      : undefined;
   };
 
   const suggestionOf = async (row: KeyRow, now: number): Promise<ChainSuggestionRow | undefined> => {
     if (row.suggested_at === null) return undefined;
     const live = liveRuleFor.get({ key_hash: row.key_hash, now }) as RuleRowDb | undefined;
     const words = await wordsOf(row.key_hash);
+    const recipe = recipeOfKey(row.key_hash);
     return {
       key_hash: row.key_hash,
       ...(words !== undefined ? { words } : {}),
@@ -347,11 +409,13 @@ export const createChainRuleStore = (
       evidence: evidenceOf(row.key_hash, now),
       suggested_at: row.suggested_at,
       ...(live !== undefined ? { rule_id: live.rule_id } : {}),
+      ...(recipe !== undefined ? { recipe } : {}),
     };
   };
 
   const ruleOf = async (row: RuleRowDb): Promise<ChainRuleRow> => {
     const text = await opened('rule', row.rule_id, row.display_encrypted);
+    const recipe = recipeOfKey(row.key_hash);
     let display: RuleDisplay = { signatures: {} };
     if (text !== undefined) {
       try { display = JSON.parse(text) as RuleDisplay; } catch { /* shown by its hashes */ }
@@ -371,6 +435,7 @@ export const createChainRuleStore = (
       max_uses: row.max_uses,
       uses_remaining: row.uses_remaining,
       ...(row.revoked_at !== null ? { revoked_at: row.revoked_at } : {}),
+      ...(recipe !== undefined ? { recipe } : {}),
     };
   };
 
@@ -389,6 +454,29 @@ export const createChainRuleStore = (
     if (spend.run({ rule_id: live.rule_id, now }).changes === 0) return undefined;
     return { rule_id: live.rule_id, uses_remaining: live.uses_remaining - 1, delete: isDelete };
   }) as ChainRuleStore['use'];
+  // D-409 slice 3 — every atom on the rule, or none spent. A lone atom is a call, its delete included.
+  const spendAll = db.transaction((key_hash: string, signature_hashes: readonly string[], now: number) => {
+    if (signature_hashes.length === 0) return undefined;
+    if (signature_hashes.length === 1) return spendOne(key_hash, signature_hashes[0]!, now);
+    const live = liveRuleFor.get({ key_hash, now }) as RuleRowDb | undefined;
+    if (live === undefined) return undefined;
+    const members = hashes(live.members_json);
+    if (!signature_hashes.every((hash) => members.includes(hash))) return undefined;
+    if (spend.run({ rule_id: live.rule_id, now }).changes === 0) return undefined;
+    return { rule_id: live.rule_id, uses_remaining: live.uses_remaining - 1, delete: false };
+  }) as ChainRuleStore['useAll'];
+  const endTurnedOff = db.transaction((key_hash: string, now: number) => {
+    insertReset.run(key_hash, now);
+    const live = liveRuleFor.get({ key_hash, now }) as RuleRowDb | undefined;
+    if (live !== undefined) endRule.run({ rule_id: live.rule_id, at: now });
+    // Not for good: the owner may accept it again, once three runs after now hold. An open suggestion is withdrawn.
+    insertKey.run(key_hash, now);
+    const row = keyRow.get(key_hash) as KeyRow;
+    if (row.state !== 'dismissed') {
+      setKey.run({ key_hash, state: 'watching', members_json: '[]', deletes_json: '[]', at: now, opened: 0 });
+    }
+    return live === undefined ? undefined : { rule_id: live.rule_id, uses_remaining: live.uses_remaining };
+  }) as ChainRuleStore['endForTurnOff'];
   const endUndone = db.transaction((key_hash: string, signature_hashes: readonly string[], now: number) => {
     const live = liveRuleFor.get({ key_hash, now }) as RuleRowDb | undefined;
     if (live === undefined) return undefined;
@@ -450,8 +538,15 @@ export const createChainRuleStore = (
         ? { expires_at: live.expires_at, max_uses: live.max_uses, uses_remaining: live.uses_remaining }
         : { expires_at: now + ttl, max_uses, uses_remaining: max_uses };
       const offeredDeletes = hashes(row.deletes_json);
-      const deletes = union(live !== undefined ? hashes(live.deletes_json) : [], options.deletes === true ? offeredDeletes : []);
-      const members = hashes(row.members_json);
+      const suggested = hashes(row.members_json);
+      // D-409 ruling 16 — from an ask: only its call's, beside the live rule's; no delete goes with them.
+      const only = options.only;
+      if (only !== undefined && (only.length === 0 || !only.every((hash) => suggested.includes(hash)))) {
+        throw new ChainRuleError('bad_request', `the chain suggestion '${key_hash}' does not hold that call`);
+      }
+      const deletes = union(live !== undefined ? hashes(live.deletes_json) : [],
+        options.deletes === true && only === undefined ? offeredDeletes : []);
+      const members = only !== undefined ? union(live !== undefined ? hashes(live.members_json) : [], only) : suggested;
       const rule_id = newId();
       const display: RuleDisplay = {
         ...(suggestion.words !== undefined ? { words: suggestion.words } : {}),
@@ -475,11 +570,13 @@ export const createChainRuleStore = (
           rule_id, key_hash, members_json: JSON.stringify(members), deletes_json: JSON.stringify(deletes),
           display_encrypted, created_at: now, ...bounds,
         });
-        // Deletes not taken stay offered, on their own (Q7).
-        const stillOffered = options.deletes === true ? [] : offeredDeletes;
+        // Deletes not taken stay offered, on their own (Q7); and calls not taken from an ask, beside the rule.
+        const stillOffered = options.deletes === true && only === undefined ? [] : offeredDeletes;
+        const stillMembers = suggested.filter((hash) => !members.includes(hash));
+        const pending = stillOffered.length > 0 || stillMembers.length > 0;
         setKey.run({
-          key_hash, state: stillOffered.length > 0 ? 'suggested' : 'accepted',
-          members_json: JSON.stringify(stillOffered.length > 0 ? members : []),
+          key_hash, state: pending ? 'suggested' : 'accepted',
+          members_json: JSON.stringify(pending ? suggested : []),
           deletes_json: JSON.stringify(stillOffered), at: now, opened: 0,
         });
       })();
@@ -547,6 +644,34 @@ export const createChainRuleStore = (
       const used = spendOne(key_hash, signature_hash, now);
       if (used !== undefined) changed({ op: 'use', rule_id: used.rule_id });
       return used;
+    },
+
+    useAll(key_hash, signature_hashes, now) {
+      const used = spendAll(key_hash, signature_hashes, now);
+      if (used !== undefined) changed({ op: 'use', rule_id: used.rule_id });
+      return used;
+    },
+
+    recipeOfKey,
+
+    askOfferCovers(key_hash, signature_hashes, now) {
+      try {
+        const row = keyRow.get(key_hash) as KeyRow | undefined;
+        if (row === undefined || row.state !== 'suggested' || signature_hashes.length === 0) return false;
+        const open = openFor(row, now);
+        if (!open.grows || !signature_hashes.every((hash) => open.members.includes(hash))) return false;
+        const live = liveRuleFor.get({ key_hash, now }) as RuleRowDb | undefined;
+        const ruled = live !== undefined ? hashes(live.members_json) : [];
+        return !signature_hashes.every((hash) => ruled.includes(hash));
+      } catch {
+        return false;
+      }
+    },
+
+    endForTurnOff(key_hash, now) {
+      const ended = endTurnedOff(key_hash, now);
+      if (ended !== undefined) changed({ op: 'revoke', rule_id: ended.rule_id });
+      return ended;
     },
 
     onChange(listener) {

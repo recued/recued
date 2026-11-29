@@ -37,7 +37,8 @@
 
 import { PREFLIGHT_GATHERED_HANDLER_KIND, PREFLIGHT_HANDLER_KIND, preflightAskHolds } from '@recued/gateway';
 import {
-  ANY_ARGUMENT, approvalValueLabel, askDetailLabel, describeEncodedEmail, nameValuesIn, type ArgEditSchema,
+  ANY_ARGUMENT, approvalValueLabel, askDetailLabel, describeEncodedEmail, nameValuesIn, readAiWrittenArgs,
+  type ArgEditField, type ArgEditSchema,
   type Checkpoint, type ServerPendingAskDetail,
 } from '@recued/contracts';
 import type { AuditEntry } from '@recued/storage';
@@ -199,6 +200,30 @@ export const heldArgs = (checkpoint: Checkpoint): Record<string, unknown> => {
   return Object.keys(overrides).length > 0 ? { ...base, ...overrides } : base;
 };
 
+/** D-409 slice 2 — `fields` with a row for each argument an AI wrote that none of them shows yet (shown under its
+ *  own key, a key inside it, or the key it is inside). Display only, typed by its value. */
+const withAiWrittenFields = (
+  fields: readonly ArgEditField[],
+  shown: Record<string, unknown>,
+  args: Record<string, unknown>,
+  aiArgs: readonly string[],
+): { fields: ArgEditField[]; args: Record<string, unknown> } => {
+  const out = [...fields];
+  let values = shown;
+  for (const key of aiArgs) {
+    const value = readArgPath(args, key);
+    if (value === undefined) continue;
+    if (out.some((field) => field.key === key || field.key.startsWith(`${key}.`) || key.startsWith(`${field.key}.`))) continue;
+    out.push({
+      key,
+      type: typeof value === 'string' ? 'string' : typeof value === 'number' ? 'number'
+        : typeof value === 'boolean' ? 'boolean' : 'json',
+    });
+    if (readArgPath(values, key) === undefined) values = { ...values, [key]: value };
+  }
+  return { fields: out, args: values };
+};
+
 /** The card's rows for a held call, from its installed operation's declared fields
  *  (`createAskCardDetailResolver` reads them per ask). D-336 (spec §52) — exported so a hold
  *  can record them when it is made, for the ask every channel receives. */
@@ -210,6 +235,7 @@ export const heldCallDetailRows = (
   opts: { readonly hideSecrets?: boolean } = {},
 ): readonly ServerPendingAskDetail[] | null => {
   const args = heldArgs(checkpoint);
+  const aiArgs = readAiWrittenArgs(checkpoint.preflight_context);
   let arg_schema: ArgEditSchema;
   let shown = args;
   try {
@@ -226,12 +252,22 @@ export const heldCallDetailRows = (
       // A pack that declared nothing reviewable still says what the call will
       // change: the action's own declared fields, secrets hidden. Display only.
       const fallback = defaultReviewDetails(deps.lookupRequestSchema(operation_id), args);
-      if (fallback === null) return null;
-      arg_schema = { fields: fallback.fields };
-      shown = fallback.args;
+      if (fallback !== null) {
+        arg_schema = { fields: fallback.fields };
+        shown = fallback.args;
+      } else if (aiArgs.length === 0) {
+        return null;
+      }
     }
   } catch {
     return null;
+  }
+  // D-409 slice 2 (spec §3) — the AI's values, whatever the operation marks reviewable: a pack that names only a
+  // send's recipient, or nothing at all, still shows the message its AI wrote.
+  if (aiArgs.length > 0) {
+    const added = withAiWrittenFields(arg_schema.fields, shown, args, aiArgs);
+    arg_schema = { ...arg_schema, fields: added.fields };
+    shown = added.args;
   }
   if (deps.describeFileRef !== undefined) {
     const named = nameFileRefs(arg_schema.fields, shown, deps.describeFileRef);
@@ -252,10 +288,10 @@ export const heldCallDetailRows = (
   shown = known.args;
   const built = buildAskLandingDetails(
     { args: shown, arg_schema, proposed_action: '' },
-    { timeZone: zone, foldBlank: true },
+    { timeZone: zone, foldBlank: true, ...(aiArgs.length > 0 ? { ai_written: new Set(aiArgs) } : {}) },
   );
   return built.details.length > 0
-    ? built.details.map((d) => ({ label: d.label, value: d.value }))
+    ? built.details.map((d) => ({ label: d.label, value: d.value, ...(d.ai_written === true ? { ai_written: true as const } : {}) }))
     : null;
 };
 

@@ -308,6 +308,8 @@ export interface WireRunModalOptions {
   document?: Document;
   /** Tab to open on. Default `'run'`. */
   initialTab?: RunModalTab;
+  /** Pair adjacent short Run fields when the viewport has desktop room. */
+  desktopFieldGrid?: boolean;
   /** `execute` rpc. Absent → Run shows a "not wired" note. */
   execute?: RunModalExecuteCaller;
   /** D-321 P2 — read a refused run's error for a next step to show in place of

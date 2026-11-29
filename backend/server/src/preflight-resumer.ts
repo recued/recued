@@ -60,6 +60,9 @@ import {
   isGatedActionTerminal,
   isEphemeralDishId,
   readTriggerPreapprovalOffer,
+  readChainRuleAskOffer,
+  CHAIN_RULE_MAX_USES,
+  CHAIN_RULE_TTL_MS,
   readKindGrantOffer,
   RUN_QUESTION_EACH_STEP,
   type RunQuestionAnswer,
@@ -1449,6 +1452,37 @@ const grantAnsweredTriggerPreapproval = async (
   }
 };
 
+/** D-409 ruling 16 — "Always allow (30 days / 100 uses)": make the rule the hold offered, for exactly its call, before
+ *  the held write goes on. The approval stands whatever happens to the rule: one the learner no longer offers (a refusal
+ *  reset it since, the owner dismissed it, a rule already holds it) leaves a plain approve. Audited `chain_rule_minted`,
+ *  as an accept under Contracts is. */
+const acceptAnsweredChainRule = async (
+  executeDeps: Pick<ExecuteHandlerDeps, 'chainRules' | 'auditLog' | 'now'>,
+  checkpoint: Checkpoint,
+  context: PreflightAskContext,
+): Promise<void> => {
+  if (context.chain_rule_answer !== true || context.chain_rule_decision_version !== 1) return;
+  const offer = readChainRuleAskOffer(checkpoint.preflight_context?.chain_rule_offer);
+  const rules = executeDeps.chainRules;
+  if (offer === undefined || rules === undefined) return;
+  const at = (executeDeps.now ?? Date.now)();
+  try {
+    if (!rules.askOfferCovers(offer.key_hash, offer.signature_hashes, at)) return;
+    const { rule } = await rules.accept(offer.key_hash,
+      { only: offer.signature_hashes, ttl_ms: CHAIN_RULE_TTL_MS, max_uses: CHAIN_RULE_MAX_USES }, at);
+    void executeDeps.auditLog?.logActivity({
+      activity_id: '', timestamp: at, action: 'chain_rule_minted', target: rule.rule_id,
+      detail: JSON.stringify({ key_hash: rule.key_hash, calls: rule.members.length, deletes: rule.deletes.length,
+        expires_at: rule.expires_at, max_uses: rule.max_uses, from: 'ask', run_id: checkpoint.run_id }),
+    }).catch(() => undefined);
+  } catch (error) {
+    console.warn(
+      `[preflight-resumer] the rule the owner chose was not made: `
+        + `${error instanceof Error ? error.message : String(error)} (run_id=${checkpoint.run_id})`,
+    );
+  }
+};
+
 /** D-177 N.15 — "Allow in this chat": grant the kind grant the hold offered, before
  *  the held write goes on. The approval stands whatever happens to the grant: one refused leaves a
  *  plain approve. */
@@ -2470,6 +2504,8 @@ export const createPreflightResumer = (
       // D-348 — a request's chain learns the answer, before the run proceeds and settles.
       await recordChainAnswer(executeDeps, checkpoint, 'approved');
       await grantAnsweredTriggerPreapproval(executeDeps, checkpoint, context);
+      // D-409 ruling 16 — and "Always allow (30 days / 100 uses)" makes its rule.
+      await acceptAnsweredChainRule(executeDeps, checkpoint, context);
       grantAnsweredKindGrant(executeDeps, checkpoint, context);
       await updateMcpAction(
         actionStoreFor(executeDeps),

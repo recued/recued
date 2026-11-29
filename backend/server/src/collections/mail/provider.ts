@@ -369,6 +369,8 @@ export interface CanonicalMessage {
    *  into the queryable `rfc_message_id` hot field. Absent when the
    *  provider/message exposes no Message-ID. */
   rfc_message_id?: string;
+  /** Provider-native equivalent of In-Reply-To, when supplied separately from the headers. */
+  in_reply_to?: string;
   /** Valid provider-carried X-Recued-Reconciliation-ID value, when present.
    * MailCollection revalidates it before indexing. */
   reconciliation_id?: string;
@@ -778,6 +780,14 @@ export const normalizeRfcMessageId = (
   return s.length > 0 ? s : undefined;
 };
 
+/** Only a single usable Message-ID can identify one reply parent. */
+export const mailReplyParentId = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string' || raw.length > 998) return undefined;
+  const id = normalizeRfcMessageId(raw);
+  return id && /^[^\s<>@]+@[^\s<>@]+$/u.test(id) && !/[\u0000-\u001f\u007f]/u.test(id)
+    && Buffer.byteLength(id, 'utf8') <= 996 ? id : undefined;
+};
+
 /** Live-sync event kinds. `created` covers a brand-new message; the
  *  provider MUST not fire `created` twice for the same source_id.
  *  `updated` fires on flag / label changes. `deleted` includes
@@ -1169,7 +1179,7 @@ export interface MailProvider {
    *  `null` when the provider no longer has that message (moved or deleted).
    *  Its `attachments` are listed, not materialized. Optional: a provider
    *  without it leaves those readers to the stored copy. */
-  fetchMessage?(source_id: string): Promise<CanonicalMessage | null>;
+  fetchMessage?(source_id: string, options?: { includeReplyParent?: boolean }): Promise<CanonicalMessage | null>;
 
   // ── D-239 write-back: mutating a message that already exists ──────
   //

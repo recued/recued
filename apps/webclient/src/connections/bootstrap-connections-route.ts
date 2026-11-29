@@ -155,6 +155,7 @@ import {
   type WebhooksRetireCaller,
   type WebhooksTestDeliveryCaller,
   type WebhooksRetentionPruneCaller,
+  type WebhooksDeliveryKeepCaller,
 } from './webhooks-panel.js';
 import {
   TRIGGER_PREAPPROVAL_PANEL_STYLES,
@@ -703,6 +704,8 @@ export interface BootstrapConnectionsRouteOptions {
   webhooksTriggerPreapprovals?: TriggerPreapprovalPanelCallers;
   webhooksRetireCaller?: WebhooksRetireCaller;
   webhooksRetentionPruneCaller?: WebhooksRetentionPruneCaller;
+  /** D-201 (2026-11-28) — "Keep this message" on a message's own view. */
+  webhooksDeliveryKeepCaller?: WebhooksDeliveryKeepCaller;
   // ── Foundational lane callers ──
   mail?: MailLaneCallers;
   calendar?: CalendarLaneCallers;
@@ -1286,6 +1289,9 @@ export const bootstrapConnectionsRoute = (
           : {}),
         ...(opts.webhooksRetentionPruneCaller !== undefined
           ? { runRetentionPrune: opts.webhooksRetentionPruneCaller }
+          : {}),
+        ...(opts.webhooksDeliveryKeepCaller !== undefined
+          ? { runDeliveryKeep: opts.webhooksDeliveryKeepCaller }
           : {}),
         ...(opts.webhooksTriggerPreapprovals !== undefined
           ? { triggerPreapprovals: opts.webhooksTriggerPreapprovals }

@@ -57,9 +57,11 @@ import { MAIL_WORK_BRIEF_GUIDANCE } from './mail-work-investigation-guidance.js'
 import { MAIL_WORK_PLAN_INVESTIGATION as MAIL_WORK_INVESTIGATION_GUIDANCE, MAIL_WORK_PLAN_OUTPUT_SHAPE as MAIL_WORK_OUTPUT_SHAPE,
   MAIL_WORK_PLAN_REFINEMENT as MAIL_WORK_REFINEMENT_GUIDANCE, MAIL_WORK_EDIT_SHAPE } from './mail-work-chat-plan-guidance.js';
 import { mailWorkChatOutputSchema, renderMailWorkChatPlan, type MailWorkRenderedPlan } from './mail-work-chat-plan.js';
+import { MAIL_REPLY_DRAFT_GUIDANCE } from './chat-linked-mail.js';
 import { mailWorkEditTarget, readMailWorkEditTarget, withMailWorkEditTarget, mailWorkEditPrompt,
   mailWorkEditSchema, renderMailWorkEdits } from './mail-work-plan-edit.js';
-import { createMailWorkEvidence, parseMailWorkEvidence } from './mail-work-evidence.js';
+import { createMailWorkEvidence, isEarlierWorkHandoff, MAIL_WORK_EARLIER_WORK_GUIDANCE, MAIL_WORK_EARLIER_WORK_LABEL,
+  mailWorkTurnWorkId, parseMailWorkEvidence } from './mail-work-evidence.js';
 import { boundRequestEvidence, readerRequestRecords, REQUEST_EVIDENCE_LIMITS, withoutBrowserPages, withoutCurrentReadResults, type ReaderRequestRecords, type RequestExecutionEvidence } from './chat-request-evidence.js';
 
 import { resolveContextSlice, type ContextSliceRequest } from './chat-context-slice.js';
@@ -719,6 +721,7 @@ const AI_OUTPUT_ENVELOPE_KEYS: ReadonlySet<string> = new Set([
   'tool_calls',
   'mail_work_recap',
   'mail_work_plan',
+  'mail_reply_draft',
   'browser_task_progress',
 ]);
 
@@ -2239,6 +2242,8 @@ export interface RunChatTurnInputs {
    *  model its own history. Absent ⇒ our briefing, which is what runs today. */
   readonly provider_compacts_context?: boolean;
   readonly in_flight_context?: string;
+  /** D-408 — the owner's own turn can read mail with `mail.read`, so its answer may be a reply draft (any Chat). */
+  readonly mail_reply_draft_offer?: true;
   /** The assembled content prompt parts (`chat_tail` + current
    *  `user_message`) after the before-turn gather. The model packet keeps
    *  the legacy JSON field names, but their source is the prompt content
@@ -2600,9 +2605,21 @@ export const runChatTurn = async (
   const storedEvidence = storedEvidenceJson ? parseMailWorkEvidence(storedEvidenceJson) : null;
   let editTarget = inputs.mail_work === undefined ? readMailWorkEditTarget(storedEvidenceJson, storedEvidence) : null;
   const mailWorkRequest = inputs.mail_work === undefined ? undefined : parseMailWorkReadRequest(inputs.mail_work);
+  // D-408 follow-up — the work this turn follows: the handoff being sent, else the stored evidence's, else the latest
+  // handoff in the Chat's tail. Against it, an earlier work's handoff (deleted, then the email followed again into the
+  // same Chat) is dropped from the evidence and marked as history wherever else it reaches the model.
+  const tailUserTexts = inputs.content.chat_tail.filter(message => message.role === 'user').map(message => message.content);
+  const currentMailWorkId = mailWorkTurnWorkId(inputs.content.user_message, storedEvidence, tailUserTexts);
+  const earlierInChat = currentMailWorkId !== null && (
+    (storedEvidence?.work_id !== undefined && storedEvidence.work_id !== currentMailWorkId)
+    || [...tailUserTexts, ...peekUnfoldedUserMessages(session_id), ...(storedEvidence?.owner_updates ?? [])]
+      .some(text => isEarlierWorkHandoff(text, currentMailWorkId)));
   const mailEvidence = inputs.mail_work !== undefined || (evidenceStore && storedEvidence !== null)
     ? createMailWorkEvidence(storedEvidence, inputs.content.user_message, inputs.mail_work !== undefined, now(),
-      peekUnfoldedUserMessages(session_id), mailWorkRequest?.seeds) : null;
+      peekUnfoldedUserMessages(session_id), mailWorkRequest?.seeds, { id: currentMailWorkId, earlier: earlierInChat }) : null;
+  // Told only on a mail-work turn, and for as long as this work is followed in a Chat that held other work: the
+  // running note may repeat the earlier notes without naming the work, so no marking reaches them there.
+  const earlierMailWork = mailEvidence !== null && (earlierInChat || mailEvidence.snapshot().earlier_work === true);
   // The normal folding path needs the starting snapshot if new observations
   // outgrow exact retention. Do not reinsert an ever-growing snapshot after a
   // fold; that would undo compression and duplicate the current tool results.
@@ -2620,7 +2637,9 @@ export const runChatTurn = async (
     + (inputs.notices_here === true ? `\n\n${FEATURE_TEXT_NOTICES}` : '');
   const mainSystemPrompt = (mailEvidence ? withMailWorkOutputShape(baseSystemPrompt) : baseSystemPrompt)
     + (inputs.mail_work !== undefined ? `\n\n${MAIL_WORK_INVESTIGATION_GUIDANCE}`
-      : mailEvidence ? `\n\n${MAIL_WORK_REFINEMENT_GUIDANCE}` : '');
+      : mailEvidence ? `\n\n${MAIL_WORK_REFINEMENT_GUIDANCE}` : '')
+    + (earlierMailWork ? `\n\n${MAIL_WORK_EARLIER_WORK_GUIDANCE}` : '')
+    + (inputs.mail_reply_draft_offer ? `\n\n${MAIL_REPLY_DRAFT_GUIDANCE}` : '');
   const renderedMailPlans = new WeakMap<AIOutput, MailWorkRenderedPlan>();
   // Repair guidance must retain the same feature envelope as the main prompt.
   const invalidOutputFeedback = (issues: ReadonlyArray<AIOutputValidationIssue>): string =>
@@ -3221,7 +3240,9 @@ export const runChatTurn = async (
     const systemRole: LLMMessageRole = inputs.system_role ?? 'system';
     let fittedChatTail = inputs.content.chat_tail.map(message => mailEvidence && message.role === 'assistant'
       ? { ...message, content: `Earlier AI proposal, not source evidence; check it against the supplied observations before refining:\n${message.content}` }
-      : message);
+      : mailEvidence && message.role === 'user' && isEarlierWorkHandoff(message.content, currentMailWorkId)
+        ? { ...message, content: `${MAIL_WORK_EARLIER_WORK_LABEL}\n${message.content}` }
+        : message);
     // What eviction took, in original order, so the briefing can name it.
     let evictedTail: ReadonlyArray<{ role: string; content: string }> = [];
     let fittedPriorToolCalls = mailEvidence
@@ -3717,7 +3738,7 @@ export const runChatTurn = async (
       'llm.output_format': 'json',
       ...(sourceFacts?.active ? { 'llm.output_schema': sourceFactOutputSchema(sourceFacts) } : {}),
       ...(mailEvidence ? { 'llm.output_schema': mailWorkChatOutputSchema(mailEvidence.planSnapshot(), inputs.mail_work !== undefined,
-        activeEditTarget ? mailWorkEditSchema(activeEditTarget, mailEvidence.planSnapshot()) : undefined) } : {}),
+        activeEditTarget ? mailWorkEditSchema(activeEditTarget, mailEvidence.planSnapshot()) : undefined, inputs.mail_reply_draft_offer) } : {}),
       'llm.model_hint': hint,
       'llm.force_layer': forceLayer,
       ...(pinSlot ? { 'llm.pin_slot': pinSlot } : {}),
@@ -3968,7 +3989,10 @@ export const runChatTurn = async (
    *  have shipped as silent per-packet waste. */
   const earlierUserStatements = (): readonly string[] =>
     peekUnfoldedUserMessages(session_id)
-      .filter((m) => m !== inputs.content.user_message);
+      .filter((m) => m !== inputs.content.user_message)
+      // D-408 follow-up — on a mail-work turn an earlier work's handoff reaches the packet and the fold marked as history.
+      .map((m) => mailEvidence !== null && isEarlierWorkHandoff(m, currentMailWorkId)
+        ? `${MAIL_WORK_EARLIER_WORK_LABEL}\n${m}` : m);
   // A prepared work investigation cannot answer from an earlier Chat tail.
   // Run the fixed read sequence through dispatch before the first AI call;
   // results are ordinary prior_tool_calls, aliased at the existing wire seam.

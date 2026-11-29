@@ -34,7 +34,9 @@
  *  popular), and a wrong record looks right. None or several matching stops the sequence, listing
  *  the suggestions, so the model picks one by name. */
 
-import { BRIDGE_SCROLL_TO, BRIDGE_TEXT_MAX_CHARS, BRIDGE_UPLOAD_MAX_FILES, parseBridgeKey, type BridgeScrollTo } from './bridge.js';
+import { BRIDGE_SCROLL_TO, BRIDGE_TEXT_MAX_CHARS, BRIDGE_UPLOAD_MAX_FILES, BRIDGE_WHEEL_MAX_PIXELS,
+  parseBridgeKey, readBrowserClickPoint, readBrowserClickModifiers, readBrowserWheelGesture,
+  type BridgeScrollTo, type BrowserClickPoint, type BrowserClickModifier, type BrowserWheelGesture } from './bridge.js';
 import { BROWSER_COLLECT_KEYS, parseBrowserCollectSpec, type BrowserCollectSpec, type BrowserCollectViolation } from './browser-collect.js';
 import { BROWSER_DATA_TRANSFORMS, parseBrowserDataStep, type BrowserDataSchemaStep, type BrowserDataStep, type BrowserDataTransform } from './browser-data.js';
 
@@ -169,16 +171,17 @@ export type BrowserActStep = BrowserActTab & (
    *  step. */
   | (BrowserActElement & BrowserActChecks & BrowserActThenRead & { readonly do: 'type'; readonly secret: BrowserActSecret; readonly value?: undefined;
       readonly submit?: boolean; readonly pick?: undefined; readonly delivery?: undefined })
-  | (BrowserActElement & BrowserActChecks & BrowserActThenRead & { readonly do: 'click'; readonly count?: 2; readonly download_wait?: number })
+  | (BrowserActElement & BrowserActChecks & BrowserActThenRead & { readonly do: 'click'; readonly count?: 2;
+      readonly point?: BrowserClickPoint; readonly modifiers?: readonly BrowserClickModifier[]; readonly download_wait?: number })
   /** Slice U — presses `key` in the element, as Press a key on a web page does (Enter in a field
    *  sends its form; Escape closes a dialog; the page's own handlers hear the rest). */
   | (BrowserActElement & BrowserActChecks & BrowserActThenRead & { readonly do: 'press'; readonly key: string })
   /** Sends the form the element is in, as pressing Enter in it would. */
   | (BrowserActElement & BrowserActChecks & BrowserActThenRead & { readonly do: 'submit' })
-  /** A pause of `seconds`, or with `selector`, until it shows (or with `until: 'gone'`, goes),
-   *  holding `text` when given, for at most `seconds`; with a selector, `fail_when` too. Slice X:
-   *  or with `url_includes`, until the tab's address contains it. until ready
-   *  checks only observed document readiness, independently of visible content. */
+  /** A pause, a bounded wait for a selector or rendered text to show or go,
+   *  or a wait for the address to contain `url_includes`. With only text,
+   *  the parser scopes the check to the document body. `until: 'ready'`
+   *  checks document readiness independently of rendered content. */
   | { readonly do: 'wait'; readonly seconds?: number; readonly selector?: string; readonly until?: 'shown' | 'gone' | 'ready';
       readonly text?: string; readonly url_includes?: string; readonly fail_when?: BrowserActFailure }
   /** Slice X — the tab's page as Inspect a web page answers it (an outline), or with `form: 'text'`
@@ -207,6 +210,7 @@ export type BrowserActStep = BrowserActTab & (
   | { readonly do: 'close' }
   /** Slice X (Bridge 0.0.8) — points at the element, for a menu that opens under the pointer. */
   | (BrowserActElement & BrowserActThenRead & { readonly do: 'hover' })
+  | (BrowserActElement & BrowserActThenRead & BrowserWheelGesture & { readonly do: 'wheel' })
   | (BrowserActElement & BrowserActThenRead & { readonly do: 'seek'; readonly at_seconds: number })
   | (BrowserDragTarget & BrowserActThenRead & { readonly do: 'drag'; readonly drop: BrowserDragTarget })
   /** D-335 slice AP (2026-11-07) — saves a file the page links to among the owner's files: the link (an
@@ -263,7 +267,7 @@ const TAB_KEYS = ['page', 'url'];
 const ELEMENT_KEYS = ['ref', 'selector', 'text', 'role'];
 const STEP_KEYS: Readonly<Record<BrowserActStep['do'], readonly string[]>> = {
   type: ['do', ...ELEMENT_KEYS, 'within', 'value', 'secret', 'delivery', 'submit', 'pick', 'success_when', 'fail_when', 'then_read', 'then_read_form', ...TAB_KEYS],
-  click: ['do', ...ELEMENT_KEYS, 'within', 'count', 'download_wait', 'success_when', 'fail_when', 'then_read', 'then_read_form', ...TAB_KEYS],
+  click: ['do', ...ELEMENT_KEYS, 'within', 'count', 'point', 'modifiers', 'download_wait', 'success_when', 'fail_when', 'then_read', 'then_read_form', ...TAB_KEYS],
   press: ['do', ...ELEMENT_KEYS, 'key', 'success_when', 'fail_when', 'then_read', 'then_read_form', ...TAB_KEYS],
   submit: ['do', ...ELEMENT_KEYS, 'success_when', 'fail_when', 'then_read', 'then_read_form', ...TAB_KEYS],
   wait: ['do', 'seconds', 'selector', 'until', 'text', 'url_includes', 'fail_when', ...TAB_KEYS],
@@ -278,6 +282,7 @@ const STEP_KEYS: Readonly<Record<BrowserActStep['do'], readonly string[]>> = {
   reload: ['do', 'then_read', 'then_read_form', ...TAB_KEYS],
   close: ['do', ...TAB_KEYS],
   hover: ['do', ...ELEMENT_KEYS, 'then_read', 'then_read_form', ...TAB_KEYS],
+  wheel: ['do', ...ELEMENT_KEYS, 'direction', 'pixels', 'then_read', 'then_read_form', ...TAB_KEYS],
   seek: ['do', ...ELEMENT_KEYS, 'at_seconds', 'then_read', 'then_read_form', ...TAB_KEYS],
   drag: ['do', 'ref', 'selector', 'drop', 'then_read', 'then_read_form', ...TAB_KEYS],
   download: ['do', ...ELEMENT_KEYS, 'address', ...TAB_KEYS],
@@ -287,7 +292,7 @@ const STEP_KEYS: Readonly<Record<BrowserActStep['do'], readonly string[]>> = {
 const MAX_ELEMENT_TEXT = 200;
 const MAX_ROLE = 40;
 /** The kinds, as an error names them. */
-const KINDS_SAID = 'type, click, press, submit, wait, read, collect, data, table, ask, scroll, go, back, reload, close, hover, drag, seek, download or upload';
+const KINDS_SAID = 'type, click, press, submit, wait, read, collect, data, table, ask, scroll, go, back, reload, close, hover, wheel, drag, seek, download or upload';
 /** The keys other browser tools name a step's kind by, read as "do" when a step has no "do" and
  *  exactly one of them holds a kind. ⛔ Measured (2026-11-04, `d-335-toolkit-measure.mjs` task C,
  *  qwen3.7-plus): in 3 of 3 runs every sequence was refused, its kind under `"type"` (3 calls),
@@ -578,7 +583,7 @@ const parseBrowserActStepsInner = (
       const success = value.success_when;
       if (!isRecord(success) || !Object.keys(success).length
         || Object.keys(success).some(key => !['shows', 'gone', 'text', 'url_includes', 'seconds', 'page_changes'].includes(key)))
-        return fail(`${at}: wait.success_when needs a supported shows/gone/url_includes check`);
+        return fail(`${at}: wait.success_when needs a supported shows/gone/text/url_includes check`);
       const { success_when: _success, ...base } = value;
       const merged: Record<string, unknown> = { ...base };
       const set = (key: string, entry: unknown): boolean => entry === undefined
@@ -724,14 +729,16 @@ const parseBrowserActStepsInner = (
         // Slice X — until the tab's address contains it.
         if (!text(value.url_includes, MAX_SELECTOR)) return fail(`${at}: url_includes is part of an address, such as /orders/`);
         if (value.selector !== undefined) return fail(`${at}: a wait waits for a selector or for url_includes, not both`);
+        if (value.text !== undefined) return fail(`${at}: url_includes cannot be combined with text`);
       }
-      if (value.selector === undefined) {
-        if (value.until !== undefined || value.text !== undefined) return fail(`${at}: until and text need a selector`);
+      const selector = value.selector === undefined && value.text !== undefined ? 'body' : value.selector;
+      if (selector === undefined) {
+        if (value.until !== undefined) return fail(`${at}: until needs a selector or text`);
         if (value.seconds === undefined && value.url_includes === undefined) {
-          return fail(`${at}: a wait takes seconds, a selector to wait for, or url_includes`);
+          return fail(`${at}: a wait takes seconds, a selector, text, or url_includes`);
         }
-        if (failWhen !== undefined) return fail(`${at}: fail_when needs something to wait for: give the wait a selector`);
-      } else if (!text(value.selector, MAX_SELECTOR)) {
+        if (failWhen !== undefined) return fail(`${at}: fail_when needs something to wait for: give the wait a selector or text`);
+      } else if (!text(selector, MAX_SELECTOR)) {
         return fail(`${at}: selector is a CSS selector`);
       }
       if (value.until !== undefined && value.until !== 'shown' && value.until !== 'gone') {
@@ -746,7 +753,7 @@ const parseBrowserActStepsInner = (
         ...tab,
         do: 'wait' as const,
         ...(value.seconds !== undefined ? { seconds: value.seconds as number } : {}),
-        ...(value.selector !== undefined ? { selector: value.selector as string } : {}),
+        ...(selector !== undefined ? { selector: selector as string } : {}),
         ...(value.until !== undefined ? { until: value.until as 'shown' | 'gone' } : {}),
         ...(value.text !== undefined ? { text: value.text as string } : {}),
         ...(value.url_includes !== undefined ? { url_includes: value.url_includes as string } : {}),
@@ -860,14 +867,15 @@ const parseBrowserActStepsInner = (
     // An element: a ref, a selector or (slice Y) its text. A scroll may name one (a panel) or none
     // (the page). Slice AE: a key pressed naming none is pressed in the field the step before typed
     // into, on the same tab, when that typing left the page where it was (E's search: "Enter").
-    // Escape can also go to the live focus, including after a click opens a dialog.
+    // Navigation keys, Escape and the keyboard context menu can use the live focus.
     const before = steps[steps.length - 1];
     const untargetedPress = kind === 'press' && value.ref === undefined && value.selector === undefined && value.text === undefined;
     const typedBefore = untargetedPress
       && before?.do === 'type' && before.submit !== true && before.pick === undefined
       && tab.page === undefined && tab.url === undefined ? before : undefined;
-    const elementOf = typedBefore ?? (untargetedPress && parseBridgeKey(value.key)?.name === 'Escape'
-      ? { ...value, selector: ':focus' } : value);
+    const focusKey = untargetedPress ? parseBridgeKey(value.key)?.name : undefined;
+    const atFocus = /^(?:Escape|PageDown|PageUp|Home|End|Shift\+F10|(?:Shift\+)?Arrow(?:Up|Down|Left|Right))$/.test(focusKey ?? '');
+    const elementOf = typedBefore ?? (atFocus ? { ...value, selector: ':focus' } : value);
     const hasRef = elementOf.ref !== undefined, hasSelector = elementOf.selector !== undefined, hasText = elementOf.text !== undefined;
     const targetIssue = elementArgumentIssues(elementOf, kind, value.role)[0];
     if (targetIssue) return fail(`${at}: ${targetIssue.message}`);
@@ -906,6 +914,14 @@ const parseBrowserActStepsInner = (
     }
     if (kind === 'hover') {
       const step: BrowserActStep = { ...tab, do: 'hover', ...element, ...thenRead };
+      waiting += browserActStepWaitSeconds(step);
+      steps.push(step);
+      continue;
+    }
+    if (kind === 'wheel') {
+      const gesture = readBrowserWheelGesture(value.direction, value.pixels);
+      if (!gesture) return fail(`${at}: wheel takes direction up, down, left or right and optional pixels from 1 to ${BRIDGE_WHEEL_MAX_PIXELS}`);
+      const step: BrowserActStep = { ...tab, do: 'wheel', ...element, ...gesture, ...thenRead };
       waiting += browserActStepWaitSeconds(step);
       steps.push(step);
       continue;
@@ -1016,12 +1032,22 @@ const parseBrowserActStepsInner = (
       if (value.count !== undefined && value.count !== 1 && value.count !== 2) {
         return fail(`${at}: a click count must be 1 or 2`);
       }
+      const point = readBrowserClickPoint(value.point);
+      if (value.point !== undefined && point === undefined) {
+        return fail(`${at}: click point takes x and y as nonnegative CSS-pixel offsets from the target's top-left`);
+      }
+      const modifiers = readBrowserClickModifiers(value.modifiers);
+      if (value.modifiers !== undefined && modifiers === undefined) {
+        return fail(`${at}: click modifiers takes a nonempty array of distinct Control, Alt, Shift or Meta keys`);
+      }
       const downloadWait = value.download_wait;
       if (downloadWait !== undefined && !seconds(downloadWait)) {
         return fail(`${at}: download_wait is a number of seconds above 0, at most ${BROWSER_ACT_MAX_WAIT_SECONDS}`);
       }
       step = { ...tab, do: 'click', ...named, ...checks, ...thenRead,
         ...(value.count === 2 ? { count: 2 as const } : {}),
+        ...(point !== undefined ? { point } : {}),
+        ...(modifiers !== undefined ? { modifiers } : {}),
         ...(downloadWait !== undefined ? { download_wait: downloadWait } : {}) };
     } else {
       step = { ...tab, do: 'submit', ...named, ...checks, ...thenRead };

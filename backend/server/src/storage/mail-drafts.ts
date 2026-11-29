@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { RpcError, readStoredMailDraftContent, parseMailDraftCreate, parseMailDraftUpdate, parseMailDraftDelete,
-  parseMailDraftGet, parseMailDraftList, type MailDraft, type MailDraftSummary } from '@recued/contracts';
+  parseMailDraftGet, parseMailDraftList, normalizeMailReplyMessageId, type MailDraft, type MailDraftSummary } from '@recued/contracts';
 import type { PreapprovalCodec } from './preapproval-codec.js';
 import { initializePreapprovalLifecycle, synchronizePreapprovalIdentity } from './preapproval-lifecycle.js';
 import { preapprovalHash } from '../preapproval-invocations.js';
@@ -182,7 +182,7 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
       }).immediate();
     },
     async list(raw: unknown, principal: MailDraftPrincipal): Promise<{ drafts: MailDraftSummary[]; next_cursor: string | null }> {
-      const { cursor, limit, query, sender_mail_instance } = parseMailDraftList(raw); authorize(principal);
+      const { cursor, limit, query, sender_mail_instance, in_reply_to } = parseMailDraftList(raw); authorize(principal);
       const fold = (text: string): string => text.normalize('NFKC').toLowerCase();
       const term = fold(query);
       // Subjects and recipients stay encrypted. Bound each scan and advance
@@ -198,6 +198,7 @@ export const createMailDraftStore = (db: Database.Database, codec: PreapprovalCo
         examined++;
         const to = content.to, cc = content.cc as string[] | undefined, bcc = content.bcc as string[] | undefined;
         if (sender_mail_instance && content.sender_mail_instance !== sender_mail_instance) continue;
+        if (in_reply_to && normalizeMailReplyMessageId(content.in_reply_to) !== in_reply_to) continue;
         if (term && ![content.subject, ...to, ...(cc ?? []), ...(bcc ?? [])].some(text => fold(text).includes(term))) continue;
         drafts.push({ ...draft, subject: content.subject, sender_mail_instance: content.sender_mail_instance,
           to, ...(cc ? { cc } : {}), ...(bcc ? { bcc } : {}) });

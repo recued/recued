@@ -177,6 +177,9 @@ export interface CreateGmailProviderOptions {
    *  for real timers. Receives the tick callback; returns a stop
    *  function. Production uses `setInterval`. */
   scheduler?: ProviderPollScheduler;
+  /** Test hook — how a read waits after a quota refusal. Production waits on a timer that a stop ends at once
+   *  (`waitUnlessStopped`). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
@@ -601,6 +604,31 @@ const base64UrlEncode = (s: string): string =>
 // Provider
 // ────────────────────────────────────────────────────────────────
 
+/** A scan as the recovery runs it: `afterPage` runs between pages (A, the catch-up). */
+type GmailScanOptions = InitialScanOptions & { readonly afterPage?: () => Promise<void> };
+type GmailHistoryEntry = NonNullable<GmailHistoryResponse['history']>[number];
+
+/** 2026-11-28 — a quota refusal: a 429, or a 403 that names a rate or quota limit. Recued's Google project caps each
+ *  user's units per minute (Gmail answers 403 "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per
+ *  minute per user'"), and a refused sync read used to fail its poll or scan outright: a long recovery or first sync
+ *  that met the cap failed, and the next poll began it again from scratch. Positive, so a 403 that will not clear (a
+ *  missing permission) still fails at once. */
+export const isGmailQuotaRefusal = (status: number, body: string): boolean =>
+  status === 429 || (status === 403 && /ratelimitexceeded|rate_limit_exceeded|quotaexceeded|quota exceeded/iu.test(body));
+/** How long a read waits after its nth quota refusal (n from 0): doubling from 2 s up to a minute, the cap's window,
+ *  plus up to 1 s of jitter so readers sharing the cap do not retry in step. */
+export const gmailQuotaWaitMs = (n: number, jitter: number = Math.random()): number =>
+  Math.min(60_000, 2_000 * 2 ** n) + Math.floor(jitter * 1_000);
+/** A read stops waiting once it has waited this long in all, and fails as it did before. */
+export const GMAIL_QUOTA_WAIT_BUDGET_MS = 5 * 60_000;
+/** Wait `ms`, or end at once with `CollectionStoppedError` when `signal` stops: a stop gives each drain step 5 s. */
+export const waitUnlessStopped = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(new CollectionStoppedError()); return; }
+  const onAbort = (): void => { clearTimeout(timer); reject(new CollectionStoppedError()); };
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+  signal?.addEventListener('abort', onAbort, { once: true });
+});
+
 export const createGmailProvider = (
   opts: CreateGmailProviderOptions,
 ): MailProvider => {
@@ -641,11 +669,11 @@ export const createGmailProvider = (
    *  `getWithRetry` shape returns `null` and the callers early-return, so
    *  without this a 403 on the history endpoint looks exactly like a clean
    *  no-op tick. */
-  const noteReadFailure = (status: number, msg: string, body: unknown): void => {
+  const noteReadFailure = (status: number, msg: string, body: unknown, kind?: MailSyncFailureKind): void => {
     // The BODY is threaded in, not just the status: a 403 is quota far more often
     // than it is a scope problem, and only the body's `reason` tells them apart.
     outcomes.noteFailure(
-      classifyMailApiStatus(status, typeof body === 'string' ? body : undefined),
+      kind ?? classifyMailApiStatus(status, typeof body === 'string' ? body : undefined),
     );
     markError(msg, body);
   };
@@ -692,26 +720,42 @@ export const createGmailProvider = (
       signal?: AbortSignal;
     } = {},
   ): Promise<T | null> => {
-    throwIfStopped(signal);
-    const first = await gmailGet<T>(url, { accessToken: await ensureToken(false), fetcher, signal });
-    if (first.ok) return first.data;
-    if (first.status === 401 && !opts.managedFetcher) {
+    let refusals = 0;
+    let waited = 0;
+    for (;;) {
       throwIfStopped(signal);
-      const second = await gmailGet<T>(url, {
-        accessToken: await ensureToken(true),
-        fetcher,
-        signal,
-      });
-      if (second.ok) return second.data;
-      if (second.status === 404 && treat404AsAbsent) return null;
-      onFailureStatus?.(second.status);
-      noteReadFailure(second.status, `gmail ${url} → ${second.status}`, second.text);
+      let res = await gmailGet<T>(url, { accessToken: await ensureToken(false), fetcher, signal });
+      if (!res.ok && res.status === 401 && !opts.managedFetcher) {
+        throwIfStopped(signal);
+        res = await gmailGet<T>(url, {
+          accessToken: await ensureToken(true),
+          fetcher,
+          signal,
+        });
+      }
+      if (res.ok) return res.data;
+      if (res.status === 404 && treat404AsAbsent) return null;
+      const quota = isGmailQuotaRefusal(res.status, res.text);
+      // 2026-11-28 — a quota refusal is waited out and the same read tried again, within a budget; the read that
+      // succeeds after it counts no failure. Past the budget it fails as before, as a transient failure (a quota
+      // refusal is never a credential problem, whatever words its body carries).
+      if (quota) {
+        const wait = gmailQuotaWaitMs(refusals);
+        if (waited + wait <= GMAIL_QUOTA_WAIT_BUDGET_MS) {
+          opts.log?.('warn', 'gmail quota refused a read; waiting before trying it again', {
+            status: res.status, wait_ms: wait, waited_ms: waited,
+          });
+          await (opts.sleep ?? waitUnlessStopped)(wait, signal);
+          throwIfStopped(signal);
+          refusals++;
+          waited += wait;
+          continue;
+        }
+      }
+      onFailureStatus?.(res.status);
+      noteReadFailure(res.status, `gmail ${url} → ${res.status}`, res.text, quota ? 'transient' : undefined);
       return null;
     }
-    if (first.status === 404 && treat404AsAbsent) return null;
-    onFailureStatus?.(first.status);
-    noteReadFailure(first.status, `gmail ${url} → ${first.status}`, first.text);
-    return null;
   };
 
   /** Reconciliation cannot collapse transport/auth failures into an empty
@@ -911,7 +955,7 @@ export const createGmailProvider = (
    *  returns normally only once every page was read, and both callers treat a
    *  normal return as complete — the collection marks the backfill done, and
    *  the history recovery below overwrites the old watermark. */
-  const runInitialScan = async (scanOpts: InitialScanOptions, signal: AbortSignal): Promise<void> => {
+  const runInitialScan = async (scanOpts: GmailScanOptions, signal: AbortSignal): Promise<void> => {
     // Capture historyId before listing — ensures we don't miss
     // deliveries that arrive between list + sync start. Gmail ordering
     // guarantees `history?startHistoryId=profile.historyId` returns
@@ -970,6 +1014,11 @@ export const createGmailProvider = (
         }
       }
       if (aborted) break;
+      // A — between pages, what a recovery's caller has to catch up on (the mail that arrived since it began).
+      if (scanOpts.afterPage) {
+        throwIfStopped(signal);
+        await scanOpts.afterPage();
+      }
       pageToken = readProviderStringContinuation(
         list.nextPageToken,
         'gmail initial scan',
@@ -978,6 +1027,78 @@ export const createGmailProvider = (
     if (!aborted && failures.length > 0) {
       throw new AggregateError(failures, 'gmail initial scan was incomplete');
     }
+  };
+
+  /** One history entry, delivered as the poll delivers it: false when any of its deliveries failed. Shared by the
+   *  poll and a recovery's catch-up, so both follow one set of rules. */
+  const deliverHistoryEntry = async (
+    entry: GmailHistoryEntry,
+    cb: ProviderSyncCallback,
+    signal: AbortSignal,
+  ): Promise<boolean> => {
+    let delivered = true;
+    for (const add of entry.messagesAdded ?? []) {
+      throwIfStopped(signal);
+      if (!(await fetchAndEmit(add.message.id, 'created', cb, signal))) delivered = false;
+    }
+    for (const del of entry.messagesDeleted ?? []) {
+      throwIfStopped(signal);
+      if (!(await fetchAndEmit(del.message.id, 'deleted', cb, signal))) delivered = false;
+    }
+    for (const la of entry.labelsAdded ?? []) {
+      throwIfStopped(signal);
+      if (la.labelIds.includes(DELETED_LABEL)) {
+        if (!(await fetchAndEmit(la.message.id, 'deleted', cb, signal))) delivered = false;
+      } else {
+        if (!(await fetchAndEmit(la.message.id, 'updated', cb, signal))) delivered = false;
+      }
+    }
+    for (const lr of entry.labelsRemoved ?? []) {
+      throwIfStopped(signal);
+      if (!(await fetchAndEmit(lr.message.id, 'updated', cb, signal))) delivered = false;
+    }
+    return delivered;
+  };
+
+  /** A (2026-11-28) — during a recovery's re-read, the mail that arrived since it began: Gmail's history from `from`,
+   *  delivered as the poll delivers it, without writing the watermark. Answers where the next catch-up starts: past
+   *  everything delivered, or `from` again when a delivery failed or the read did; `refused` when Gmail rejects `from`
+   *  too, so the re-read stops trying. */
+  const catchUpHistory = async (
+    from: string,
+    cb: ProviderSyncCallback,
+    signal: AbortSignal,
+  ): Promise<{ next: string; refused: boolean }> => {
+    let pageToken: string | undefined;
+    let latestId = from;
+    let delivered = true;
+    let refused = false;
+    const pagination = new ProviderPaginationGuard('gmail history catch-up', {
+      trustedBaseUrl: GMAIL_API_BASE,
+    });
+    do {
+      const url = new URL(`${GMAIL_API_BASE}/history`);
+      url.searchParams.set('startHistoryId', from);
+      url.searchParams.append('historyTypes', 'messageAdded');
+      url.searchParams.append('historyTypes', 'messageDeleted');
+      url.searchParams.append('historyTypes', 'labelAdded');
+      url.searchParams.append('historyTypes', 'labelRemoved');
+      if (pageToken) url.searchParams.set('pageToken', pageToken);
+      const page = await getWithRetry<GmailHistoryResponse>(pagination.claim(url.toString()), {
+        treat404AsAbsent: false,
+        onFailureStatus: (status) => { if (status === 404) refused = true; },
+        signal,
+      });
+      if (!page) return { next: from, refused };
+      for (const entry of page.history ?? []) {
+        throwIfStopped(signal);
+        if (!(await deliverHistoryEntry(entry, cb, signal))) delivered = false;
+        if (entry.id && Number(entry.id) > Number(latestId)) latestId = entry.id;
+      }
+      pageToken = readProviderStringContinuation(page.nextPageToken, 'gmail history catch-up');
+      if (page.historyId && Number(page.historyId) > Number(latestId)) latestId = page.historyId;
+    } while (pageToken);
+    return { next: delivered ? latestId : from, refused: false };
   };
 
   // ── incremental poll ────────────────────────────────────────
@@ -1042,9 +1163,17 @@ export const createGmailProvider = (
             ) {
               throw new Error('gmail recovery could not establish a replacement watermark');
             }
+            // A (2026-11-28) — the re-read runs inside this poll, so nothing new was filed until it ended: 392
+            // messages took 303 s, and the default window is 400 days. Between its pages, the mail that arrived since
+            // the boundary is caught up on; the aged-out cursor is still replaced only once the re-read is done.
+            let catchUpFrom = profile.historyId;
+            let catchingUp = true;
+            const recoveryStarted = nowOf();
+            let reread = 0;
             await runInitialScan({
               backfill_days: opts.config().backfill_days,
               onMessage: async (message) => {
+                reread++;
                 await cb({
                   kind: 'updated',
                   source_id: message.source_id,
@@ -1053,11 +1182,19 @@ export const createGmailProvider = (
                 });
                 return true;
               },
+              afterPage: async () => {
+                if (!catchingUp) return;
+                const caught = await catchUpHistory(catchUpFrom, cb, signal);
+                catchUpFrom = caught.next;
+                if (caught.refused) catchingUp = false;
+              },
             }, signal);
             // The replay read every page (a stopped one throws), so its
-            // boundary may replace the aged-out cursor.
+            // boundary, or as far past it as the catch-ups delivered, may
+            // replace the aged-out cursor.
             throwIfStopped(signal);
-            await writeHistoryWatermark(profile.historyId);
+            await writeHistoryWatermark(catchUpFrom);
+            opts.log?.('info', 'gmail history recovery done', { messages: reread, elapsed_ms: nowOf() - recoveryStarted });
           } catch (err) {
             // A stop leaves the aged-out cursor for the next poll to recover.
             if (signal.aborted) throw err;
@@ -1073,26 +1210,7 @@ export const createGmailProvider = (
       }
       for (const entry of page.history ?? []) {
         throwIfStopped(signal);
-        for (const add of entry.messagesAdded ?? []) {
-          throwIfStopped(signal);
-          if (!(await fetchAndEmit(add.message.id, 'created', cb, signal))) deliveryFailed = true;
-        }
-        for (const del of entry.messagesDeleted ?? []) {
-          throwIfStopped(signal);
-          if (!(await fetchAndEmit(del.message.id, 'deleted', cb, signal))) deliveryFailed = true;
-        }
-        for (const la of entry.labelsAdded ?? []) {
-          throwIfStopped(signal);
-          if (la.labelIds.includes(DELETED_LABEL)) {
-            if (!(await fetchAndEmit(la.message.id, 'deleted', cb, signal))) deliveryFailed = true;
-          } else {
-            if (!(await fetchAndEmit(la.message.id, 'updated', cb, signal))) deliveryFailed = true;
-          }
-        }
-        for (const lr of entry.labelsRemoved ?? []) {
-          throwIfStopped(signal);
-          if (!(await fetchAndEmit(lr.message.id, 'updated', cb, signal))) deliveryFailed = true;
-        }
+        if (!(await deliverHistoryEntry(entry, cb, signal))) deliveryFailed = true;
         if (entry.id && Number(entry.id) > Number(latestId)) latestId = entry.id;
       }
       pageToken = readProviderStringContinuation(
@@ -1144,18 +1262,44 @@ export const createGmailProvider = (
    *  rather than accumulating. A failed update falls back to creating a new
    *  draft with `replaced: false` + a warning: the owner keeps the edit and is
    *  told there are now two copies. */
+  /** D-408 — the thread, in this mailbox, of the email a reply answers: one `rfc822msgid:` search, as D-318's
+   *  `lookupSentReplies` finds a request's. `undefined` when the mailbox holds no such email: the reply then starts a
+   *  thread of its own, as an Outlook reply to an email its mailbox does not hold does. A refused search is
+   *  `refused`'s to answer, so no copy is filed outside its thread because a search failed. */
+  const replyThreadOf = async (
+    inReplyTo: string, refused: (status: number, text: string) => never,
+  ): Promise<string | undefined> => {
+    const id = normalizeRfcMessageId(inReplyTo);
+    if (id === undefined || id === '') return undefined;
+    const url = new URL(`${GMAIL_API_BASE}/messages`);
+    url.searchParams.set('q', `rfc822msgid:${id}`);
+    url.searchParams.set('maxResults', '1');
+    let page = await gmailGet<GmailMessageList>(url.toString(), { accessToken: await ensureToken(false), fetcher });
+    if (!page.ok && page.status === 401 && !opts.managedFetcher) {
+      page = await gmailGet<GmailMessageList>(url.toString(), { accessToken: await ensureToken(true), fetcher });
+    }
+    if (!page.ok) return refused(page.status, page.text);
+    const threadId = page.data.messages?.[0]?.threadId;
+    return typeof threadId === 'string' && threadId.length > 0 ? threadId : undefined;
+  };
+
   const saveDraftImpl = async (
     msg: OutgoingMessage,
     prior?: { source_id: string },
   ): Promise<SavedDraftMeta> => {
     const savedAt = nowOf();
     const raw = base64UrlEncode(buildGmailRfc5322(msg, savedAt));
+    // D-408 — Gmail files a message into a thread only when the request names it (`threadId`): the headers and the
+    // subject thread it for the recipient, not in the owner's own Gmail ("Managing threads": the requested threadId
+    // must be specified on the Message or Draft.Message). D-318 names it for email chat's sends; a reply's draft named
+    // none, so it sat in the owner's Drafts as a conversation of its own. Found before the first write, below.
+    let threadId: string | undefined = msg.thread_id;
 
     const call = async (url: string, method: 'POST' | 'PUT'): Promise<Response> => {
       const attempt = async (token: string | undefined) => fetcher(url, {
         method,
         headers: { ...oauthAuthorizationHeaders(token), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: { raw } }),
+        body: JSON.stringify({ message: { raw, ...(threadId ? { threadId } : {}) } }),
       });
       let res = await attempt(await ensureToken(false));
       if (res.status === 401 && !opts.managedFetcher) res = await attempt(await ensureToken(true));
@@ -1185,6 +1329,9 @@ export const createGmailProvider = (
       }
       return data.id;
     };
+
+    // An update keeps the draft in its thread too: `drafts.update` replaces the draft's message.
+    if (threadId === undefined && msg.in_reply_to) threadId = await replyThreadOf(msg.in_reply_to, throwDraftError);
 
     if (prior) {
       const res = await call(
@@ -1264,7 +1411,38 @@ export const createGmailProvider = (
   const sendImpl = async (msg: OutgoingMessage): Promise<SentMessageMeta> => {
     const sentAt = nowOf();
     const rfc822 = buildGmailRfc5322(msg, sentAt);
-    const request = sendRequest(msg, rfc822);
+    /** The search for the email a reply answers was refused: nothing was sent. */
+    const refusedBeforeSend = (status: number, text: string): never => {
+      const detail = { kind: 'gmail' as const, slug: opts.slug, status, not_sent: true };
+      const throttled = status === 429 || (status === 403 && classifyMailApiStatus(status, text) === 'transient');
+      if (!throttled && (status === 401 || status === 403)) {
+        markError(`gmail send auth ${status}`, text);
+        throw new IngredientError('MAIL_SEND_AUTH_FAILED',
+          `Gmail refused the search for the email this replies to (${status}), so nothing was sent: ${text.slice(0, 200)}`, detail);
+      }
+      markError(`gmail send search ${status}`, text);
+      throw new IngredientError('MAIL_SEND_NETWORK_FAILED',
+        `Gmail could not search for the email this replies to (${status}), so nothing was sent: ${text.slice(0, 200)}`, detail);
+    };
+    // D-408 — a reply joins the email's thread in the owner's Gmail, as its draft does (`replyThreadOf`): Gmail files a
+    // message into a thread only when the request names it. Email chat names its own (D-318 step 5); every other reply
+    // named none, so a reply sent from Recued started a conversation of its own in the owner's Gmail. Found before
+    // anything is sent: a refused or failed search sends nothing and says so (`not_sent`), never "it may have gone".
+    // Email chat's retry without a thread Gmail refused is looked up here like any reply: it joins the thread the
+    // mailbox still holds, or, the email gone with its thread, starts its own.
+    let threadId = msg.thread_id;
+    if (threadId === undefined && msg.in_reply_to) {
+      try {
+        threadId = await replyThreadOf(msg.in_reply_to, refusedBeforeSend);
+      } catch (err) {
+        if (err instanceof IngredientError) throw err;
+        markError('gmail send search failed', err);
+        throw new IngredientError('MAIL_SEND_NETWORK_FAILED',
+          `Gmail could not search for the email this replies to, so nothing was sent: ${err instanceof Error ? err.message.slice(0, 200) : 'the request failed'}`,
+          { kind: 'gmail', slug: opts.slug, not_sent: true });
+      }
+    }
+    const request = sendRequest(threadId === undefined ? msg : { ...msg, thread_id: threadId }, rfc822);
 
     const post = async (token: string | undefined) => fetcher(request.url, {
       method: 'POST',

@@ -34,6 +34,7 @@ import {
   evaluateScopeRestrictions,
   executionSourceHasContract,
   resolveTrustCeiling,
+  stepTrustCeiling,
 } from '@recued/contracts';
 import type {
   AdmissionDecision,
@@ -112,6 +113,14 @@ export const evaluatePreflightAdmission = (args: {
   readonly granted_recipe_steps?: boolean;
   readonly scope_path?: string | null;
   readonly owner_override?: OwnerOverridePolicy;
+  /** D-409 — this dispatch is a write an AI step decided, in a run the owner started by hand
+   *  (`aiDecidedWriteSteps`): it takes the AI's ceiling (`AI_DECIDED_WRITE_CEILING`), never one above the
+   *  caller's own. Host-set from the run's step id; absent everywhere else. */
+  readonly ai_decided?: boolean;
+  /** D-409 ruling 8 — this dispatch is a write only the owner sees, whose record no AI step picked, in the owner's
+   *  automation (`ownerOnlyWriteSteps`): it takes `OWNER_ONLY_WRITE_CEILING`. Honored only for the owner's
+   *  automation (`ownerAutomation`, checked here too); any other caller keeps its own ceiling. */
+  readonly owner_only?: boolean;
 }): AdmissionDecision => {
   if (executionSourceHasContract(args.source) && !args.contract_snapshot) {
     throw new Error(
@@ -158,7 +167,7 @@ export const evaluatePreflightAdmission = (args: {
     risk_tier: args.tool.risk_tier,
     // D-209 #1 — the snapshot rides along so a door's AUTHORED ceiling (its
     // `max_risk_without_approval`) governs, not the flat contracted default.
-    ceiling: resolveTrustCeiling(args.source, args.contract_snapshot),
+    ceiling: stepTrustCeiling(args.source, resolveTrustCeiling(args.source, args.contract_snapshot), args),
     source: args.source,
     ...(args.owner_override !== undefined
       ? { owner_override: args.owner_override }

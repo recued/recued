@@ -19,7 +19,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { BridgeCommand, BridgeIngredientRef, BridgeResult } from '@recued/contracts';
+import { BRIDGE_INSPECT_OUTPUT_KEYS, type BridgeCommand, type BridgeIngredientRef, type BridgeResult } from '@recued/contracts';
 import { createReviewedBrowserFixture } from './d-261-browser-fixture.js';
 
 /** A Bridge answer as a check that page content is absent reads it: without the command id and the time
@@ -31,8 +31,8 @@ const pageContentOf = (result: BridgeResult): string =>
 const FIELDS = `<!doctype html><html><body>
 <input id="name" value="Ada">
 <textarea id="notes">initial text</textarea>
-<select id="stage"><option value="">Choose</option><option value="appt">Appointment scheduled</option>
-  <option value="won" selected>Closed won</option></select>
+<select id="stage"><option value="">Choose</option><option value="appt" label="Appointment scheduled">Appointment record</option>
+  <option value="won" label="Closed won" selected>Completion record</option></select>
 <select id="tags" multiple><option value="a">Alpha</option><option value="b" selected>Beta</option>
   <option value="c">Gamma</option></select>
 <select id="refusing-select"><option value="old" selected>Old</option><option value="new">New</option></select>
@@ -143,6 +143,27 @@ const TRACKED = `<!doctype html><html><head><title>Tracked</title></head><body>
   locked.addEventListener('input', () => { locked.value = 'fixed'; });
 </script></body></html>`;
 
+const SUBMITTERS = `<!doctype html><html><body>
+<form id="permit">
+  <input name="number" required>
+  <button id="publish" type="submit">Publish</button>
+</form>
+<button id="draft" type="submit" form="permit" formnovalidate>Save draft</button>
+<form id="quick">
+  <input name="number" required>
+  <input name="note" id="note">
+  <input id="quick-draft" type="submit" value="Save draft" formnovalidate>
+</form>
+<script>
+window.submissions = [];
+window.invalidFields = [];
+document.addEventListener('invalid', event => window.invalidFields.push(event.target.name), true);
+document.addEventListener('submit', event => {
+  event.preventDefault();
+  window.submissions.push([event.submitter.id, Object.fromEntries(new FormData(event.target, event.submitter))]);
+});
+</script></body></html>`;
+
 const OWNER = '<!doctype html><html data-recued-owner-surface><body><input id="draft" value="pending review"></body></html>';
 
 const PATHS = ['ordinary', 'reviewed'] as const;
@@ -160,7 +181,8 @@ describe('Bridge field read and write in real Chrome', () => {
   beforeAll(async () => {
     server = createServer((request, response) => {
       response.writeHead(200, { 'content-type': 'text/html' });
-      response.end(request.url === '/owner' ? OWNER : request.url === '/clicks' ? CLICKS : request.url === '/tracked' ? TRACKED : FIELDS);
+      const pages: Record<string, string> = { '/owner': OWNER, '/clicks': CLICKS, '/tracked': TRACKED, '/submitters': SUBMITTERS };
+      response.end(pages[request.url ?? ''] ?? FIELDS);
     });
     await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve));
     const address = server.address();
@@ -187,15 +209,18 @@ describe('Bridge field read and write in real Chrome', () => {
       ? (await fixture.documents()).find(document => document.url === base + at)
       : undefined;
     if (path === 'reviewed' && !reviewed) throw new Error(`the bridge did not inventory ${at}`);
-    const send = async (action: 'read_dom' | 'fill' | 'click', args: Record<string, unknown>) => {
+    const send = async (action: 'read_dom' | 'fill' | 'click' | 'inspect' | 'submit', args: Record<string, unknown>) => {
+      const keys = { read_dom: ['text'], fill: ['filled'], click: ['clicked'], inspect: BRIDGE_INSPECT_OUTPUT_KEYS,
+        submit: ['submitted', 'filled'] };
       const command: BridgeCommand = { command_id: randomUUID(), recipe_run_id: 'page-fields', step_id: 'field',
         ingredient, action, target_domain_pattern: target, args,
-        expects_output_keys: [action === 'fill' ? 'filled' : action === 'click' ? 'clicked' : 'text'], timeout_ms: 30_000,
+        expects_output_keys: [...keys[action]], timeout_ms: 30_000,
         idempotency_key: randomUUID(), ...(reviewed ? { reviewed_document: reviewed } : {}) };
       return (path === 'reviewed' ? await fixture.command(command) : await fixture.ordinaryCommand(command)).result;
     };
     return {
       page: fixture.page,
+      send,
       read: (selector: string) => send('read_dom', { selector }),
       fill: (selector: string, value: string) => send('fill', { selector, value }),
       click: (selector: string) => send('click', { selector }),
@@ -235,6 +260,8 @@ describe('Bridge field read and write in real Chrome', () => {
     expect(await page.locator('#stage').inputValue()).toBe('appt');
     expect(await fill('#stage', 'Closed won')).toMatchObject({ status: 'ok' });
     expect(await page.locator('#stage').inputValue()).toBe('won');
+    expect(await fill('#stage', 'Appointment record')).toMatchObject({ status: 'ok' });
+    expect(await page.locator('#stage').inputValue()).toBe('appt');
     expect(await fill('#tags', 'Alpha\nGamma')).toMatchObject({ status: 'ok' });
     expect(await page.locator('#tags option:checked').evaluateAll(options =>
       options.map(option => (option as HTMLOptionElement).value))).toEqual(['a', 'c']);
@@ -242,7 +269,29 @@ describe('Bridge field read and write in real Chrome', () => {
     expect(await page.locator('#vip').isChecked()).toBe(true);
     expect(await fill('#amount', '12.5')).toMatchObject({ status: 'ok' });
     expect(await page.locator('#amount').inputValue()).toBe('12.5');
-    expect(await heard()).toEqual(['name', 'stage', 'stage', 'tags', 'vip']);
+    expect(await heard()).toEqual(['name', 'stage', 'stage', 'stage', 'tags', 'vip']);
+  }, 60_000);
+
+  it('ordinary: an explicit draft submitter and a default draft submitter can skip validation', async () => {
+    const { page, send } = await open('ordinary', '/submitters');
+    await browser!.discovered(base + '/submitters');
+    const inspected = await send('inspect', {});
+    expect(inspected.status, JSON.stringify(inspected.error)).toBe('ok');
+    const submit = (selector: string, value?: string) => send('submit', {
+      page: inspected.outputs!.page, selector, ...(value !== undefined ? { value } : {}),
+    });
+    const publish = await submit('#publish');
+    expect(publish.status).toBe('error');
+    expect(publish.error?.message).toContain('The form was not sent: number:');
+    expect(await submit('#draft')).toMatchObject({ status: 'ok', outputs: { submitted: true } });
+    const typedDraft = await submit('#note', 'Hold for dispatch');
+    expect(typedDraft, JSON.stringify(typedDraft.error)).toMatchObject({ status: 'ok', outputs: { filled: true, submitted: true } });
+    const state = await page.evaluate(() => {
+      const fixture = window as unknown as { submissions: unknown[]; invalidFields: string[] };
+      return { submissions: fixture.submissions, invalid: fixture.invalidFields };
+    });
+    expect(state).toEqual({ submissions: [['draft', { number: '' }], ['quick-draft', { number: '', note: 'Hold for dispatch' }]],
+      invalid: ['number'] });
   }, 60_000);
 
   it.each(PATHS)('%s: a value the field does not end up holding is reported, not filled', async path => {
@@ -258,6 +307,71 @@ describe('Bridge field read and write in real Chrome', () => {
     expect(await fill('#upload', 'C:\\report.pdf')).toMatchObject(notApplied('A file field cannot be typed into.'));
     expect(await fill('#label', 'new')).toMatchObject(notApplied('The element is not a field or an editor.'));
     expect(await page.locator('#label').innerText()).toBe('Hello world');
+  }, 60_000);
+
+  it.each(PATHS)('%s: a read-only number stays intact and an editable number ignores maxlength', async path => {
+    const { fill, page } = await open(path);
+    const amount = page.locator('#amount');
+    const edits = await amount.evaluateHandle(field => {
+      const input = field as HTMLInputElement;
+      input.value = '24';
+      input.readOnly = true;
+      input.maxLength = 1;
+      const values: string[] = [];
+      input.addEventListener('input', () => values.push(input.value));
+      return values;
+    });
+    expect(await fill('#amount', '38')).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await amount.inputValue()).toBe('24');
+    expect(await edits.jsonValue()).toEqual([]);
+
+    await amount.evaluate(field => { (field as HTMLInputElement).readOnly = false; });
+    expect(await fill('#amount', '38')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect(await amount.inputValue()).toBe('38');
+    expect(await edits.jsonValue()).toEqual(['38']);
+  }, 60_000);
+
+  it.each(PATHS)('%s: bounded text edits keep whole surrogate pairs and normalize textarea line endings', async path => {
+    const { fill, page } = await open(path);
+    const name = page.locator('#name');
+    const events = await name.evaluateHandle(field => {
+      (field as HTMLInputElement).maxLength = 3;
+      const data: Array<string | null> = [];
+      field.addEventListener('beforeinput', event => data.push((event as InputEvent).data));
+      field.addEventListener('input', event => data.push((event as InputEvent).data));
+      return data;
+    });
+    expect(await fill('#name', 'AB😀C')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect(await name.inputValue()).toBe('AB');
+    expect(await events.jsonValue()).toEqual(['AB😀C', 'AB']);
+
+    const notes = page.locator('#notes');
+    await notes.evaluate(field => { (field as HTMLTextAreaElement).maxLength = 3; });
+    expect(await fill('#notes', 'A\r\nB!')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect(await notes.inputValue()).toBe('A\nB');
+  }, 60_000);
+
+  it.each(PATHS)('%s: an email field can veto a replacement even without selection offsets', async path => {
+    const { fill, page } = await open(path);
+    const email = page.locator('#name');
+    const events = await email.evaluateHandle((field: HTMLInputElement) => {
+      field.type = 'email';
+      field.value = 'dispatch@yard.example';
+      const edits: string[] = [];
+      field.addEventListener('beforeinput', event => {
+        edits.push('beforeinput:' + event.data);
+        if (!event.data?.endsWith('@yard.example')) event.preventDefault();
+      });
+      field.addEventListener('input', () => edits.push('input:' + field.value));
+      return edits;
+    });
+    expect(await fill('#name', 'intake@external.example')).toMatchObject({ status: 'error', error: { code: 'value_not_applied' } });
+    expect(await email.inputValue()).toBe('dispatch@yard.example');
+    expect(await fill('#name', 'intake@yard.example')).toMatchObject({ status: 'ok', outputs: { filled: true } });
+    expect(await email.inputValue()).toBe('intake@yard.example');
+    expect(await events.jsonValue()).toEqual([
+      'beforeinput:intake@external.example', 'beforeinput:intake@yard.example', 'input:intake@yard.example',
+    ]);
   }, 60_000);
 
   it.each(PATHS)('%s: checked writes are idempotent, select radio groups, and detect asynchronous refusal', async path => {

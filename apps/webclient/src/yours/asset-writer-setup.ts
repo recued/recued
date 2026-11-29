@@ -164,7 +164,7 @@ export const mountAssetWriterSetup = (host: HTMLElement, asset: Asset, callers: 
     const status = node('p', host, error || notice || (working ? 'Loading source setup…' : ''));
     status.setAttribute('role', error ? 'alert' : 'status');
     status.hidden = !status.textContent;
-    const top = node('div', host); top.className = 'yours-actions';
+    const top = node('div', host); top.className = 'yours-actions yours-writer-toolbar';
     action(top, 'Refresh status', () => { void refresh(); }, 'refresh');
     action(top, 'Close', options.close, 'close');
     if (!data) return;
@@ -186,46 +186,54 @@ export const mountAssetWriterSetup = (host: HTMLElement, asset: Asset, callers: 
       const panel = node('section', host); panel.className = 'yours-writer-review'; panel.dataset.writerReview = ''; panel.tabIndex = -1;
       node('h3', panel, 'What you’re approving');
       const details = node('dl', panel); details.className = 'yours-review-facts';
-      for (const [name, value] of [['Asset', review.asset_name], ['Connection', review.selection.connection.label], ['Device', review.source.name],
-        ['Current source sample', review.source.sample], ...([]),
-        ['Fields it may report', review.selection.fields.map(fieldName).join(', ')], ['Frequency', frequencyName(review.selection.interval_minutes)]]) {
-        const pair = node('div', details); node('dt', pair, name); node('dd', pair, value);
+      for (const [name, value, deviceDetail] of [
+        ['Asset', review.asset_name], ['Connection', review.selection.connection.label],
+        ['Device', review.source.name, true], ['Current source sample', review.source.sample, true],
+        ['Fields it may report', review.selection.fields.map(fieldName).join(', ')], ['Frequency', frequencyName(review.selection.interval_minutes)],
+      ] as const) {
+        const pair = node('div', details);
+        if (deviceDetail) pair.className = 'yours-writer-review-device';
+        node('dt', pair, name); node('dd', pair, value);
       }
-      node('p', panel, 'Approval saves this setup and runs its first check. The schedule starts after that check finishes successfully.');
-      node('p', panel, 'Your manual entries keep their priority; allow automatic updates on the field separately when you want to hand it over.');
-      const actions = node('div', panel); actions.className = 'yours-actions';
+      const decision = node('div', panel); decision.className = 'yours-writer-decision';
+      node('p', decision, 'Approval saves this setup and runs its first check. The schedule starts after that check finishes successfully.');
+      node('p', decision, 'Your manual entries keep their priority; allow automatic updates on the field separately when you want to hand it over.');
+      const actions = node('div', decision); actions.className = 'yours-actions';
       action(actions, 'Approve and start updates', () => { if (review && requestId) void mutate({ action: 'configure', review, request_id: requestId }); }, 'approve').className = 'yours-primary';
       action(actions, 'Back to source selection', () => { review = undefined; requestId = undefined; render(); }, 'back');
       showExisting(); return;
     }
     const form = node('form', host);
-    const select = (label: string, name: string, choices: Array<[string, string]>, value: string) => {
-      const wrapper = node('label', form, label); const control = node('select', wrapper); control.name = name; control.dataset.writerFocus = name;
+    const sourceFields = node('div', form); sourceFields.className = 'yours-writer-source';
+    const scheduleFields = node('div', form); scheduleFields.className = 'yours-writer-schedule';
+    const select = (parent: HTMLElement, label: string, name: string, choices: Array<[string, string]>, value: string) => {
+      const wrapper = node('label', parent, label); const control = node('select', wrapper); control.name = name; control.dataset.writerFocus = name;
       control.setAttribute('aria-label', label);
       for (const [key, text] of choices) { const option = node('option', control, text); option.value = key; }
       control.value = value; control.disabled = working; return control;
     };
-    const account = select(`${provider} connection`, 'connection', [['', 'Choose a connection'], ...data.connections.map(row => [row.name, row.label] as [string, string])], connectionName);
+    const account = select(sourceFields, `${provider} connection`, 'connection', [['', 'Choose a connection'], ...data.connections.map(row => [row.name, row.label] as [string, string])], connectionName);
     account.onchange = () => { connectionName = account.value; sourceId = ''; selectedFields.clear(); if (data) { delete data.sources; } changed(); void load(true); };
 
     const choices = data.sources ?? [];
-    const devices = select('Device or sensor', 'source', [['', 'Choose a device'], ...choices.map(row => [row.id, `${row.name} · ${row.id}`] as [string, string])], sourceId);
+    const devices = select(sourceFields, 'Device or sensor', 'source', [['', 'Choose a device'], ...choices.map(row => [row.id, `${row.name} · ${row.id}`] as [string, string])], sourceId);
     devices.disabled = working || !data.sources;
     devices.onchange = () => { sourceId = devices.value;
       selectedFields = new Set(options.field && allowedFields().includes(options.field) ? [options.field] : allowedFields()); changed();
       render(); };
-    if (data.sources && !data.sources.length) node('p', form, 'No compatible device health sources were found. Battery percentage, reported problems and supported device availability are offered here.');
+    if (data.sources && !data.sources.length) node('p', sourceFields, 'No compatible device health sources were found. Battery percentage, reported problems and supported device availability are offered here.');
 
-    if (data.sources_truncated) node('p', form, 'Showing the first 1,000 sources by name.');
-    if (source()) node('p', form, `Current source sample: ${source()!.sample}`);
+    if (data.sources_truncated) node('p', sourceFields, 'Showing the first 1,000 sources by name.');
+    const selectedSource = source();
+    if (selectedSource) node('p', sourceFields, `Current source sample: ${selectedSource.sample}`);
     {
-      const fields = node('fieldset', form); node('legend', fields, 'Fields this source may update');
+      const fields = node('fieldset', scheduleFields); node('legend', fields, 'Fields this source may update');
       for (const path of allowedFields()) { const label = node('label', fields); const checkbox = node('input', label); checkbox.type = 'checkbox'; checkbox.name = path;
         checkbox.setAttribute('aria-label', fieldName(path));
         checkbox.checked = selectedFields.has(path); checkbox.disabled = working; node('span', label, fieldName(path));
         checkbox.onchange = () => { if (checkbox.checked) selectedFields.add(path); else selectedFields.delete(path); changed(); render(); }; }
     }
-    const frequency = select('Check frequency', 'frequency', ([5, 15, 30, 60]).map(minutes => [String(minutes), frequencyName(minutes)]), String(interval));
+    const frequency = select(scheduleFields, 'Check frequency', 'frequency', ([5, 15, 30, 60]).map(minutes => [String(minutes), frequencyName(minutes)]), String(interval));
     frequency.onchange = () => { interval = Number(frequency.value); changed(); };
     const actions = node('div', form); actions.className = 'yours-actions';
     const button = node('button', actions, 'Review setup'); button.type = 'submit'; button.className = 'yours-primary'; button.disabled = working || !sourceId || !selectedFields.size;

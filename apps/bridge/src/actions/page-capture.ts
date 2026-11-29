@@ -179,6 +179,19 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     noteScroll();
     at.scrollTo({ top, behavior: 'instant' });
   };
+  const verticalPosition = (port: Element) => {
+    const target = port === root ? window : port;
+    const offset = () => port === root ? window.scrollY : port.scrollTop;
+    const style = styleOf(port);
+    const inlineVertical = style.writingMode !== 'horizontal-tb';
+    const inlineUp = (style.writingMode === 'sideways-lr') !== (style.direction === 'rtl');
+    const flex = style.display === 'flex' || style.display === 'inline-flex';
+    const reversed = flex && style.flexDirection === (inlineVertical ? 'row-reverse' : 'column-reverse');
+    // Screens start at the visual top. An upward scroll range ends at zero.
+    const fromBottom = (inlineVertical && inlineUp) !== reversed;
+    const top = offset() < 0 || fromBottom ? Math.min(0, port.clientHeight - port.scrollHeight) : 0;
+    return { position: () => offset() - top, move: (position: number) => to(target, top + position) };
+  };
   const answer = (area: PageArea, at: { screen: number; screens: number }): PageMeasureAnswer =>
     ({ outputs: { url: location.href, title, area, viewport, screen: at.screen, screens: at.screens, ...(scrolled ? { scrolled: true as const } : {}) } });
 
@@ -232,7 +245,6 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     const shown = port.clientHeight;
     const extent = binding?.extent ?? (horizontal || explicit ? 'panel'
       : box.height > shown + 1 ? 'section' : port === root ? 'anchor' : 'panel');
-    const position = () => port === root ? window.scrollY : port.scrollTop;
     if (elementScroll.phase === 'focus') {
       // Reveal the anchor within its own document, including inside clips
       // that are already within the browser viewport. Keyboard focus stays put.
@@ -266,6 +278,7 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     // Large elements keep their own screen range. A small anchor in the
     // document itself is revealed, and a small anchor inside a panel scopes it.
     if (extent === 'anchor' || shown <= 0) return answer(whole, { screen: 1, screens: 1 });
+    const { position, move } = verticalPosition(port);
     const limit = port === root && !rootScrolls() ? 0 : Math.max(0, port.scrollHeight - shown);
     const clamp = (offset: number) => Math.max(0, Math.min(limit, offset));
     let start = 0;
@@ -279,7 +292,7 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     const height = Math.max(0, end - start) + shown;
     const screens = count(height, shown);
     if (elementScroll.phase === 'move' && screen != null) {
-      to(port === root ? window : port, start + startOf(Math.min(screen, screens), height, shown));
+      move(start + startOf(Math.min(screen, screens), height, shown));
     }
     return answer(whole, { screen: which(Math.max(0, position() - start), height, shown), screens });
   }
@@ -301,6 +314,7 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
         }
       };
       let most = (viewport.width * viewport.height) / 3;
+      const inferSmallPanel = horizontal || (!picture && !pageScrolls);
       let visiblePanel: Element | null = null;
       let visiblePanels = 0;
       const roots: Array<Document | ShadowRoot> = [document];
@@ -312,7 +326,9 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
           const shown = box.getBoundingClientRect();
           const area = Math.max(0, Math.min(shown.right, viewport.width) - Math.max(shown.left, 0))
             * Math.max(0, Math.min(shown.bottom, viewport.height) - Math.max(shown.top, 0));
-          if (horizontal && area > 0) {
+          if (inferSmallPanel && area > 0 && (horizontal || (substantial(box)
+            && !box.matches('select, textarea') && !(box instanceof HTMLElement && box.isContentEditable)
+            && box.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })))) {
             visiblePanel = box;
             visiblePanels += 1;
           }
@@ -322,7 +338,7 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
           }
         }
       }
-      if (horizontal && scroller === null && visiblePanels === 1) scroller = visiblePanel;
+      if (scroller === null && visiblePanels === 1) scroller = visiblePanel;
       if (scroller === null && pageScrolls) scroller = root;
     }
     if (elementScroll?.phase === 'focus') {
@@ -335,11 +351,12 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
     const shown = page ? root.clientHeight : Math.min(scroller.clientHeight, viewport.height);
     const height = scroller.scrollHeight;
     const screens = count(height, shown);
-    if (screen == null) return answer(whole, { screen: which(page ? window.scrollY : scroller.scrollTop, height, shown), screens });
+    const { position, move } = verticalPosition(scroller);
+    if (screen == null) return answer(whole, { screen: which(position(), height, shown), screens });
     const n = Math.min(screen, screens);
     if (page) keep(window);
     else keepAround(scroller);
-    to(page ? window : scroller, startOf(n, height, shown));
+    move(startOf(n, height, shown));
     return answer(whole, { screen: n, screens });
   }
 
@@ -370,10 +387,12 @@ export const measurePageArea = (scope: PageInspectScope, expectedUrl?: string | 
   if (scrolls(element)) {
     // Slice S — an element that scrolls its content: its screens are its content's.
     const shown = element.clientHeight;
-    at = { screen: which(element.scrollTop, element.scrollHeight, shown), screens: count(element.scrollHeight, shown) };
+    const { position, move } = verticalPosition(element);
+    const height = element.scrollHeight;
+    at = { screen: which(position(), height, shown), screens: count(height, shown) };
     if (screen != null) {
       at = { screen: Math.min(screen, at.screens), screens: at.screens };
-      to(element, startOf(at.screen, element.scrollHeight, shown));
+      move(startOf(at.screen, height, shown));
     }
     if (box.top < 0 || box.left < 0 || box.bottom > own.innerHeight || box.right > own.innerWidth) {
       noteScroll();

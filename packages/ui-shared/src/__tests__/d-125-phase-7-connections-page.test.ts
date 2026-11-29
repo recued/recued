@@ -140,13 +140,28 @@ describe('D-125 P7.1 — dialog stages', () => {
     }
   });
 
-  it('subtype-picker for mcp lists three subtypes', () => {
+  it('offers HTTP and local subprocesses when adding an MCP connection', () => {
     const html = renderConnectionsPage(
       withDialog({ stage: 'subtype-picker', kind: 'mcp' }),
     );
-    for (const choice of CONNECTION_SUBTYPE_CHOICES.mcp) {
-      expect(html).toContain(`data-subtype="${choice.subtype}"`);
-    }
+    expect(html).toContain('data-subtype="sse"');
+    expect(html).toContain('data-subtype="stdio"');
+    expect(html).not.toContain('data-subtype="websocket"');
+  });
+
+  it('opens a saved WebSocket MCP connection with its endpoint ready to edit', () => {
+    const endpoint = 'wss://mcp.example.test/socket';
+    const patch = buildConnectionEditDialogPatch({
+      name: 'saved-mcp',
+      kind: 'mcp',
+      subtype: 'websocket',
+      display_name: 'Saved MCP',
+      endpoint,
+    });
+    const html = renderConnectionsPage(withDialog(patch));
+
+    expect(html).toContain('WebSocket URL');
+    expect(html).toContain(`value="${endpoint}"`);
   });
 
   it('renders an accessible stale-editor boundary and disables save until latest is reloaded', () => {

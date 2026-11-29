@@ -1,3 +1,5 @@
+import type { PageInteractionWorld } from './page-inspect.js';
+
 /** D-335 slice M (2026-11-04) — a ref whose element the page rebuilt, found again.
  *
  *  Many pages render a control anew when something changes: Wikipedia replaces its whole search
@@ -36,7 +38,13 @@ export const rebindPageRef = (ref: string, act?: boolean | null)
   type Print = Record<string, string>;
   type RefMap = { next: number; byRef: Map<string, Element>; byElement: WeakMap<Element, string>;
     seen?: WeakMap<Element, Print>; print?: (element: Element) => Print; labelledByName?: (element: Element) => string };
-  const refs = (globalThis as typeof globalThis & { recuedPageRefs?: RefMap }).recuedPageRefs;
+  const world = globalThis as typeof globalThis & PageInteractionWorld & { recuedPageRefs?: RefMap };
+  const button = world.recuedScrollButtons?.byRef.get(ref);
+  if (button) {
+    const current = world.recuedScrollButtons?.read(button.host);
+    return current?.direction === button.direction && current.label === button.label ? { kept: true } : { stale: true };
+  }
+  const refs = world.recuedPageRefs;
   const old = refs?.byRef.get(ref);
   if (refs === undefined || old === undefined) return { missing: true };
   const shown = (element: Element) => element.getAttribute('aria-hidden') !== 'true'

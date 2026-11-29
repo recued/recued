@@ -550,6 +550,8 @@ const bridgeServiceWorkerMain = async (): Promise<void> => {
             horizontal_scroll: true,
             generated_download_wait: true,
             double_click: true,
+            point_click: true,
+            modified_click: true,
             file_drop: true,
             text_paste: true,
             guarded_links: true,

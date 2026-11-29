@@ -2,6 +2,9 @@
  *  server, by kind, and the purge they run: *"manual for owner to take action"*.
  *
  *  - The database file, and the space free inside it that Recued fills before the file grows.
+ *  - The disk: what is free and the floor Recued keeps, below which new mail and calendar copies wait
+ *    for room (the owner's copies have no quota of their own). Near or at the floor, the kind that
+ *    grew most in 30 days is named (slice 6), since that is where room is most likely found.
  *  - One row per kind: items, size where the server knows it, oldest item, added in 30 days.
  *  - A kind that can be purged offers **Delete older than…**: choose 3 months, 6 months, a year or a
  *    date, by the date the kind is purged by (a row's last save, a run's start, a reading's time);
@@ -17,6 +20,7 @@ import {
   type AuditExportPage,
   type AuditExportRequest,
   type RecordsPackRef,
+  type StorageDiskInfo,
   type StorageKindHold,
   type StorageKindRow,
   type StorageKindsResponse,
@@ -24,6 +28,8 @@ import {
   type StoragePurgePreviewRequest,
   type StoragePurgeRunRequest,
   type StoragePurgeRunResult,
+  type StorageKeepFromRequest,
+  type StorageKeepFromResult,
 } from '@recued/contracts';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 
@@ -39,6 +45,8 @@ export interface MountStorageSpacePanelOptions {
   preview: (args: StoragePurgePreviewRequest) => Promise<StoragePurgePreview>;
   /** `storage.purge.run`. */
   run: (args: StoragePurgeRunRequest) => Promise<StoragePurgeRunResult>;
+  /** `storage.copies.keep_from`: "Fetch older again" on a mailbox or a calendar kept from a date. Absent ⇒ not offered. */
+  keepFrom?: (args: StorageKeepFromRequest) => Promise<StorageKeepFromResult>;
   /** `records.export` as CSV, for "Export all rows first" on a Records kind: it takes no date, so it
    *  saves the whole kind. Absent ⇒ no export offered. */
   exportRecords?: (args: { owner: RecordsPackRef; entity: string; format: 'csv' }) => Promise<{ csv: string }>;
@@ -57,15 +65,112 @@ export interface StorageSpacePanelMount {
   dispose(): void;
 }
 
+/** The disk line: plain while there is room, a warning near the floor and at it. An unmeasured disk
+ *  is never low or full (the server reads it as open), so only the plain line can lack a figure. */
+export const storageDiskWords = (room: StorageDiskInfo): string => {
+  const free = room.free_bytes === undefined ? undefined : formatPressureBytes(room.free_bytes);
+  const floor = formatPressureBytes(room.floor_bytes);
+  if (room.level === 'full') {
+    return `The disk is full for Recued: ${free ?? '—'} free, at the ${floor} it keeps free. `
+      + 'New mail and calendar copies are waiting for room. Nothing has been deleted.';
+  }
+  if (room.level === 'low') {
+    return `The disk is nearly full: ${free ?? '—'} free. Recued keeps ${floor} free; `
+      + 'at that point new mail and calendar copies wait for room.';
+  }
+  return `${free === undefined ? '' : `The disk has ${free} free. `}Mail and calendar copies take what the disk allows, keeping ${floor} free.`;
+};
+
+/** D-403 slice 6 — near the floor or at it, the kind that grew most in 30 days; otherwise nothing. */
+export const storageGrowingWords = (data: Pick<StorageKindsResponse, 'disk' | 'growing'>): string | undefined =>
+  data.disk && data.disk.level !== 'ok' && data.growing
+    ? `${data.growing.label} grew most in the last 30 days (+${formatPressureBytes(data.growing.added_bytes_30d)}).`
+    : undefined;
+
 const HOLD_WORDS: Record<StorageKindHold, string> = {
   yours: 'Yours, never deleted here',
   with_source: 'Goes when its source goes',
   resyncs: 'Would come back on the next sync',
+  only_copy: 'The only copy: delete each where it is shown',
+  from_folder: "Read from your folder: its next scan reads it again",
   not_yet: 'Not yet',
+  once: 'Kept so nothing happens twice',
+  visitor_record: 'Kept: each is a booking or the sealed record of what a visitor sent',
 };
 
 /** The date a kind is purged by, in the form's legend and the preview. */
-const BY_WORDS: Record<NonNullable<StorageKindRow['purge']>['by'], string> = { saved: 'saved', started: 'started', taken: 'taken' };
+const BY_WORDS: Record<NonNullable<StorageKindRow['purge']>['by'], string> = {
+  saved: 'saved', started: 'started', taken: 'taken', received: 'received', ended: 'ended', active: 'last active', visited: 'visited',
+};
+
+/** D-403 slice 4 — what a mailbox purge leaves alone, said beside its preview. */
+export const MAIL_COPIES_PURGE_NOTE = 'They stay in your mailbox. Recued deletes only its own copies, and does not store mail from before this date again.';
+/** D-403 slice 4 — what a calendar purge leaves alone. */
+export const CALENDAR_COPIES_PURGE_NOTE = 'They stay in your calendar. Recued deletes only its own copies, and does not store events that ended before this date again.';
+
+/** D-403 slice 4 — what a purge of received files deletes: only Recued's copy of each. */
+export const FILES_COPIES_PURGE_NOTE = 'Recued deletes only its own copy of each: they came from an email, a chat app, a connected account, a watched folder or the web.';
+
+/** What a copy's purge leaves alone, by its kind; none for the rest. */
+const copiesPurgeNote = (kind: string): string | undefined =>
+  kind.startsWith('mail:') ? MAIL_COPIES_PURGE_NOTE : kind.startsWith('calendar:') ? CALENDAR_COPIES_PURGE_NOTE
+    : kind.startsWith('files:') ? FILES_COPIES_PURGE_NOTE : undefined;
+
+/** Why the preview's items from before the date that stay, stay. */
+const keptWords = (kind: string, kept: number, itemWord: string): string =>
+  `${itemWords(kept, itemWord)} from before then ${kept === 1 ? 'stays' : 'stay'}: ${kind.startsWith('calendar:')
+    ? `${kept === 1 ? 'it stands' : 'each stands'} for a whole series, which may still be running`
+    : kind === 'webhook_deliveries'
+      ? `${kept === 1 ? 'it still guards' : 'they still guard'} against a retry from the sender, something still waits on ${kept === 1 ? 'it' : 'them'}, or you chose to keep ${kept === 1 ? 'it' : 'them'}`
+      : `something still uses ${kept === 1 ? 'it' : 'them'}`}.`;
+
+/** The received files from before the date that stay because Recued holds their only copy (the owner,
+ *  2026-11-27, choosing "Leave them out"). */
+const onlyCopyWords = (n: number): string =>
+  `${itemWords(n, 'files')} from before then that you uploaded, were sent through a drop link or a tool made ${n === 1 ? 'stays' : 'stay'}: `
+  + `Recued holds ${n === 1 ? 'its' : 'their'} only copy. Delete ${n === 1 ? 'it' : 'each'} in Data → Files.`;
+
+/** A mailbox's purge: the attachments that go with its messages, and those another use keeps. */
+const attachmentWords = (attachments: NonNullable<StoragePurgePreview['attachments']>, messages: number): string => {
+  const { items, bytes, kept } = attachments;
+  const going = items > 0 && messages > 0 ? `With them go ${itemWords(items, 'attachments')} nothing else uses`
+    + `${bytes ? `, about ${formatPressureBytes(bytes)}` : ''}.` : '';
+  const staying = kept ? `${itemWords(kept, 'attachments')} of theirs ${kept === 1 ? 'stays' : 'stay'}: something else uses ${kept === 1 ? 'it' : 'them'}.` : '';
+  return [going, staying].filter(Boolean).join(' ');
+};
+
+/** What a preview found, in words: how many, from when to when, how much, what stays and why, and
+ *  what the purge leaves alone. Nothing is deleted yet when this shows. */
+export const storagePreviewWords = (row: Pick<StorageKindRow, 'kind' | 'item_words' | 'purge'>,
+  preview: Pick<StoragePurgePreview, 'items' | 'bytes' | 'oldest_at' | 'newest_at' | 'kept' | 'only_copy' | 'attachments' | 'by'>): string => {
+  const { items, bytes, oldest_at: oldest, newest_at: newest, kept, only_copy: onlyCopy } = preview;
+  const attached = preview.attachments ? attachmentWords(preview.attachments, items) : '';
+  // By one of a Records kind's own dates, in the pack's words: "36 rows by Day from …".
+  const own = preview.by !== undefined ? row.purge?.dates?.find((date) => date.field === preview.by) : undefined;
+  // "3 visits on Jun 15", not "3 visits visited": the noun says it.
+  const by = own ? `by ${own.label}` : row.purge && row.purge.by !== 'visited' ? BY_WORDS[row.purge.by] : undefined;
+  const note = copiesPurgeNote(row.kind);
+  const range = oldest === undefined || newest === undefined ? '' : dateWords(oldest) === dateWords(newest)
+    ? ` on ${dateWords(oldest)}` : ` from ${dateWords(oldest)} to ${dateWords(newest)}`;
+  const found = items === 0 ? 'Nothing is older than that.' : `${itemWords(items, row.item_words)}${range && by ? ` ${by}` : ''}${range}`
+    + `${bytes ? `, about ${formatPressureBytes(bytes)}` : ''}. Nothing is deleted yet.`;
+  return found + (kept ? ` ${keptWords(row.kind, kept, row.item_words)}` : '') + (attached ? ` ${attached}` : '')
+    + (onlyCopy ? ` ${onlyCopyWords(onlyCopy)}` : '') + (items > 0 && note ? ` ${note}` : '');
+};
+
+/** What a purge did, in words: how many went, with a mailbox's attachments, and the space it freed:
+ *  inside the database file for rows, on the disk for a received file's bytes. */
+export const storageReceiptWords = (row: Pick<StorageKindRow, 'kind' | 'item_words'>,
+  result: Pick<StoragePurgeRunResult, 'deleted' | 'bytes_freed' | 'attachments'>): string => {
+  const { deleted, bytes_freed: freed, attachments } = result;
+  if (deleted === 0) return 'Nothing was deleted.';
+  const freedWhere = [
+    ...(freed ? [`about ${formatPressureBytes(freed)} ${row.kind.startsWith('files:') ? 'on the disk' : 'inside the database file'}`] : []),
+    ...(attachments?.bytes_freed ? [`about ${formatPressureBytes(attachments.bytes_freed)} on the disk`] : []),
+  ];
+  return `Deleted ${itemWords(deleted, row.item_words)}${attachments?.deleted ? ` and ${itemWords(attachments.deleted, 'attachments')}` : ''}.`
+    + (freedWhere.length ? ` That freed ${freedWhere.join(' and ')}.` : '');
+};
 
 const CHOICES = [
   { id: '3', label: '3 months ago', months: 3 },
@@ -77,6 +182,11 @@ type ChoiceId = (typeof CHOICES)[number]['id'];
 
 interface PurgeForm {
   row: StorageKindRow;
+  /** D-403 — `refetch`: move a mailbox's or a calendar's start date back ("Fetch older again"). */
+  mode?: 'refetch';
+  refetched?: StorageKeepFromResult;
+  /** One of a Records kind's own dates to go by (`purge.dates[].field`); undefined ⇒ when each row was saved. */
+  by?: string;
   choice: ChoiceId;
   date: string;
   busy: 'preview' | 'export' | 'run' | null;
@@ -98,6 +208,9 @@ interface PurgeView {
   legend: HTMLElement;
   fields: HTMLFieldSetElement;
   radios: HTMLInputElement[];
+  /** The kind's own dates to go by, and when each row was saved; none when the kind has no date. */
+  byFields?: HTMLFieldSetElement;
+  byRadios: HTMLInputElement[];
   date: HTMLInputElement;
   dateError: HTMLElement;
   error: HTMLElement;
@@ -108,6 +221,8 @@ interface PurgeView {
   receipt: HTMLElement;
   blocked: HTMLElement;
   actions: HTMLElement;
+  /** The refetch form's words on what moving the date back does. */
+  note?: HTMLElement;
 }
 
 const count = (n: number): string => n.toLocaleString('en-US');
@@ -189,6 +304,9 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
   const retry = action('retry', 'Try again', () => { void load(true); });
   const readFeedback = el('div', { class: 'storage-space-read-feedback' }, readStatus, readError, retry);
   const database = el('p', { class: 'storage-space-database', 'data-recued-storage-database': '' });
+  // The disk's room is news only when it is short, so only then does the line speak up.
+  const disk = el('p', { class: 'storage-space-database', 'data-recued-storage-disk': '' });
+  const growing = el('p', { class: 'storage-space-note', 'data-recued-storage-growing': '' });
   const empty = el('p', { class: 'storage-space-note', text: 'No stored kinds to show.' });
   const body = el('tbody', { role: 'rowgroup' });
   const table = el('table', { class: 'storage-space-table', role: 'table', 'aria-label': 'What takes space' },
@@ -198,7 +316,7 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
   const root = el('section', { class: 'storage-space', 'aria-label': 'What takes space', 'data-recued-storage-space': '' },
     heading, el('p', { class: 'storage-space-summary',
       text: "Your server's data, by kind. You can delete a kind's items older than a date. Nothing here deletes on its own." }),
-    readFeedback, database, empty, table);
+    readFeedback, database, disk, growing, empty, table);
   opts.host.replaceChildren(root);
 
   interface RowView { node: HTMLTableRowElement; title: HTMLElement; values: HTMLElement[]; actions: HTMLElement; row: StorageKindRow }
@@ -217,18 +335,29 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
       view = { node, title, values, actions, row }; rows.set(row.kind, view);
     }
     view.row = row;
-    text(view.title, row.label);
+    // A mailbox whose copies a purge took says from when it keeps them.
+    text(view.title, row.kept_from === undefined ? row.label : `${row.label} (kept from ${dateWords(row.kept_from)})`);
     [row.items === undefined ? '—' : itemWords(row.items, row.item_words),
       row.bytes === undefined ? '—' : formatPressureBytes(row.bytes),
       row.oldest_at === undefined ? '—' : dateWords(row.oldest_at),
-      row.added_30d === undefined ? '—' : `+${count(row.added_30d)}`].forEach((value, index) => text(view!.values[index]!, value));
-    const existing = view.actions.querySelector<HTMLButtonElement>('button');
-    if (row.purge) {
-      if (!existing) view.actions.replaceChildren(action('open', 'Delete older than…', () => openForm(view!.row),
-        { 'data-kind': row.kind, 'aria-label': `Delete ${row.label} older than a date` }));
-      const button = view.actions.querySelector<HTMLButtonElement>('button')!;
-      button.disabled = form?.busy != null;
-      button.setAttribute('aria-label', `Delete ${row.label} older than a date`);
+      row.added_30d === undefined ? '—' : `+${count(row.added_30d)}`
+        + (row.added_bytes_30d ? ` (${formatPressureBytes(row.added_bytes_30d)})` : '')].forEach((value, index) => text(view!.values[index]!, value));
+    const refetchable = row.refetch !== undefined && row.kept_from !== undefined && opts.keepFrom !== undefined;
+    if (row.purge || refetchable) {
+      const find = (name: string) => view!.actions.querySelector<HTMLButtonElement>(`[${STORAGE_SPACE_ACTION_ATTR}="${name}"]`);
+      const wanted = [
+        ...(row.purge ? [find('open') ?? action('open', 'Delete older than…', () => openForm(view!.row), { 'data-kind': row.kind })] : []),
+        // D-403 — a mailbox or a calendar kept from a date can fetch its older copies again.
+        ...(refetchable ? [find('refetch') ?? action('refetch', 'Fetch older again…', () => openRefetch(view!.row), { 'data-kind': row.kind })] : []),
+      ];
+      if (wanted.some((button, index) => view!.actions.children[index] !== button) || view.actions.children.length !== wanted.length) {
+        view.actions.replaceChildren(...wanted);
+      }
+      for (const button of wanted) {
+        button.disabled = form?.busy != null;
+        button.setAttribute('aria-label', button.getAttribute(STORAGE_SPACE_ACTION_ATTR) === 'refetch'
+          ? `Fetch ${row.label} from an earlier date` : `Delete ${row.label} older than a date`);
+      }
     } else text(view.actions, row.hold ? HOLD_WORDS[row.hold] : '');
     return view;
   };
@@ -240,6 +369,16 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     if (!data) return;
     text(database, `The database file is ${formatPressureBytes(data.database.file_bytes)}.`
       + (data.database.free_bytes > 0 ? ` ${formatPressureBytes(data.database.free_bytes)} of it is free space from deleted items, which Recued fills before the file grows.` : ''));
+    const room = data.disk;
+    disk.hidden = !room;
+    if (room) {
+      text(disk, storageDiskWords(room));
+      // An alert only while it asks for the owner's attention; otherwise a plain line.
+      if (room.level === 'ok') disk.removeAttribute('role'); else disk.setAttribute('role', 'alert');
+    }
+    const grew = storageGrowingWords(data);
+    growing.hidden = grew === undefined;
+    if (grew !== undefined) text(growing, grew);
     const current = new Set(data.kinds.map(row => row.kind));
     for (const [kind, view] of rows) {
       if (!current.has(kind) && kind !== form?.row.kind) { view.node.remove(); rows.delete(kind); }
@@ -252,23 +391,58 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     }
     if (form) {
       const row = data.kinds.find(row => row.kind === form!.row.kind);
-      form.available = !!row?.purge;
+      form.available = form.mode === 'refetch' ? !!row?.refetch || !!form.refetched : !!row?.purge;
       if (row?.purge?.by !== form.row.purge?.by && !form.busy) form.preview = undefined;
       if (row) form.row = row;
       if (!form.available && !form.busy) form.preview = undefined;
     }
   };
 
+  /** D-403 — "Fetch older again": the start date moves back, and the copies from then on come again. */
+  const patchRefetch = (open: PurgeForm): void => {
+    const view = open.view!;
+    const keptFrom = open.row.kept_from;
+    text(view.heading, `Fetch ${open.row.label} from an earlier date`);
+    text(view.note!, keptFrom === undefined ? '' : `Recued keeps them from ${dateWords(keptFrom)}. From the date you choose, it fetches the `
+      + `${open.row.item_words} again, as its first sync did. They come back as copies: no automation runs for them, and nobody is answered.`);
+    view.note!.hidden = !!open.refetched;
+    view.fields.hidden = !!open.refetched;
+    view.fields.disabled = open.busy !== null || !open.available;
+    view.date.disabled = false;
+    view.date.setAttribute('aria-invalid', String(open.dateError));
+    view.dateError.hidden = !open.dateError;
+    text(view.error, open.error ?? ''); view.error.hidden = !open.error;
+    view.unavailable.hidden = open.available || !!open.refetched;
+    text(view.progress, 'Moving the start date back…');
+    view.progress.hidden = !open.busy;
+    view.preview.hidden = true; view.exported.hidden = true; view.blocked.hidden = true;
+    view.receipt.hidden = !open.refetched;
+    if (open.refetched) text(view.receipt, `Recued is fetching the ${open.row.item_words} from ${dateWords(open.refetched.from)} again. `
+      + 'This can take a while; the row says from when it keeps them.');
+    const buttons: HTMLButtonElement[] = [];
+    if (!open.refetched && open.available) {
+      const from = storagePurgeCutoff('date', open.date, now());
+      const fetch = action('refetch-run', from === undefined ? 'Fetch them again' : `Fetch from ${dateWords(from)}`, () => { void doRefetch(open); });
+      fetch.disabled = open.busy !== null; buttons.push(fetch);
+    }
+    const cancel = action(open.refetched ? 'close' : 'cancel', open.refetched ? 'Done' : 'Cancel', () => closeForm(open));
+    cancel.disabled = open.busy !== null; buttons.push(cancel);
+    view.actions.replaceChildren(...buttons);
+  };
+
   const patchForm = (open: PurgeForm): void => {
+    if (open.mode === 'refetch') { patchRefetch(open); return; }
     const view = open.view!;
     const active = doc.activeElement as HTMLElement | null;
     const key = active && view.section.contains(active) ? active.getAttribute('data-focus-key') : null;
     text(view.heading, `Delete ${open.row.label} older than…`);
-    const by = open.row.purge ? BY_WORDS[open.row.purge.by] : undefined;
-    text(view.legend, by ? `${by[0]!.toUpperCase()}${by.slice(1)} before` : 'Older than');
+    const by = open.by !== undefined ? undefined : open.row.purge ? BY_WORDS[open.row.purge.by] : undefined;
+    text(view.legend, open.by !== undefined ? 'Before' : by ? `${by[0]!.toUpperCase()}${by.slice(1)} before` : 'Older than');
     view.fields.hidden = !!open.result;
     view.fields.disabled = open.busy !== null || !open.available;
     for (const input of view.radios) if (input.checked !== (input.value === open.choice)) input.checked = input.value === open.choice;
+    if (view.byFields) { view.byFields.hidden = !!open.result; view.byFields.disabled = open.busy !== null || !open.available; }
+    for (const input of view.byRadios) if (input.checked !== (input.value === (open.by ?? ''))) input.checked = input.value === (open.by ?? '');
     view.date.disabled = open.choice !== 'date';
     view.date.setAttribute('aria-invalid', String(open.dateError));
     view.dateError.hidden = !open.dateError;
@@ -277,21 +451,16 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     text(view.progress, open.busy === 'preview' ? 'Counting older items…' : open.busy === 'export' ? 'Preparing your export…' : 'Deleting the previewed items…');
     view.progress.hidden = !open.busy;
     view.preview.hidden = !open.preview || !!open.result;
-    if (open.preview) {
-      const { items, bytes, oldest_at: oldest, newest_at: newest } = open.preview;
-      const range = oldest === undefined || newest === undefined ? '' : dateWords(oldest) === dateWords(newest)
-        ? ` on ${dateWords(oldest)}` : ` from ${dateWords(oldest)} to ${dateWords(newest)}`;
-      text(view.preview, items === 0 ? 'Nothing is older than that.' : `${itemWords(items, open.row.item_words)}${range && by ? ` ${by}` : ''}${range}`
-        + `${bytes ? `, about ${formatPressureBytes(bytes)}` : ''}. Nothing is deleted yet.`);
-    }
+    if (open.preview) text(view.preview, storagePreviewWords(open.row, open.preview));
     text(view.exported, open.exported ? `Saved ${open.exported}.` : ''); view.exported.hidden = !open.exported || !!open.result;
     view.receipt.hidden = !open.result;
     view.blocked.hidden = !open.result?.blocked;
     if (open.result) {
-      const { deleted, blocked, bytes_freed: freed } = open.result;
-      text(view.receipt, deleted === 0 ? 'Nothing was deleted.' : `Deleted ${itemWords(deleted, open.row.item_words)}.`
-        + (freed ? ` That freed about ${formatPressureBytes(freed)} inside the database file.` : ''));
-      text(view.blocked, `${itemWords(blocked, open.row.item_words)} stayed: other records point at them.`);
+      const { blocked } = open.result;
+      text(view.receipt, storageReceiptWords(open.row, open.result));
+      text(view.blocked, open.row.kind === 'conversations'
+        ? `${itemWords(blocked, open.row.item_words)} stayed: ${blocked === 1 ? 'it was' : 'they were'} used again while the purge ran.`
+        : `${itemWords(blocked, open.row.item_words)} stayed: other records point at them.`);
     }
     const buttons: HTMLButtonElement[] = [];
     if (!open.result && open.available) {
@@ -331,6 +500,21 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     const formHeading = el('h3', { tabindex: '-1', 'data-focus-key': 'purge-heading' });
     const legend = el('legend');
     const fields = el('fieldset', { class: 'storage-space-choices' }, legend);
+    // D-403 Q5 — a Records kind's own dates: a backfill saves months of readings on one day, so the owner
+    // can go by the date each row is for instead of when it was saved.
+    const dates = row.purge.dates ?? [];
+    const byRadios = dates.length === 0 ? [] : [{ field: '', label: 'When each row was saved' }, ...dates].map(option => {
+      const input = el('input', { type: 'radio', name: 'storage-purge-by', value: option.field, 'data-focus-key': `by:${option.field}` });
+      input.addEventListener('change', () => {
+        if (disposed || form !== open || open.busy || !input.checked) return;
+        open.by = option.field || undefined; open.preview = undefined; open.error = undefined; open.exported = undefined;
+        patchForm(open);
+      });
+      return input;
+    });
+    const byFields = dates.length === 0 ? undefined : el('fieldset', { class: 'storage-space-choices' }, el('legend', { text: 'Go by' }),
+      el('div', { class: 'storage-space-choice-grid' }, ...byRadios.map((input, index) => el('label', { class: 'storage-space-choice' }, input,
+        el('span', { text: index === 0 ? 'When each row was saved' : dates[index - 1]!.label })))));
     const radios = CHOICES.map(option => {
       const input = el('input', { type: 'radio', name: 'storage-purge-older-than', value: option.id, 'data-focus-key': `choice:${option.id}` });
       input.addEventListener('change', () => {
@@ -362,11 +546,74 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     const blocked = el('p', { class: 'storage-space-note' });
     const actions = el('div', { class: 'storage-space-actions' });
     const section = el('section', { class: 'storage-space-purge', 'aria-label': `Delete ${row.label} older than a date`, 'data-recued-storage-purge': row.kind },
-      formHeading, fields, unavailable, error, progress, preview, exported, receipt, blocked, actions);
+      formHeading, ...(byFields ? [byFields] : []), fields, unavailable, error, progress, preview, exported, receipt, blocked, actions);
     const holder = el('tr', { class: 'storage-space-purge-row', role: 'row' }, el('td', { colspan: '6', role: 'cell' }, section));
-    open.view = { section, holder, heading: formHeading, legend, fields, radios, date, dateError, error, unavailable, progress, preview, exported, receipt, blocked, actions };
+    open.view = { section, holder, heading: formHeading, legend, fields, radios, ...(byFields ? { byFields } : {}), byRadios, date, dateError, error, unavailable, progress, preview, exported, receipt, blocked, actions };
     rows.get(row.kind)!.node.after(holder);
     patch(); focus(formHeading);
+  };
+  const openRefetch = (row: StorageKindRow): void => {
+    if (form?.busy || row.kept_from === undefined || !row.refetch || !opts.keepFrom) return;
+    form?.view?.holder.remove();
+    const latest = row.kept_from - 86_400_000;
+    const earliest = row.refetch.earliest_at;
+    // A year before the date it keeps from, or as far as the mailbox lists.
+    const proposed = Math.max(row.kept_from - 365 * 86_400_000, earliest ?? 0);
+    const open: PurgeForm = { row, mode: 'refetch', choice: 'date', date: isoDay(Math.min(proposed, latest)), busy: null,
+      available: true, operation: 0, dateError: false, unconfirmed: false };
+    form = open;
+    const formHeading = el('h3', { tabindex: '-1', 'data-focus-key': 'purge-heading' });
+    const note = el('p', { class: 'storage-space-note' });
+    const legend = el('legend', { text: 'Keep them from' });
+    const fields = el('fieldset', { class: 'storage-space-choices' }, legend);
+    const date = el('input', { type: 'date', 'aria-label': 'The date', max: isoDay(latest), value: open.date, 'data-focus-key': 'date',
+      ...(earliest !== undefined ? { min: isoDay(earliest) } : {}) });
+    const dateError = el('span', { id: 'storage-space-refetch-date-error', class: 'storage-space-error',
+      text: `Choose a date before ${dateWords(row.kept_from)}${earliest !== undefined ? `, from ${dateWords(earliest)} on` : ''}.` });
+    const onDate = (): void => {
+      if (disposed || form !== open || open.busy) return;
+      open.date = date.value; open.error = undefined; open.dateError = false;
+      patchForm(open);
+    };
+    date.addEventListener('input', onDate); date.addEventListener('change', onDate);
+    date.setAttribute('aria-describedby', 'storage-space-refetch-date-error');
+    fields.append(el('label', { class: 'storage-space-date' }, el('span', { text: 'The date' }), date, dateError));
+    const error = el('p', { role: 'alert', class: 'storage-space-error' });
+    const unavailable = el('p', { class: 'storage-space-note', role: 'status', tabindex: '-1', 'data-focus-key': 'unavailable',
+      text: 'This can no longer fetch older copies. Your choice is kept here.' });
+    const progress = el('p', { role: 'status', 'aria-atomic': 'true', tabindex: '-1', 'data-focus-key': 'progress', class: 'storage-space-progress' });
+    const preview = el('p', { class: 'storage-space-preview' });
+    const exported = el('p', { class: 'storage-space-note' });
+    const receipt = el('p', { role: 'status', 'aria-atomic': 'true', tabindex: '-1', 'data-focus-key': 'receipt', class: 'storage-space-receipt' });
+    const blocked = el('p', { class: 'storage-space-note' });
+    const actions = el('div', { class: 'storage-space-actions' });
+    const section = el('section', { class: 'storage-space-purge', 'aria-label': `Fetch ${row.label} from an earlier date`, 'data-recued-storage-refetch': row.kind },
+      formHeading, note, fields, unavailable, error, progress, receipt, actions);
+    const holder = el('tr', { class: 'storage-space-purge-row', role: 'row' }, el('td', { colspan: '6', role: 'cell' }, section));
+    open.view = { section, holder, heading: formHeading, legend, fields, radios: [], byRadios: [], date, dateError, error, unavailable,
+      progress, preview, exported, receipt, blocked, actions, note };
+    rows.get(row.kind)!.node.after(holder);
+    patch(); focus(formHeading);
+  };
+  const doRefetch = async (open: PurgeForm): Promise<void> => {
+    if (disposed || form !== open || open.busy || !open.available || !opts.keepFrom || open.row.kept_from === undefined) return;
+    const from = storagePurgeCutoff('date', open.date, now());
+    const earliest = open.row.refetch?.earliest_at;
+    // The picker's own bounds, as days: before the day it keeps from, and no earlier than the window.
+    if (from === undefined || open.date > isoDay(open.row.kept_from - 86_400_000) || (earliest !== undefined && open.date < isoDay(earliest))) {
+      open.dateError = true; patchForm(open); focus(open.view!.date); return;
+    }
+    generation++; reading = undefined;
+    const operation = begin(open, 'run');
+    try {
+      const result = await opts.keepFrom({ kind: open.row.kind, from });
+      if (!owns(open, operation)) return;
+      settle(open, () => { open.refetched = result; }, () => open.view!.receipt);
+      void load();
+    } catch (error) {
+      if (!owns(open, operation)) return;
+      settle(open, () => { open.error = humanizeRpcError(error); }, () => open.view!.actions.querySelector('button')!);
+    }
   };
   const closeForm = (open: PurgeForm): void => {
     if (disposed || form !== open || open.busy === 'run') return;
@@ -396,7 +643,7 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     }
     const operation = begin(open, 'preview');
     try {
-      const preview = await opts.preview({ kind: open.row.kind, before });
+      const preview = await opts.preview({ kind: open.row.kind, before, ...(open.by !== undefined ? { by: open.by } : {}) });
       if (!owns(open, operation)) return;
       settle(open, () => { open.preview = preview; open.unconfirmed = false; }, () => open.view!.preview);
     } catch (error) {
@@ -442,7 +689,8 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
     generation++; reading = undefined;
     const operation = begin(open, 'run');
     try {
-      const result = await opts.run({ kind: open.row.kind, before: preview.before, token: preview.token });
+      const result = await opts.run({ kind: open.row.kind, before: preview.before, token: preview.token,
+        ...(preview.by !== undefined ? { by: preview.by } : {}) });
       if (!owns(open, operation)) return;
       settle(open, () => { open.result = result; open.preview = undefined; open.unconfirmed = false; }, () => open.view!.receipt);
       void load();
@@ -481,7 +729,7 @@ export const mountStorageSpacePanel = (opts: MountStorageSpacePanelOptions): Sto
   return {
     refresh: () => load(), whenLoaded: () => pending,
     hasInFlightWork: () => !disposed && (form?.busy === 'export' || form?.busy === 'run'),
-    hasUnsavedChanges: () => !disposed && !!form && !form.result && (form.unconfirmed || form.choice !== '6'),
+    hasUnsavedChanges: () => !disposed && !!form && form.mode !== 'refetch' && !form.result && (form.unconfirmed || form.choice !== '6'),
     dispose: () => { disposed = true; generation++; if (form) form.operation++; form = undefined; opts.host.replaceChildren(); },
   };
 };

@@ -138,6 +138,11 @@ export interface DropBlobStore {
     data_file_entity_id?: string | null;
     scan_status?: DropLinkScanStatus | null;
   }): 'updated' | 'not_found';
+  /** 2026-11-28 — the owner removed the turned-away request this drop came in with (`reception.inbox.remove`):
+   *  its record goes, with the visitor's sealed email, name and note. ⛔ Its file in Data → Files does not:
+   *  that is the owner's file, deleted only through Data → Files. Only a processed drop goes (one still
+   *  waiting to be read has no request to remove). True when it went. */
+  deleteRecord(blob_id: string): boolean;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -255,6 +260,9 @@ export const createReceptionDropBlobStore = (
      LIMIT @limit
   `);
 
+  const deleteRecordStmt = db.prepare(
+    `DELETE FROM reception_drop_blob_metadata WHERE blob_id = ? AND processing_outcome <> 'pending'`,
+  );
   const markProcessedStmt = db.prepare(`
     UPDATE reception_drop_blob_metadata
        SET processing_outcome = @outcome,
@@ -336,6 +344,10 @@ export const createReceptionDropBlobStore = (
         scan_status: input.scan_status ?? null,
       });
       return result.changes > 0 ? 'updated' : 'not_found';
+    },
+
+    deleteRecord(blob_id) {
+      return deleteRecordStmt.run(blob_id).changes > 0;
     },
   };
 };

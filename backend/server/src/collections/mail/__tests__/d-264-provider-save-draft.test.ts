@@ -339,4 +339,62 @@ describe('D-264 — Gmail saveDraft', () => {
     expect(provider.draftCapable).toBe(false);
     expect(provider.saveDraft).toBeUndefined();
   });
+
+  // D-408 — Gmail files a message into a thread only when the request names it ("Managing threads"), so a reply's
+  // draft names the thread of the email it answers, found in this mailbox by that email's Message-ID.
+  describe('D-408 — a reply\'s draft in the email\'s thread', () => {
+    const reply: OutgoingMessage = { ...msg, subject: 'Re: Lease renewal', in_reply_to: '<Offer@Example.test>', references: ['<Offer@Example.test>'] };
+    /** Each Message-ID the mailbox holds names its own thread, so a draft in the wrong one is told apart. */
+    const threads: Record<string, string> = { 'Offer@Example.test': 'thread-offer', 'other@example.test': 'thread-other' };
+    const threadingFetcher = (log: Array<Call & { body?: unknown; q?: string | null }>, searchStatus = 200): HttpFetcher =>
+      async (url, init) => {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : undefined;
+        const parsed = new URL(url);
+        log.push({ url, method: init?.method, body, q: parsed.searchParams.get('q') });
+        if (url === oauthConfig.tokenUrl) return okRes(200, { access_token: 'at', expires_in: 3600 });
+        if ((init?.method ?? 'GET') === 'GET' && parsed.pathname.endsWith('/users/me/messages')) {
+          if (searchStatus !== 200) return okRes(searchStatus, 'backendError');
+          const wanted = (parsed.searchParams.get('q') ?? '').replace(/^rfc822msgid:/u, '');
+          const thread = threads[wanted];
+          return okRes(200, thread ? { messages: [{ id: `m-${thread}`, threadId: thread }] } : { resultSizeEstimate: 0 });
+        }
+        if (init?.method === 'POST' && url.endsWith('/drafts')) return okRes(200, { id: 'draft-new' });
+        if (init?.method === 'PUT') return okRes(200, { id: 'draft-prior' });
+        return okRes(404, { error: 'unmapped', url });
+      };
+    const drafted = (log: Array<Call & { body?: unknown }>) =>
+      log.filter((c) => c.method === 'POST' || c.method === 'PUT').map((c) => (c.body as { message?: Record<string, unknown> } | undefined)?.message);
+
+    it('names the thread of the email it answers, found by that email\'s Message-ID', async () => {
+      const log: Array<Call & { body?: unknown; q?: string | null }> = [];
+      await gmailProvider(threadingFetcher(log)).saveDraft!(reply);
+      expect(log.filter((c) => c.q !== null).map((c) => c.q)).toEqual(['rfc822msgid:Offer@Example.test']);
+      expect(drafted(log)).toEqual([expect.objectContaining({ threadId: 'thread-offer', raw: expect.any(String) })]);
+    });
+
+    it('keeps an updated draft in that thread', async () => {
+      const log: Array<Call & { body?: unknown; q?: string | null }> = [];
+      const saved = await gmailProvider(threadingFetcher(log)).saveDraft!(reply, { source_id: 'draft-prior' });
+      expect(saved.replaced).toBe(true);
+      expect(drafted(log)).toEqual([expect.objectContaining({ threadId: 'thread-offer' })]);
+    });
+
+    it('starts a thread of its own when the mailbox holds no such email, and a new message searches nothing', async () => {
+      const log: Array<Call & { body?: unknown; q?: string | null }> = [];
+      await gmailProvider(threadingFetcher(log)).saveDraft!({ ...reply, in_reply_to: '<gone@example.test>' });
+      await gmailProvider(threadingFetcher(log)).saveDraft!(msg);
+      expect(log.filter((c) => c.q !== null).map((c) => c.q)).toEqual(['rfc822msgid:gone@example.test']);
+      expect(drafted(log)).toEqual([expect.not.objectContaining({ threadId: expect.anything() }),
+        expect.not.objectContaining({ threadId: expect.anything() })]);
+    });
+
+    it('⛔ files no copy outside its thread because the search failed: it is refused as a draft save is', async () => {
+      const log: Array<Call & { body?: unknown; q?: string | null }> = [];
+      await expect(gmailProvider(threadingFetcher(log, 503)).saveDraft!(reply))
+        .rejects.toMatchObject({ code: 'MAIL_DRAFT_NETWORK_FAILED' });
+      await expect(gmailProvider(threadingFetcher(log, 403)).saveDraft!(reply))
+        .rejects.toMatchObject({ code: 'MAIL_DRAFT_AUTH_FAILED' });
+      expect(drafted(log)).toEqual([]);
+    });
+  });
 });

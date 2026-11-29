@@ -2,13 +2,14 @@ import { createPackUpdatePanel } from './pack-update-panel.js';
 import type { PackUpdateCaller } from './pack-update-caller.js';
 import { createPackRemovalReview } from './pack-removal-review.js';
 import type { PackRemovalCaller } from './pack-removal-caller.js';
-import { createPackRepairPanel } from './pack-repair-panel.js';
+import { createPackRepairPanel, type PackRepairPlacement } from './pack-repair-panel.js';
 import type { PackRepairCaller } from './pack-repair-caller.js';
 import type { RecipeRegressionCaller } from '../kitchen/recipe-editor/recipe-regression-caller.js';
 import { PACK_VENDOR_PERMISSION_CONSENT_ATTR, PACK_VENDOR_PERMISSION_REFRESH_ATTR,
   vendorPermissionAcknowledgementKey, vendorPermissionReview, vendorPermissionReviewRequired } from './pack-vendor-permissions.js';
 import type { PackPermissionRepair, PackPermissionRepairRequest } from './pack-permission-repair.js';
-import { PACK_DETAIL_STYLES } from '../packs/pack-detail-styles.js';
+import { PACK_DETAIL_STYLES, PACK_REVIEW_MEDIA } from '../packs/pack-detail-styles.js';
+import { readListScroll, restoreListScroll, type ListScrollPosition } from '../shell/list-preview-continuity.js';
 /** D-145 PA10 follow-on — Settings → Packs panel (Slices A–K).
  *
  *  Surfaces the per-pair pack roster the server returns via `packs.list`
@@ -479,6 +480,7 @@ import {
 // D-320 — the ACCESS tab's Connections block: which of the owner's connections a
 // pack signs in with, its default, Add another / Make default / Remove.
 import {
+  PACK_CONNECTIONS_DEFAULT_FOCUS_ATTR,
   createPackConnectionsController,
   type PackConnectionsCallers,
   type PackConnectionsController,
@@ -578,13 +580,16 @@ type PacksDeleteActionFocus = {
 type PacksInstallDialogFocus =
   | { kind: 'dialog'; slug: string }
   | { kind: 'opener'; slug: string }
+  | { kind: 'history-opener'; slug: string }
   | { kind: 'submit'; slug: string }
   | { kind: 'cancel'; slug: string }
+  | { kind: 'update-control'; slug: string; element: HTMLElement }
   | {
       kind: 'control';
       slug: string;
       identity: ReadonlyArray<readonly [attribute: string, value: string]>;
     };
+const PACKS_RELEASE_HISTORY_BTN_ATTR = 'data-pack-release-history';
 // R22 3-section LIST — the section wrapper carries `data-section`
 // (`installed` / `discover` / `add`); the Installed section's per-service_kind
 // group carries `data-kind` (a PackServiceKind or `other`).
@@ -890,6 +895,8 @@ export interface MountPacksPanelOptions {
   packUpdateCaller?: PackUpdateCaller;
   packRemovalCaller?: PackRemovalCaller;
   packRepairCaller?: PackRepairCaller;
+  /** Place the repair disclosure in the persistent browse host. */
+  repairPlacement?: PackRepairPlacement;
   packUpdateRegressionCaller?: RecipeRegressionCaller;
   onPermissionRepair?(request: PackPermissionRepairRequest): void;
   initialPermissionRepairReturn?: PackPermissionRepair;
@@ -899,8 +906,8 @@ export interface MountPacksPanelOptions {
   host: HTMLElement;
   /** DOM document seam. Defaults to `globalThis.document`. */
   document?: Document;
-  /** Shell-owned scroller forwarded to generated pack views so action-result
-   *  return can restore the originating list position. */
+  /** Shell-owned scroller used by pack reviews and generated pack views
+   *  to restore the scroll position that preceded the action. */
   scrollRoot?: HTMLElement;
   /** `packs.list` caller seam (DD#1). */
   runList: PacksListCaller;
@@ -1385,6 +1392,7 @@ export const mountPacksPanel = (
       'mountPacksPanel: no document available — pass `opts.document` for non-browser environments',
     );
   }
+  const desktopReviewMedia = doc.defaultView?.matchMedia?.(PACK_REVIEW_MEDIA);
 
   // ── State ────────────────────────────────────────────────────────
   let state: PacksPanelState = 'loading';
@@ -1583,6 +1591,12 @@ export const mountPacksPanel = (
    *  state and rebuilds the dialog, so focus must follow an identity rather than
    *  a short-lived node. */
   let pendingInstallDialogFocus: PacksInstallDialogFocus | null = null;
+  let reviewScroll: {
+    kind: 'install' | 'history' | 'removal';
+    slug: string;
+    origin: ListScrollPosition;
+    opening: boolean;
+  } | null = null;
   // ── Slice B state ────────────────────────────────────────────────
   /** Slug of the pack whose Delete confirm strip is open. Single-row
    *  invariant (DD#9) — opening B's strip collapses A's. */
@@ -1794,8 +1808,16 @@ export const mountPacksPanel = (
   let pendingAddManifestHash: string | null = null;
 
   const canInstall = opts.runInstall !== undefined;
-  const installationRepair = opts.packRepairCaller ? createPackRepairPanel({ document: doc, caller: opts.packRepairCaller,
-    blocked: () => installing || deleting, openPack: slug => selectPack(slug) }) : undefined;
+  const installationRepair = opts.packRepairCaller ? createPackRepairPanel({
+    document: doc,
+    caller: opts.packRepairCaller,
+    blocked: () => installing || deleting,
+    openPack: opts.repairPlacement?.openPack ?? (slug => selectPack(slug)),
+    ...(opts.scrollRoot === undefined ? {} : { scrollRoot: opts.scrollRoot }),
+  }) : undefined;
+  if (installationRepair) {
+    opts.repairPlacement?.mount(installationRepair.opener, installationRepair.element);
+  }
   const canDelete = opts.runUninstall !== undefined || opts.packRemovalCaller !== undefined;
   /** A marketplace pack (resolved into the detail) installs by slug — the gate
    *  for its Install affordance, distinct from a bundled pack's `runInstall`. */
@@ -2224,6 +2246,40 @@ export const mountPacksPanel = (
       element.hasAttribute?.(PACKS_DIALOG_ATTR)
       && element.getAttribute?.(PACKS_DIALOG_SLUG_ATTR) === slug);
 
+  const trackReviewScroll = (kind: 'install' | 'history' | 'removal', slug: string): void => {
+    const desktop = desktopReviewMedia?.matches === true;
+    if (selectedSlug !== slug || opts.scrollRoot === undefined || (!desktop && kind !== 'history')) return;
+    const origin = reviewScroll?.slug === slug ? reviewScroll.origin : readListScroll(opts.scrollRoot);
+    reviewScroll = { kind, slug, origin, opening: desktop || kind === 'history' };
+  };
+
+  const placeReview = (): void => {
+    if (reviewScroll === null || opts.scrollRoot === undefined) return;
+    const { kind, slug, origin, opening } = reviewScroll;
+    const active = kind === 'removal'
+      ? confirmingDeleteFor === slug
+      : dialogOpenFor === slug && historyDialog === (kind === 'history');
+    if (!active) {
+      if (state !== 'loading') {
+        restoreListScroll(opts.scrollRoot, origin);
+        reviewScroll = null;
+      }
+      return;
+    }
+    if (!opening) return;
+    if (!desktopReviewMedia?.matches && kind !== 'history') {
+      reviewScroll = null;
+      return;
+    }
+    const target = kind === 'removal'
+      ? wrapper.querySelector<HTMLElement>('.packs-removal-workspace')
+      : findInstallDialog(slug);
+    if (target !== null) {
+      reviewScroll.opening = false;
+      target.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+    }
+  };
+
   const installControlIdentityFrom = (
     element: HTMLElement,
   ): ReadonlyArray<readonly [string, string]> | null => {
@@ -2249,6 +2305,7 @@ export const mountPacksPanel = (
       { attribute: INSTALL_CONNECT_CUSTOMIZE_ATTR, qualifiers: [] },
       { attribute: PACK_VENDOR_PERMISSION_CONSENT_ATTR, qualifiers: [] },
       { attribute: PACK_VENDOR_PERMISSION_REFRESH_ATTR, qualifiers: [] },
+      { attribute: 'data-pack-update-ack', qualifiers: [] },
     ];
     for (const candidate of candidates) {
       if (!element.hasAttribute?.(candidate.attribute)) continue;
@@ -2268,6 +2325,8 @@ export const mountPacksPanel = (
   const installDialogFocusFrom = (
     element: HTMLElement,
   ): PacksInstallDialogFocus | null => {
+    const historySlug = element.getAttribute?.(PACKS_RELEASE_HISTORY_BTN_ATTR) ?? null;
+    if (historySlug !== null) return { kind: 'history-opener', slug: historySlug };
     const openerSlug = element.getAttribute?.(PACKS_ROW_INSTALL_BTN_ATTR);
     if (openerSlug !== null) return { kind: 'opener', slug: openerSlug };
     const dialog = findPanelElement((candidate) =>
@@ -2284,6 +2343,9 @@ export const mountPacksPanel = (
     if (element.hasAttribute?.(PACKS_DIALOG_CANCEL_BTN_ATTR)) {
       return { kind: 'cancel', slug };
     }
+    if (!historyDialog && updateReviews.get(slug)?.panel.owns(element)) {
+      return { kind: 'update-control', slug, element };
+    }
     const identity = installControlIdentityFrom(element);
     return identity === null
       ? { kind: 'dialog', slug }
@@ -2297,7 +2359,13 @@ export const mountPacksPanel = (
     // mandatory relist fails instead, Retry is the only actionable successor.
     const dialog = findInstallDialog(focus.slug);
     let candidates: ReadonlyArray<HTMLElement | null>;
-    if (focus.kind === 'opener') {
+    if (focus.kind === 'history-opener') {
+      candidates = [
+        findBtn(PACKS_RELEASE_HISTORY_BTN_ATTR, focus.slug),
+        findBtn(PACKS_RETRY_BTN_ATTR),
+        findBtn(PACKS_DETAIL_BACK_ATTR),
+      ];
+    } else if (focus.kind === 'opener') {
       candidates = [
         findBtn(PACKS_ROW_INSTALL_BTN_ATTR, focus.slug),
         dialog,
@@ -2305,8 +2373,9 @@ export const mountPacksPanel = (
         findBtn(PACKS_RETRY_BTN_ATTR),
         findBtn(PACKS_DETAIL_BACK_ATTR),
       ];
-    } else if (focus.kind === 'dialog') {
+    } else if (focus.kind === 'dialog' || focus.kind === 'update-control') {
       candidates = [
+        focus.kind === 'update-control' && dialog?.contains(focus.element) ? focus.element : null,
         dialog,
         findBtn(PACKS_ROW_INSTALL_BTN_ATTR, focus.slug),
         findBtn(PACKS_ROW_DELETE_BTN_ATTR, focus.slug),
@@ -2354,7 +2423,8 @@ export const mountPacksPanel = (
     if (target === null || (target as HTMLButtonElement).disabled === true) {
       return false;
     }
-    focusPanelElement(target);
+    if (focus.kind === 'history-opener' && opts.scrollRoot === undefined) target.focus?.();
+    else focusPanelElement(target);
     return true;
   };
 
@@ -2563,8 +2633,8 @@ export const mountPacksPanel = (
     historyDialog = false;
     dialogError = null;
     pendingInstallPromise = null;
-    pendingInstallDialogFocus = { kind: 'opener', slug };
-    if (!disposed) { render(); if (wasHistory) wrapper.querySelector<HTMLElement>('[data-pack-release-history]')?.focus(); }
+    pendingInstallDialogFocus = { kind: wasHistory ? 'history-opener' : 'opener', slug };
+    if (!disposed) render();
     // D-346 C — a dialog an Install… opened, cancelled: back to the one it left.
     if (!disposed && !wasHistory) returnFromDependency(slug);
   };
@@ -2626,6 +2696,7 @@ export const mountPacksPanel = (
     pendingDetailTabFocus = null;
     pendingDeleteActionFocus = null;
     pendingInstallDialogFocus = null;
+    reviewScroll = null;
     // Kick the recipe read as the detail opens, so the Use tab is usually
     // resolved by first paint rather than appearing a beat later.
     ensureRecipesLoaded();
@@ -2707,6 +2778,7 @@ export const mountPacksPanel = (
     clearDialogGrantPicks(slug);
     pendingDeleteActionFocus = null;
     pendingInstallDialogFocus = { kind: 'dialog', slug };
+    trackReviewScroll(purpose, slug);
     render();
   };
 
@@ -3336,7 +3408,14 @@ export const mountPacksPanel = (
 
   // ── Slice B — Delete transitions ─────────────────────────────────
 
-  const renderReviewedRemovalControls = (parent: HTMLElement,slug: string): void => {
+  const makeDesktopRemovalWorkspace = (slug: string): HTMLElement | null => {
+    if (opts.packRemovalCaller === undefined || confirmingDeleteFor !== slug || !desktopReviewMedia?.matches) return null;
+    const workspace = doc.createElement('div');
+    workspace.className = 'packs-removal-workspace';
+    return workspace;
+  };
+
+  const renderReviewedRemovalControls = (parent: HTMLElement, slug: string, disclosures?: HTMLElement): void => {
     if (confirmingDeleteFor !== slug) {
       const button = doc.createElement('button');button.type = 'button';button.className = 'rx-btn rx-btn-secondary rx-btn-sm';button.innerHTML = hasRemovalRetry(slug) ? renderActionLabel('refresh', 'Recover removal receipt') : renderActionLabel('delete', COPY.delete_label);
       button.setAttribute(PACKS_ROW_DELETE_BTN_ATTR,slug);button.disabled = deleting || installing || dialogOpenFor !== null;
@@ -3344,13 +3423,21 @@ export const mountPacksPanel = (
     }
     let review = removalReviews.get(slug);
     if (!review && opts.packRemovalCaller) {
-      review = createPackRemovalReview({ document: doc,packSlug: slug,caller: opts.packRemovalCaller,
-        changed: render,confirm() { void submitUninstall(); } });removalReviews.set(slug,review);
+      review = createPackRemovalReview({
+        document: doc,
+        packSlug: slug,
+        caller: opts.packRemovalCaller,
+        changed: render,
+        confirm: () => { void submitUninstall(); },
+        cancel: () => cancelDeleteConfirm(slug),
+      });
+      removalReviews.set(slug,review);
     }
-    if (review) parent.append(review.element);
-    const cancel = doc.createElement('button');cancel.type = 'button';cancel.className = 'rx-btn rx-btn-secondary rx-btn-sm';cancel.textContent = COPY.cancel_label;
-    cancel.setAttribute(PACKS_ROW_DELETE_CANCEL_BTN_ATTR,slug);if (deleting) cancel.setAttribute('aria-disabled','true');
-    cancel.onclick = () => cancelDeleteConfirm(slug);parent.append(cancel);
+    if (review) {
+      review.setCancelDisabled(deleting);
+      review.disclosures.replaceChildren(...(disclosures?.children ?? []));
+      parent.append(review.element);
+    }
     if (deleteError) { const error = doc.createElement('p');error.className = 'packs-row-delete-error';error.setAttribute(PACKS_ROW_DELETE_ERROR_ATTR,'');error.setAttribute('role','alert');error.textContent = deleteError;parent.append(error); }
   };
 
@@ -3408,6 +3495,7 @@ export const mountPacksPanel = (
     pendingUninstallPromise = null;
     pendingDeleteActionFocus = { kind: 'confirm', slug };
     pendingInstallDialogFocus = null;
+    if (opts.packRemovalCaller) trackReviewScroll('removal', slug);
     render();
     // D-304 — say what goes with the pack's recipes, once the server has counted.
     if (opts.packRemovalCaller) return;
@@ -3603,18 +3691,38 @@ export const mountPacksPanel = (
     if (!review && opts.packUpdateCaller) {
       const panel = createPackUpdatePanel({ document: doc,packSlug: pack.slug,...context,managed,caller: opts.packUpdateCaller,
         ...(opts.packUpdateRegressionCaller ? { regressionCaller: opts.packUpdateRegressionCaller } : {}),changed: render,
-        applying(value) { installing = value; render(); },refresh() { void refreshRows({ refreshRecipes: true }); } });
+        applying(value) { installing = value; render(); },refresh() { void refreshRows({ refreshRecipes: true }); },
+        revealStagedRestore() {
+          if (!desktopReviewMedia?.matches || !historyDialog || dialogOpenFor !== pack.slug) return false;
+          const history = findInstallDialog(pack.slug);
+          if (history === null) return false;
+          history.scrollIntoView({ block: 'start', inline: 'nearest' });
+          return true;
+        } });
       review = { key: `${context.source}:${context.manifestHash}`,panel }; updateReviews.set(pack.slug,review);
     }
     review?.panel.configure(context); review?.panel.setInstalling(installing); return review?.panel;
   };
   const renderHistoryDialog = (pack: Pick<PackListEntry,'slug' | 'name'>): HTMLElement => {
     const region = doc.createElement('section'); region.setAttribute(PACKS_DIALOG_ATTR,''); region.setAttribute(PACKS_DIALOG_SLUG_ATTR,pack.slug);
+    region.className = 'packs-release-history';
     region.setAttribute('role','region'); region.setAttribute('aria-label',`Release history for ${pack.name}`);
-    const heading = doc.createElement('h4'); heading.textContent = `Release history for ${pack.name}`; region.append(heading);
+    region.tabIndex = -1;
+    const header = doc.createElement('header');
+    header.className = 'packs-release-history-header';
+    const heading = doc.createElement('h4');
+    heading.className = 'packs-dialog-heading';
+    heading.textContent = `Release history for ${pack.name}`;
+    const close = doc.createElement('button');
+    close.type = 'button';
+    close.innerHTML = renderActionLabel('close', 'Close release history');
+    close.className = 'rx-btn rx-btn-secondary rx-btn-sm';
+    close.setAttribute(PACKS_DIALOG_CANCEL_BTN_ATTR,'');
+    close.disabled = installing;
+    close.onclick = closeDialog;
+    header.append(heading,close);
+    region.append(header);
     const review = updateReviewFor(pack,{ manifestHash: '',source: 'bundled',historyOnly: true },true); if (review) region.append(review.element);
-    const close = doc.createElement('button'); close.type = 'button'; close.innerHTML = renderActionLabel('close', 'Close release history'); close.className = 'rx-btn rx-btn-secondary rx-btn-sm';
-    close.setAttribute(PACKS_DIALOG_CANCEL_BTN_ATTR,''); close.disabled = installing; close.onclick = closeDialog; region.append(close);
     region.onkeydown = event => { if (event.key === 'Escape' && !installing) { event.preventDefault(); closeDialog(); } };
     return region;
   };
@@ -3669,7 +3777,7 @@ export const mountPacksPanel = (
   };
   const appendHistoryAction = (parent: HTMLElement, slug: string): void => {
     const history = doc.createElement('button'); history.type = 'button'; history.textContent = 'Release history';
-    history.className = 'rx-btn rx-btn-secondary rx-btn-sm'; history.setAttribute('data-pack-release-history',slug);
+    history.className = 'rx-btn rx-btn-secondary rx-btn-sm'; history.setAttribute(PACKS_RELEASE_HISTORY_BTN_ATTR,slug);
     history.disabled = installing || deleting; history.onclick = () => openDialog(slug,'history'); parent.append(history);
   };
   // A retained local release remains usable when a catalog entry was withdrawn
@@ -3680,7 +3788,11 @@ export const mountPacksPanel = (
       appendHistoryAction(wrapper,slug);
       if (dialogOpenFor === slug && historyDialog) wrapper.append(renderHistoryDialog({ slug,name: findPackBySlug(slug)?.name ?? slug }));
     }
-    if (opts.packRemovalCaller) renderReviewedRemovalControls(wrapper,slug);
+    if (opts.packRemovalCaller) {
+      const workspace = makeDesktopRemovalWorkspace(slug);
+      renderReviewedRemovalControls(workspace ?? wrapper, slug);
+      if (workspace !== null) wrapper.appendChild(workspace);
+    }
   };
   const renderDialog = (
     // ⛔ RESOLVED pack — it must carry a manifest. `packs.list` forwards one only
@@ -3715,10 +3827,17 @@ export const mountPacksPanel = (
       updateReviewFor(pack,{ source,manifestHash: installPreview.update_tests.manifest_hash,historyOnly: false },installPreview.update_tests.managed);
     }
     const updateReview = updateReviews.get(pack.slug)?.panel; updateReview?.setInstalling(installing);
+    const updateControls = updateReview?.placeControls(
+      opts.scrollRoot !== undefined && desktopReviewMedia?.matches === true,
+    );
     // D-321 C1 — the programs it runs, as the pack page's Programs block read them.
     const programs = packPrograms.toolsFor(pack.slug);
     return renderPacksInstallDialog({
-      ...(updateReview ? { updateTests: { element: updateReview.element,blocked: updateReview.blocked() } } : {}),
+      ...(updateReview ? { updateTests: {
+        element: updateReview.element,
+        blocked: updateReview.blocked(),
+        ...(updateControls ? { sidebar: updateControls } : {}),
+      } } : {}),
       ...(programs !== null && programs.length > 0 ? { programs } : {}),
       document: doc,
       pack,
@@ -3834,7 +3953,9 @@ export const mountPacksPanel = (
     item: HTMLElement,
     pack: PackListEntry,
     grantOverlap: PackGrantOverlap | undefined,
+    removalWorkspace: HTMLElement | null,
   ): void => {
+    const removalDisclosures = removalWorkspace === null ? item : doc.createElement('div');
     // ── Install OR Delete affordance ───────────────────────────────
     // Install surfaces on non-installed packs (Slice A); Delete surfaces
     // on installed packs (Slice B) — INCLUDING foundation packs since
@@ -3867,7 +3988,7 @@ export const mountPacksPanel = (
       warn.setAttribute('role', 'alert');
       warn.className = 'packs-row-delete-foundation-warn';
       warn.textContent = COPY.foundation_delete_warning;
-      item.appendChild(warn);
+      removalDisclosures.appendChild(warn);
     }
     // Slice G — symmetric body-grant disclosure on the Delete confirm
     // strip. Mirrors the install dialog's DD#4 callout: install shows
@@ -3892,7 +4013,7 @@ export const mountPacksPanel = (
       // It arrives after the confirmation opened, so a screen reader is told.
       removes.setAttribute('role', 'status');
       removes.textContent = deleteRemoves.text;
-      item.appendChild(removes);
+      removalDisclosures.appendChild(removes);
     }
     const grants = pack.body_visibility_grant_keys;
     const showDeleteBodyGrants =
@@ -3901,7 +4022,7 @@ export const mountPacksPanel = (
       const grantsHeading = doc.createElement('p');
       grantsHeading.className = 'packs-row-delete-body-heading';
       grantsHeading.textContent = COPY.delete_body_grants_label;
-      item.appendChild(grantsHeading);
+      removalDisclosures.appendChild(grantsHeading);
       const grantsList = doc.createElement('ul');
       grantsList.setAttribute(PACKS_ROW_DELETE_BODY_GRANT_LIST_ATTR, '');
       grantsList.className = 'packs-row-delete-body-list';
@@ -3911,7 +4032,7 @@ export const mountPacksPanel = (
         li.textContent = key;
         grantsList.appendChild(li);
       }
-      item.appendChild(grantsList);
+      removalDisclosures.appendChild(grantsList);
     }
     // Slice J — cross-pack body-grant overlap disclosure (uninstall
     // side). Renders directly under the Slice G body-grant release
@@ -3950,7 +4071,7 @@ export const mountPacksPanel = (
         overlapList.appendChild(li);
       }
       overlapSection.appendChild(overlapList);
-      item.appendChild(overlapSection);
+      removalDisclosures.appendChild(overlapSection);
     }
     if (showInstall || showDelete) {
       const footer = doc.createElement('footer');
@@ -4035,8 +4156,10 @@ export const mountPacksPanel = (
         footer.appendChild(installBtn);
       }
 
-      if (showDelete && opts.packRemovalCaller) renderReviewedRemovalControls(footer,pack.slug);
-      else if (showDelete) {
+      if (showDelete && opts.packRemovalCaller) {
+        renderReviewedRemovalControls(removalWorkspace ?? footer, pack.slug,
+          removalWorkspace === null ? undefined : removalDisclosures);
+      } else if (showDelete) {
         // Slice B — three visual states keyed off `confirmingDeleteFor`
         // + `deleting` (mirrors SI Slice 1.5's per-row Delete strip):
         //   default:    [Delete]
@@ -4117,7 +4240,7 @@ export const mountPacksPanel = (
         }
       }
 
-      item.appendChild(footer);
+      if (showInstall || removalWorkspace === null) item.appendChild(footer);
     }
   };
 
@@ -4390,13 +4513,15 @@ export const mountPacksPanel = (
     }
     const actions = doc.createElement('div');
     actions.className = 'packs-detail-actions';
-    appendPackActions(actions, pack, grantOverlap);
+    const removalWorkspace = makeDesktopRemovalWorkspace(pack.slug);
+    appendPackActions(actions, pack, grantOverlap, removalWorkspace);
     if (opts.packUpdateCaller && (pack.installed || pack.installed_any_version)) {
       appendHistoryAction(actions,pack.slug);
     }
     appendKitchenEditAction(actions, pack);
     identity.appendChild(actions);
     wrapper.appendChild(identity);
+    if (removalWorkspace?.firstChild) wrapper.appendChild(removalWorkspace);
     // Inline consent dialog directly under the Install affordance.
     //
     // ⛔ Gated on the manifest, not just on `dialogOpenFor`. An uninstalled pack
@@ -5195,6 +5320,9 @@ export const mountPacksPanel = (
       if (activeOwned) restorePrograms = packProgramsFocusOf(activeElement);
       if (activeOwned) restoreResourceAccess = packResourceAccessFocusOf(activeElement);
     }
+    const restoreConnectionDefault = activeOwned && activeElement !== null
+      ? activeElement.getAttribute(PACK_CONNECTIONS_DEFAULT_FOCUS_ATTR)
+      : null;
     // A Programs action still in flight keeps its place, unless focus has since
     // gone somewhere else on purpose.
     const focusLost = activeElement === null
@@ -5203,7 +5331,8 @@ export const mountPacksPanel = (
     pendingProgramsFocus = null;
     if (restoreResourceAccess === null && focusLost) restoreResourceAccess = pendingResourceAccessFocus;
     pendingResourceAccessFocus = null;
-    const repairFocus = installationRepair?.focusKey() ?? null;
+    const localRepair = opts.repairPlacement === undefined ? installationRepair : undefined;
+    const repairFocus = localRepair?.focusKey() ?? null;
     if (removalFocus !== null && restoreDeleteAction === null) restoreDeleteAction = { kind: 'confirm', slug: removalFocus.slug };
     clearChildren();
     switch (state) {
@@ -5217,9 +5346,12 @@ export const mountPacksPanel = (
         renderError();
         break;
     }
-    if (installationRepair && selectedSlug === null) {
-      wrapper.appendChild(installationRepair.element);installationRepair.refresh();installationRepair.restoreFocus(repairFocus);
+    if (localRepair && selectedSlug === null) {
+      wrapper.append(localRepair.opener, localRepair.element);
+      localRepair.refresh();
+      localRepair.restoreFocus(repairFocus);
     }
+    placeReview();
     if (restoreListRetry) {
       focusPanelElement(
         findBtn(PACKS_RETRY_BTN_ATTR)
@@ -5265,6 +5397,10 @@ export const mountPacksPanel = (
           (target as HTMLInputElement).setSelectionRange?.(restoreResourceAccess.selection.start, restoreResourceAccess.selection.end);
         }
       } else pendingResourceAccessFocus = restoreResourceAccess;
+    } else if (restoreConnectionDefault !== null) {
+      focusPanelElement(findPanelElement((element) =>
+        element.getAttribute?.(PACK_CONNECTIONS_DEFAULT_FOCUS_ATTR) === restoreConnectionDefault,
+      ));
     } else if (restorePrograms !== null) {
       let target: HTMLElement | null = null;
       for (const matches of packProgramsFocusTargets(restorePrograms)) {
@@ -5321,6 +5457,20 @@ export const mountPacksPanel = (
   // Initial paint — `refreshRows()` triggers `transitionTo('loading')`
   // which short-circuits (state already === 'loading'), so the explicit
   // `render()` is the only painter of the initial loading state.
+  const onReviewLayoutChange = (): void => {
+    const update = opts.scrollRoot !== undefined && dialogOpenFor !== null && !historyDialog
+      ? updateReviews.get(dialogOpenFor)?.panel
+      : undefined;
+    if (update === undefined && (opts.packRemovalCaller === undefined || confirmingDeleteFor === null)) return;
+    const focused = doc.activeElement as HTMLElement | null;
+    const reveal = focused !== null && update?.owns(focused);
+    render();
+    if (reveal && doc.activeElement === focused) {
+      const target = focused.closest('[data-pack-update-ack-label]') ?? focused;
+      target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  };
+  desktopReviewMedia?.addEventListener?.('change', onReviewLayoutChange);
   render();
   void refreshRows();
 
@@ -5434,6 +5584,7 @@ export const mountPacksPanel = (
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      desktopReviewMedia?.removeEventListener?.('change', onReviewLayoutChange);
       for (const review of updateReviews.values()) review.panel.dispose(); updateReviews.clear();
       for (const review of removalReviews.values()) review.dispose();removalReviews.clear();
       installationRepair?.dispose();
@@ -5851,6 +6002,7 @@ export const PACKS_PANEL_STYLES = `
   justify-content: flex-end;
   gap: 8px;
 }
+[${PACKS_PANEL_ATTR}] .packs-removal-actions > .rx-btn,
 [${PACKS_PANEL_ATTR}] .packs-row-footer > .rx-btn {
   box-sizing: border-box;
   min-width: 0;
@@ -5858,6 +6010,14 @@ export const PACKS_PANEL_STYLES = `
   min-height: 40px;
   flex: 0 0 auto;
 }
+[${PACKS_PANEL_ATTR}] .packs-removal-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+[${PACKS_PANEL_ATTR}] .packs-removal-cancel { align-self: flex-end; }
+[${PACKS_PANEL_ATTR}] .packs-removal-guidance { display: none; }
 [${PACKS_PANEL_ATTR}] [${PACKS_ROW_DELETE_CONFIRM_BTN_ATTR}][aria-disabled="true"],
 [${PACKS_PANEL_ATTR}] [${PACKS_ROW_DELETE_CANCEL_BTN_ATTR}][aria-disabled="true"] {
   cursor: wait;
@@ -5882,10 +6042,17 @@ export const PACKS_PANEL_STYLES = `
   border-radius: 14px;
   box-shadow: 0 14px 36px rgba(24, 24, 27, 0.07);
 }
+[${PACKS_PANEL_ATTR}] .packs-dialog-review > *,
 [${PACKS_PANEL_ATTR}] [${PACKS_DIALOG_ATTR}] > * {
   min-width: 0;
   max-width: 100%;
 }
+[${PACKS_PANEL_ATTR}] .packs-dialog-review {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+[${PACKS_PANEL_ATTR}] .packs-dialog-decision-note { display: none; }
 [${PACKS_PANEL_ATTR}] .packs-dialog-eyebrow {
   margin: 0;
   color: var(--accent);

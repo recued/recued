@@ -33,6 +33,8 @@
 import type Database from 'better-sqlite3';
 import {
   decodeUploadChunkFrame,
+  isFileVersionUpdateTarget,
+  RpcError,
   UPLOAD_FRAME_HEADER_OFFSET,
   UPLOAD_FRAME_MAX_HEADER_BYTES,
   type UploadChunkAck,
@@ -40,7 +42,9 @@ import {
   type UploadProbeRpcResponse,
   type UploadFinalizeRpcResponse,
   type UploadDeleteRpcResponse,
+  type FileVersionUpdateTarget,
 } from '@recued/contracts';
+import type { DiskRoom } from '@recued/storage-gate';
 
 import type { BlobStore } from '../storage/blob-store.js';
 import {
@@ -58,11 +62,11 @@ import {
 
 /** Per-upload POLICY ceiling for the authenticated webclient owner — the
  *  absolute hard max on a single file (matching the reception drop hard max),
- *  independent of live storage. The EFFECTIVE create cap is the smaller of this
- *  and the finalize target's live gate headroom (`availableBytes`, below), so a
- *  file that could never fit the `collection:file:received` quota is rejected at
- *  create rather than after a wasted upload. The core enforces
- *  `declared_size <= effective cap` and acks `size_cap_exceeded`. */
+ *  independent of live storage; over it the create acks `size_cap_exceeded`.
+ *  The other limit is the disk's (D-403): received files have no quota of their
+ *  own, so a file larger than the room the disk has above Recued's floor
+ *  (`diskRoom`, below) acks `insufficient_disk`, at create rather than after a
+ *  wasted upload. The core enforces `declared_size <= the smaller of the two`. */
 export const WEBCLIENT_UPLOAD_SIZE_CAP_BYTES = 1024 * 1024 * 1024; // 1 GiB
 
 /** Max accepted size of ONE binary `/ws/upload` frame: the largest chunk
@@ -89,6 +93,7 @@ export interface WebclientUploadCreateInput {
   readonly declared_size: number;
   readonly mime_reported: string;
   readonly fingerprint?: string | null;
+  readonly file_update?: FileVersionUpdateTarget;
   readonly now?: number;
 }
 
@@ -140,18 +145,17 @@ export interface CreateWebclientUploadServiceOptions {
   readonly mintUploadId?: () => string;
   /** Override the per-upload size cap (tests / future per-owner config). */
   readonly sizeCapBytes?: number;
-  /** The finalize surface's user-content capacity (bytes) — the
-   *  `collection:file:received` gate's `available` (quota - reserve), read live
-   *  so a reconfigured quota takes effect. When provided, the effective
-   *  per-create cap is `min(sizeCapBytes, availableBytes())`, so a single file
-   *  too large to EVER fit the surface is rejected at create (acked
-   *  `size_cap_exceeded`) instead of being stored over-quota. This is a
-   *  per-FILE ceiling, not a usage-aware total-budget admission: the file
-   *  ingest path accounts bytes and never rejects, leaving total-storage
-   *  pressure to the gate's accounting + pressure machinery (uniform across
-   *  every ingest source). Omitted on dbless boots / tests → only the static
-   *  policy cap applies. */
-  readonly availableBytes?: () => number;
+  /** D-403 — the room the server's disk has above Recued's floor
+   *  (`storage/disk-room.ts`), read at each create. Received files have no quota
+   *  of their own: they take what the disk allows. A file larger than that room,
+   *  or any file once the disk is at the floor, is refused at create (acked
+   *  `insufficient_disk`) rather than stored into the room an update and a
+   *  compaction need. Only this upload path asks: the other ways a file arrives
+   *  (mail attachments, drops, messenger media) account their bytes and never
+   *  refuse, and mail's attachments wait with its sync at the floor. A disk that
+   *  cannot be measured (`headroom: null`), a room that throws, or no room at all
+   *  (dbless boots, tests) leaves only the policy cap. */
+  readonly diskRoom?: () => DiskRoom;
   /** Override the session TTL (tests inject a short window; production uses the
    *  shared `UPLOAD_SESSION_TTL_MS` default in the store). */
   readonly ttlMs?: number;
@@ -162,8 +166,27 @@ export const createWebclientUploadService = (
 ): WebclientUploadService => {
   const { db, blobs, uploadsRoot, inboundFileCollection, log } = options;
   const sizeCapBytes = options.sizeCapBytes ?? WEBCLIENT_UPLOAD_SIZE_CAP_BYTES;
+  /** What one upload may take from the disk now: nothing at the floor, else the room above it;
+   *  `undefined` when the disk is not measured (a probe failing is not the disk filling). */
+  const diskRoomForUpload = (): number | undefined => {
+    let room: DiskRoom | undefined;
+    try { room = options.diskRoom?.(); } catch { return undefined; }
+    if (room === undefined) return undefined;
+    if (room.level === 'full') return 0;
+    return room.headroom === null || !Number.isFinite(room.headroom) ? undefined : Math.max(0, room.headroom);
+  };
 
   const store: UploadSessionStore = createUploadSessionStore(db);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS file_version_upload_receipts (
+      upload_id TEXT PRIMARY KEY, scope_key TEXT NOT NULL, expires_at INTEGER NOT NULL,
+      record_id TEXT NOT NULL, content_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_file_version_upload_receipts_expiry ON file_version_upload_receipts (expires_at);
+  `);
+  const receipt = (uploadId: string, scopeKey: string, now: number): WebclientUploadFinalizeResult | undefined =>
+    db.prepare(`SELECT record_id,content_hash,size_bytes FROM file_version_upload_receipts
+      WHERE upload_id=? AND scope_key=? AND expires_at>?`).get(uploadId, scopeKey, now) as WebclientUploadFinalizeResult | undefined;
 
   // Webclient finalize: the scratch is already content-addressed in the CAS by
   // the core's `putFile`, so ingest a pre-stored `cas` storage_ref. `source_id`
@@ -174,6 +197,19 @@ export const createWebclientUploadService = (
   const finalize = async (
     input: UploadFinalizeInput,
   ): Promise<WebclientUploadFinalizeResult> => {
+    const { session, content_hash, size_bytes } = input;
+    if (session.file_update) {
+      const committed = receipt(session.upload_id, session.scope_key, options.now?.() ?? Date.now());
+      if (committed) return committed;
+      if (!inboundFileCollection.updateLibraryFile) throw new RpcError('not_configured', 'Updating library files is unavailable.', 503);
+      const result = { record_id: session.file_update.record_id, content_hash, size_bytes };
+      await inboundFileCollection.updateLibraryFile(session.file_update, { upload_id: session.upload_id,
+        filename: session.filename, mime_type: session.mime_reported, content_hash, size_bytes }, () => {
+        db.prepare('INSERT INTO file_version_upload_receipts VALUES (?,?,?,?,?,?)').run(
+          session.upload_id, session.scope_key, session.expires_at, result.record_id, content_hash, size_bytes);
+      });
+      return result;
+    }
     const record = await inboundFileCollection.ingest({
       storage_ref: { kind: 'cas', blob_hash: input.content_hash },
       content_hash: input.content_hash,
@@ -212,15 +248,18 @@ export const createWebclientUploadService = (
 
   return {
     async create(input) {
+      if (input.file_update !== undefined) {
+        if (!isFileVersionUpdateTarget(input.file_update)) throw new RpcError('bad_request', 'Review the file and choose how to update it.', 400);
+        const lifecycle = inboundFileCollection.attachmentLifecycle;
+        if (!lifecycle || !inboundFileCollection.updateLibraryFile)
+          throw new RpcError('not_configured', 'Updating library files is unavailable.', 503);
+        lifecycle.requireLibraryRevision(input.file_update.record_id, input.file_update.revision);
+      }
       // The effective ceiling is the smaller of the owner policy cap and the
-      // finalize surface's user-content capacity (D-172 size-cap alignment) —
-      // reject a file too big to ever fit the surface up front, rather than
-      // storing it over-quota.
-      const capacity = options.availableBytes?.();
-      const effectiveCap =
-        capacity === undefined
-          ? sizeCapBytes
-          : Math.min(sizeCapBytes, Math.max(0, capacity));
+      // disk's room above Recued's floor (D-403), so a file the disk has no
+      // room for is refused up front rather than after its bytes arrive.
+      const room = diskRoomForUpload();
+      const effectiveCap = room === undefined ? sizeCapBytes : Math.min(sizeCapBytes, room);
       const result = await core.create({
         scope_kind: 'webclient',
         scope_key: input.scope_key,
@@ -229,12 +268,17 @@ export const createWebclientUploadService = (
         mime_reported: input.mime_reported,
         size_cap_bytes: effectiveCap,
         ...(input.fingerprint !== undefined ? { fingerprint: input.fingerprint } : {}),
+        ...(input.file_update ? { file_update: input.file_update } : {}),
         ...(input.now !== undefined ? { now: input.now } : {}),
       });
       if (result.ok) return { status: 'created', upload_id: result.upload_id };
+      // Within the policy cap, a file refused for its size was refused for the disk's room: say so.
+      const reason = result.reason === 'size_cap_exceeded' && input.declared_size <= sizeCapBytes
+        ? 'insufficient_disk' as const
+        : result.reason;
       return {
         status: 'rejected',
-        reason: result.reason,
+        reason,
         ...(result.detail !== undefined ? { detail: result.detail } : {}),
       };
     },
@@ -255,6 +299,12 @@ export const createWebclientUploadService = (
     },
 
     async finalize(input) {
+      const now = input.now ?? options.now?.() ?? Date.now();
+      const completed = receipt(input.upload_id, input.scope_key, now);
+      if (completed) {
+        if (ownedSession(input.upload_id, input.scope_key)) await core.delete(input.upload_id);
+        return { status: 'finalized', ...completed };
+      }
       if (!ownedSession(input.upload_id, input.scope_key)) {
         return { status: 'gone', reason: 'not_found' };
       }
@@ -273,6 +323,8 @@ export const createWebclientUploadService = (
       if (r.reason === 'incomplete') {
         return { status: 'pending', reason: 'incomplete', offset: r.offset };
       }
+      const committed = receipt(input.upload_id, input.scope_key, now);
+      if (committed) return { status: 'finalized', ...committed };
       return { status: 'gone', reason: r.reason };
     },
 
@@ -312,6 +364,7 @@ export const createWebclientUploadService = (
     },
 
     async sweepExpired(input) {
+      db.prepare('DELETE FROM file_version_upload_receipts WHERE expires_at<=?').run(input?.now ?? options.now?.() ?? Date.now());
       const r = await core.sweepExpired(input);
       return { reaped: r.reaped, orphans: r.orphans };
     },

@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -80,6 +80,84 @@ beforeEach(() => {
   service = createMailWorkService(deps);
 });
 afterEach(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+
+describe('D-408 — a thread\'s Chat, seen from either side', () => {
+  it('says whether an email\'s thread has a Chat with history, and links nothing by asking', async () => {
+    let history = false;
+    service = createMailWorkService({ ...deps, mailboxIncarnation: () => 'work-v1', hasInvestigation: async () => history });
+    const seed = { slug: 'work', record_id: 'seed' };
+    await expect(service.threadChatStatus({ email: seed })).resolves.toEqual({ state: 'none' });
+    expect(db.prepare('SELECT COUNT(*) AS rows FROM mail_thread_chats').get()).toEqual({ rows: 0 });
+    const linked = await service.threadChat({ email: seed });
+    if (linked.state !== 'ready') throw new Error('Expected a linked Chat');
+    await expect(service.threadChatStatus({ email: seed }))
+      .resolves.toEqual({ state: 'linked', chat_session_id: linked.chat_session_id, has_messages: false });
+    history = true;
+    mail.set('later', message('later', 'client', 'Any update?', 900));
+    // Another email of the same thread finds the same Chat.
+    await expect(service.threadChatStatus({ email: { slug: 'work', record_id: 'later' } }))
+      .resolves.toEqual({ state: 'linked', chat_session_id: linked.chat_session_id, has_messages: true });
+    // Another thread, and a reconnected mailbox, have none.
+    await expect(service.threadChatStatus({ email: { slug: 'work', record_id: 'coworker' } })).resolves.toEqual({ state: 'none' });
+    service = createMailWorkService({ ...deps, mailboxIncarnation: () => 'work-v2', hasInvestigation: async () => history });
+    await expect(service.threadChatStatus({ email: seed })).resolves.toEqual({ state: 'none' });
+  });
+
+  it('gives a Chat its threads with what arrived after its last answer, and a branch its original\'s', async () => {
+    let lastAnswer: number | undefined;
+    const origins: Record<string, string> = {};
+    service = createMailWorkService({ ...deps, mailboxIncarnation: () => 'work-v1',
+      chatBranchOrigin: id => origins[id], chatLastAnswerAt: async () => lastAnswer });
+    mail.set('reply', message('reply', 'client', 'Here is our counter-offer.', 500));
+    mail.set('again', message('again', 'client', 'Did you see it?', 800));
+    const linked = await service.threadChat({ email: { slug: 'work', record_id: 'seed' } });
+    if (linked.state !== 'ready') throw new Error('Expected a linked Chat');
+    const thread = { slug: 'work', thread_id: 'client', subject: 'Acme revised offer', latest: { slug: 'work', record_id: 'again' },
+      latest_from: 'client@example.test', latest_received_at: 800, message_count: 3 };
+    // No answer yet: nothing is counted as new.
+    await expect(service.chatThreads({ session_id: linked.chat_session_id })).resolves.toEqual({ threads: [thread] });
+    lastAnswer = 400;
+    await expect(service.chatThreads({ session_id: linked.chat_session_id }))
+      .resolves.toEqual({ threads: [{ ...thread, new_since_answer: 2 }] });
+    origins.branch = linked.chat_session_id;
+    await expect(service.chatThreads({ session_id: 'branch' }))
+      .resolves.toEqual({ threads: [{ ...thread, new_since_answer: 2 }], inherited: true });
+    await expect(service.chatThreads({ session_id: 'unrelated' })).resolves.toEqual({ threads: [] });
+    await expect(service.chatThreads({ session_id: '' })).rejects.toMatchObject({ code: 'bad_request' });
+  });
+
+  it('remembers the reply draft handed to a thread\'s Chat, at its revision, and shows it in the Chat\'s threads', async () => {
+    service = createMailWorkService({ ...deps, mailboxIncarnation: () => 'work-v1', chatLastAnswerAt: async () => undefined });
+    const email = { slug: 'work', record_id: 'seed' };
+    const draft_id = 'mad_00000000-0000-4000-8000-000000000001';
+    // No Chat yet: handing the draft links one, as "Chat about this" would.
+    const linked = await service.reviseDraft({ email, draft_id, revision: 1 });
+    if (linked.state !== 'ready') throw new Error('Expected a linked Chat');
+    await expect(service.threadChat({ email })).resolves.toMatchObject({ state: 'ready', chat_session_id: linked.chat_session_id });
+    await expect(service.chatThreads({ session_id: linked.chat_session_id }))
+      .resolves.toMatchObject({ threads: [{ thread_id: 'client', revising_draft: { draft_id, revision: 1 } }] });
+    // A later revision replaces it.
+    await service.reviseDraft({ email, draft_id, revision: 2 });
+    await expect(service.chatThreads({ session_id: linked.chat_session_id }))
+      .resolves.toMatchObject({ threads: [{ revising_draft: { draft_id, revision: 2 } }] });
+    // A thread nobody handed a draft to shows none.
+    const other = await service.threadChat({ email: { slug: 'work', record_id: 'coworker' } });
+    if (other.state !== 'ready') throw new Error('Expected a linked Chat');
+    expect((await service.chatThreads({ session_id: other.chat_session_id })).threads[0]).not.toHaveProperty('revising_draft');
+    await expect(service.reviseDraft({ email, draft_id: 'not-a-draft', revision: 1 })).rejects.toMatchObject({ status: 400 });
+    await expect(service.reviseDraft({ email, draft_id, revision: 0 })).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(makeMailWorkRpcHandlers(service)!.handlers['mail.work.revise_draft']({ email, draft_id, revision: 3 },
+      { client_kind: 'bridge', instance_id: 'bridge-1' } as WsClient)).rejects.toMatchObject({ code: 'unauthorized' });
+  });
+
+  it('serves both only to a paired webclient', async () => {
+    const handlers = makeMailWorkRpcHandlers(service)!.handlers;
+    const stranger = { client_kind: 'bridge', instance_id: 'bridge-1' } as WsClient;
+    await expect(handlers['mail.work.thread_chat_status']({ email: { slug: 'work', record_id: 'seed' } }, stranger))
+      .rejects.toMatchObject({ code: 'unauthorized' });
+    await expect(handlers['mail.work.chat_threads']({ session_id: 'chat' }, stranger)).rejects.toMatchObject({ code: 'unauthorized' });
+  });
+});
 
 describe('following work from email', () => {
   it('stores the native source plan with separate phone provenance, exact qualifications and scoped contact approval', async () => {
@@ -313,13 +391,82 @@ describe('following work from email', () => {
     expect(results[0]!.work.id).toBe(results[1]!.work.id);
     expect((await service.list()).works).toHaveLength(1);
   });
-  it('requires a choice when several investigations share the exact conversation', async () => {
+  it('remembers which legacy investigation both actions should open', async () => {
     const first = await create(); const secondWork = await create();
-    expect((await service.list({ email: { slug: 'work', record_id: 'seed' } })).works.map(work => work.id).sort())
+    const email = { slug: 'work', record_id: 'seed' };
+    const choice = await service.threadChat({ email });
+    expect(choice.state === 'choose' && choice.works.map(work => work.id).sort())
       .toEqual([first.work.id, secondWork.work.id].sort());
-    await expect(service.create({ request_id: randomUUID(), email: { slug: 'work', record_id: 'seed' } }))
+    await expect(service.create({ request_id: randomUUID(), email }))
       .rejects.toMatchObject({ code: 'conflict' });
-    expect((await create()).work.id).not.toBe(first.work.id);
+    await expect(service.threadChat({ email, work_id: secondWork.work.id }))
+      .resolves.toMatchObject({ state: 'ready', chat_session_id: secondWork.chat_session_id });
+    await expect(service.threadChat({ email, work_id: first.work.id })).rejects.toMatchObject({ code: 'conflict' });
+    const reopened = createMailWorkService({ ...deps, store: createMailWorkStore(db, codec) });
+    await expect(reopened.threadChat({ email }))
+      .resolves.toMatchObject({ state: 'ready', chat_session_id: secondWork.chat_session_id });
+    await expect(reopened.create({ request_id: randomUUID(), email }))
+      .resolves.toMatchObject({ existing_work: true, work: { id: secondWork.work.id }, chat_session_id: secondWork.chat_session_id });
+    expect((await reopened.list()).works).toHaveLength(2);
+  });
+  it('links two messages in one mailbox to one Chat and can follow the already linked conversation', async () => {
+    let workEnrollment = 'work-first';
+    service = createMailWorkService({ ...deps, mailboxIncarnation: slug => slug === 'work' ? workEnrollment : 'other' });
+    mail.set('later', message('later', 'client', 'The revised offer is ready.', 900));
+    const first = { slug: 'work', record_id: 'seed' };
+    const later = { slug: 'work', record_id: 'later' };
+    const [one, two] = await Promise.all([service.threadChat({ email: first }), service.threadChat({ email: later })]);
+    expect(one).toMatchObject({ state: 'ready' });
+    expect(two).toEqual(one);
+    expect((await service.list()).works).toEqual([]);
+    if (one.state !== 'ready') throw new Error('Expected a linked Chat');
+    await expect(service.create({ request_id: randomUUID(), email: later }))
+      .resolves.toMatchObject({ chat_session_id: one.chat_session_id, work: { threads: [{ seed_record_id: 'later' }] } });
+    second.set('seed', message('seed'));
+    const other = await service.threadChat({ email: { ...first, slug: 'personal' } });
+    expect(other).toMatchObject({ state: 'ready' });
+    expect(other).not.toMatchObject({ chat_session_id: one.chat_session_id });
+    const noPicks = async () => [];
+    const readLinked = await service.linkedChatThreadReader(one.chat_session_id, noPicks);
+    await expect(readLinked!()).resolves.toMatchObject([{ slug: 'work', thread_id: 'client' }]);
+    workEnrollment = 'work-reconnected';
+    await expect(readLinked!()).resolves.toEqual([]);
+    const replaced = await service.threadChat({ email: later });
+    expect(replaced).toMatchObject({ state: 'ready' });
+    expect(replaced).not.toMatchObject({ chat_session_id: one.chat_session_id });
+    await expect(service.linkedChatThreadReader(one.chat_session_id, noPicks)).resolves.toBeNull();
+  });
+  it('recovers a link saved before reverse lookup from an exact prior email pick', async () => {
+    db.exec(`DROP TABLE mail_thread_chats;
+      CREATE TABLE mail_thread_chats (thread_key TEXT PRIMARY KEY, enrollment TEXT NOT NULL, ciphertext TEXT NOT NULL);`);
+    const chat_session_id = randomUUID();
+    const thread_key = createHash('sha256').update(JSON.stringify(['work', 'client', null])).digest('hex');
+    const enrollment = createHash('sha256').update('').digest('hex');
+    const ciphertext = await codec.seal({ thread_key, enrollment, chat_session_id });
+    db.prepare('INSERT INTO mail_thread_chats VALUES(?,?,?)').run(thread_key, enrollment, ciphertext);
+    const reopened = createMailWorkService({ ...deps, store: createMailWorkStore(db, codec) });
+    const prior = vi.fn(async () => [{ slug: 'personal', record_id: 'seed' }, { slug: 'work', record_id: 'seed' }]);
+    const locator = { slug: 'work', seed_record_id: 'seed', thread_id: 'client' };
+    const readLinked = await reopened.linkedChatThreadReader(chat_session_id, prior);
+    expect(prior).not.toHaveBeenCalled();
+    await expect(readLinked!()).resolves.toEqual([locator]);
+    await expect(readLinked!()).resolves.toEqual([locator]);
+    expect(prior).toHaveBeenCalledTimes(1);
+    await expect(reopened.threadChat({ email: { slug: 'work', record_id: 'seed' } }))
+      .resolves.toMatchObject({ state: 'ready', chat_session_id });
+  });
+  it('recovers an older followed-work link even if its starting email has been removed', async () => {
+    const saved = await create();
+    const chat_session_id = saved.chat_session_id;
+    const thread_key = createHash('sha256').update(JSON.stringify(['work', 'client', null])).digest('hex');
+    const enrollment = createHash('sha256').update('').digest('hex');
+    const encrypted = await codec.seal({ thread_key, enrollment, chat_session_id });
+    db.prepare('INSERT INTO mail_thread_chats (thread_key,enrollment,ciphertext) VALUES(?,?,?)')
+      .run(thread_key, enrollment, encrypted);
+    mail.set('arrival', message('arrival', 'client', 'A new message remains.', 500));
+    mail.delete('seed');
+    const readLinked = await service.linkedChatThreadReader(chat_session_id, async () => []);
+    await expect(readLinked!()).resolves.toEqual([{ slug: 'work', seed_record_id: 'seed', thread_id: 'client' }]);
   });
   it('looks beyond the first list page and does not match by subject alone', async () => {
     const first = await create();

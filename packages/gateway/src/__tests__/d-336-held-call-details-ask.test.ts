@@ -137,13 +137,33 @@ describe('D-336 §52 — a single held call lists what it changes', () => {
     const batch = textOf({ held_details: ROWS }, {
       batch: {
         batch_id: 'b1',
+        payload_version: 2,
+        items: [
+          { member_id: 'm1', canonical_payload_hash: 'h1', summary: 'contact_id: 51' },
+          { member_id: 'm2', canonical_payload_hash: 'h2', summary: 'contact_id: 52' },
+        ],
+        unit: { kind: 'run', id: 'run-1' },
+      },
+    });
+    expect(batch).toContain('1. contact_id: 51');
+    expect(batch).toContain('2. contact_id: 52');
+    expect(batch).not.toContain('- Contact ID:');
+    // D-409 (found live, slice 5) — a batch of one is this very call: its recorded rows, never its raw arguments.
+    const one = textOf({ held_details: ROWS }, {
+      batch: {
+        batch_id: 'b1',
         payload_version: 1,
         items: [{ member_id: 'm1', canonical_payload_hash: 'h', summary: 'contact_id: 51' }],
         unit: { kind: 'run', id: 'run-1' },
       },
     });
-    expect(batch).toContain('  contact_id: 51');
-    expect(batch).not.toContain('- Contact ID:');
+    expect(one).toContain('- Contact ID: Mia Whitfield (HubSpot Contact)');
+    expect(one).not.toContain('  contact_id: 51');
+    // …and its raw arguments still, when it recorded no rows.
+    expect(textOf({}, {
+      batch: { batch_id: 'b1', payload_version: 1, unit: { kind: 'run', id: 'run-1' },
+        items: [{ member_id: 'm1', canonical_payload_hash: 'h', summary: 'contact_id: 51' }] },
+    })).toContain('contact_id');
     const cover = textOf({ held_details: ROWS }, {
       foreach_cover: {
         total: 2,

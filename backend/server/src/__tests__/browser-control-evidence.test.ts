@@ -23,6 +23,15 @@ it('names the native operation, exact option values and current checked state', 
     { ref: 'e4', kind: 'radio', group: 'priority', checked: false },
   ] });
 });
+it('keeps the authored label separate from a value derived from the option body', () => {
+  const html = '<select ref="e1" aria-label="Dispatch lane"><option label="North depot" selected>Route record</option>'
+    + '<option label="South depot" value="S04">Route record</option></select>';
+  expect(evidence(html)?.items[0]?.options).toEqual([
+    { label: 'North depot', value: 'Route record', selected: true, disabled: false },
+    { label: 'South depot', value: 'S04', selected: false, disabled: false },
+  ]);
+  expect(outlinePage(html).text).toContain('= "North depot": North depot | South depot');
+});
 it('omits hidden values and structural placeholders and marks incomplete choices', () => {
   const html = '<select ref="e1" multiple aria-label="Tags"><option selected>A &amp; B</option>'
     + '<option hidden>private-hidden-value</option><option data-recued-structural-only>private-placeholder</option>'

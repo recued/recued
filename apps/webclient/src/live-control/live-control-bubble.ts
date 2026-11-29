@@ -45,7 +45,9 @@ import type {
   SessionGrantRevokeRequest,
   SessionGrantView,
 } from '@recued/contracts';
-import { activeEntryOriginWords, activeEntryTitle, isChainRuleLive, passActionNames, shownPassPermits } from '@recued/contracts';
+import {
+  activeEntryOriginWords, activeEntryTitle, chainRecipeRunsLabel, isChainRuleLive, passActionNames, shownPassPermits,
+} from '@recued/contracts';
 import type { BroadcastSubscriber } from '../realtime/subscriber.js';
 import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import type { WebclientReconnectSubscriber } from '../realtime/connection-status.js';
@@ -270,11 +272,14 @@ const passBudgetSummary = (grant: SessionGrantView): string => {
 // Pure helpers — rules (D-348; the Contracts card's wording, compact).
 // ════════════════════════════════════════════════════════════════
 
-/** The request a rule is for, in the owner's words. */
-const chainRuleTitle = (rule: ChainRuleRow): string =>
-  rule.words !== undefined && rule.words.trim() !== ''
+/** The request a rule is for, in the owner's words; a recipe's runs by the recipe and how it is started (D-409
+ *  slice 3). */
+const chainRuleTitle = (rule: ChainRuleRow): string => {
+  if (rule.recipe !== undefined) return chainRecipeRunsLabel(rule.recipe, rule.words);
+  return rule.words !== undefined && rule.words.trim() !== ''
     ? ['“', rule.words.trim(), '”'].join('')
     : 'A request you repeat';
+};
 
 /** "12 of 100 left · until 12/10/2026". Built via join (no interpolation at a space boundary). */
 const chainRuleMeta = (rule: ChainRuleRow): string => [

@@ -59,6 +59,7 @@ const boot = async (page: Page, initial = 'a', pin = false, journey = 'verificat
         classes: [{ id: 'equipment', name: 'Equipment' }] } };
     }
     if (method === 'chat.sessions.list') return { result: { sessions: [...sessions.values()].map(session => ({ ...session, message_count: 1 })) } };
+    if (method === 'mail.work.thread_chat') return { error: { code: 'unknown_method', message: 'Unknown method.' } };
     if (method === 'chat.session.get') return { result: { ...sessions.get(String(args.session_id)), plans: [], quoted_replies_available: true,
       messages: [...Array.from({ length: history }, (_, i) => ({ id: 'earlier-' + i, session_id: args.session_id, role: 'assistant', content: 'Earlier answer ' + i + '. ' + 'Saved conversation context. '.repeat(20), ts: 1, target_server: 'self', picker_at_send: { display_name: 'Self' }, model_used: { provider: 'openai', model_id: 'fixture' } })), ...[...accepted.values()].filter(row => row.session_id === args.session_id).map((row, i) => ({ id: 'user-' + i, session_id: args.session_id,
         role: 'user', content: row.message, ts: 3, target_server: 'self', picker_at_send: { display_name: 'Self' }, model_used: { provider: 'openai', model_id: 'fixture' } }))] } };
@@ -803,7 +804,7 @@ test('D-406 (Q4) — the events among the added records ride the send as calenda
   } finally { f.dispose(); }
 });
 
-test('D-406 (Q5) — "Chat about this" on an email opens a new chat with it added, and the send carries it as mail_refs', async ({ page }) => {
+test('Chat about this still carries the exact email into Chat on an older server', async ({ page }) => {
   const f = await boot(page);
   try {
     await page.goto(HARNESS_URL + '?journey=verification&server_profiles=multiple&settle_reads=1' + serializeSourceRecordAddress(f.source('mail')));

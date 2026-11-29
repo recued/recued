@@ -10,6 +10,7 @@ import { parseContactFile } from '../../../backend/server/src/contact-import-par
 import { readFile } from 'node:fs/promises';
 import type { ContactImportOccasionSelection, YoursCommand, YoursSnapshot } from '@recued/contracts';
 import { installProjectOverviewFixture } from './helpers/project-overview-fixture.js';
+import { installTaskNoteSourceFixture } from './helpers/task-note-source-fixture.js';
 import { installCommitmentWorkspaceFixture } from './helpers/commitment-workspace-fixture.js';
 import { installDocumentSearchFixture } from './helpers/document-content-search-fixture.js';
 import { expect, test, type Page } from '@playwright/test';
@@ -3778,6 +3779,7 @@ test('Data protects an unfinished Memory compose from Cancel', async ({ page }) 
  *  and release (browser drive, 2026-10-31). What each end can be linked to now changes in
  *  place as the relation is typed. */
 test('Data saves a Memory relationship on the first click, straight from its relation', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${HARNESS_URL}?data=memory`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/memory'));
@@ -3801,13 +3803,19 @@ test('Data saves a Memory relationship on the first click, straight from its rel
   await relation.fill('daughter of');
   await expect(secondPart.getByRole('button', { name: 'Link to a contact', exact: true })).toBeVisible();
 
-  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.locator('[data-recued-webclient-content]').evaluate(node => { node.scrollTop = 0; });
+  const save = form.getByRole('button', { name: 'Save', exact: true });
+  await expect(save).toBeInViewport({ ratio: 1 });
+  await expect(form.getByRole('button', { name: 'Cancel', exact: true })).toBeInViewport({ ratio: 1 });
+  await save.click();
   await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('memory.create'))).toBe(1);
 });
 
 /** D-336 slice H — the picker makes the contact (§3.6): "Link to a contact" finds nobody, so
  *  it offers to add the name, and the relationship links the contact it added. */
-test('Data adds a contact from a Memory relationship when nobody has that name', async ({ page }) => {
+test('Data keeps a contact added from a Memory relationship through resizing and keeping the draft', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  await page.setViewportSize(desktop);
   await page.goto(`${HARNESS_URL}?data=memory`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/memory'));
@@ -3825,11 +3833,37 @@ test('Data adds a contact from a Memory relationship when nobody has that name',
   await secondPart.getByRole('button', { name: 'Add “Dana” as a contact', exact: true }).click();
 
   const linked = form.locator('[data-memory-claim-linked="object"]');
+  const summary = form.getByLabel('Summary');
+  const body = form.getByLabel('Body');
+  const text = 'Mia and Dana are linked in the family notes.';
+  const cancel = form.getByRole('button', { name: 'Cancel', exact: true });
   await expect(linked).toContainText('Dana');
   await expect(linked.getByRole('button', { name: 'Unlink', exact: true })).toBeFocused();
   await expect(form).not.toContainText('_recued.invalid');
   // The new note's summary follows the relationship, the contact by its name.
-  await expect(form.getByLabel('Summary')).toHaveValue("Mia is Dana's daughter.");
+  await expect(summary).toHaveValue("Mia is Dana's daughter.");
+  await body.fill(text);
+  await body.evaluate(node => (node as HTMLTextAreaElement).setSelectionRange(4, 12));
+  for (const viewport of [{ width: 390, height: 844 }, desktop]) {
+    await page.setViewportSize(viewport);
+    await expect(body).toBeFocused();
+    await expect(body).toHaveValue(text);
+    await expect(summary).toHaveValue("Mia is Dana's daughter.");
+    await expect(linked).toHaveText(/Dana.*a contact/u);
+    expect(await body.evaluate(node => {
+      const { selectionStart, selectionEnd } = node as HTMLTextAreaElement;
+      return [selectionStart, selectionEnd];
+    })).toEqual([4, 12]);
+  }
+  expect(await page.evaluate(() => window.__app.rpcCallCount('memory.create'))).toBe(0);
+  await cancel.press('Enter');
+  const guard = form.getByRole('alertdialog', { name: 'Discard your memory changes?' });
+  await expect(guard).toBeFocused();
+  await expect(guard).toBeInViewport();
+  await guard.getByRole('button', { name: 'Keep editing', exact: true }).press('Enter');
+  await expect(cancel).toBeFocused();
+  await expect(body).toHaveValue(text);
+  await expect(linked).toHaveText(/Dana.*a contact/u);
   await form.getByRole('button', { name: 'Save', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('memory.create.linked_added_contact'))).toBe(1);
   expect(await page.evaluate(() => window.__app.rpcCallCount('contact.create_by_name'))).toBe(1);
@@ -4012,27 +4046,53 @@ test('Data protects an unfinished Memory import from Close', async ({ page }) =>
   await expect(opener).toBeFocused();
 });
 
-test('Data keeps a Memory import visible, focused, and single-flight', async ({ page }) => {
-  await page.goto(`${HARNESS_URL}?data=memory`);
+test('Data keeps the desktop Memory import reachable through validation and one submission', async ({ page }) => {
+  const desktop = { width: 1280, height: 560 };
+  await page.setViewportSize(desktop);
+  await page.goto(`${HARNESS_URL}?data=memory-rows&hold_rpc=memory.import`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/memory'));
 
-  await page.locator(
-    'button[data-recued-data-action="memory-import"]',
-  ).click();
+  const opener = page.locator('button[data-recued-data-action="memory-import"]');
+  await opener.click();
   const form = page.getByRole('form', { name: 'Import memory' });
   const input = form.getByLabel('JSON');
-  const close = form.locator(
-    'button[data-recued-data-action="memory-import-cancel"]',
-  );
-  const submit = form.locator(
-    'button[data-recued-data-action="memory-import-submit"]',
-  );
-  await input.fill(
-    '{"entries":[{"origin_actor":"user_self","kind":"note","body":"pending import"}]}',
-  );
-  await submit.focus();
-  await page.keyboard.press('Enter');
+  const close = form.getByRole('button', { name: 'Close', exact: true });
+  const submit = form.locator('button[data-recued-data-action="memory-import-submit"]');
+  const draft = JSON.stringify({
+    entries: [{ origin_actor: 'user_self', kind: 'note', body: 'Corrected import' }],
+  }, null, 2);
+  const invalid = draft.slice(0, -1);
+  await input.fill(invalid);
+  await expect(submit).toBeInViewport({ ratio: 1 });
+  await submit.click();
+
+  const alert = form.getByRole('alert');
+  await expect(alert).toContainText('Recued could not read that');
+  await expect(alert).toBeInViewport({ ratio: 1 });
+  await expect(close).toBeInViewport({ ratio: 1 });
+  await expect(submit).toBeInViewport({ ratio: 1 });
+  await expect(submit).toBeFocused();
+  await expect(input).toHaveValue(invalid);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('memory.import'))).toBe(0);
+
+  await input.focus();
+  await input.evaluate(node => (node as HTMLTextAreaElement).setSelectionRange(5, 12));
+  for (const viewport of [{ width: 390, height: 844 }, desktop]) {
+    await page.setViewportSize(viewport);
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue(invalid);
+    expect(await input.evaluate(node => {
+      const { selectionStart, selectionEnd } = node as HTMLTextAreaElement;
+      return [selectionStart, selectionEnd];
+    })).toEqual([5, 12]);
+  }
+  await input.evaluate((node, end) => {
+    (node as HTMLTextAreaElement).setSelectionRange(end, end);
+  }, invalid.length);
+  await page.keyboard.insertText('}');
+  await expect(input).toHaveValue(draft);
+  await submit.press('Enter');
 
   await expect(submit).toHaveText('Importing…');
   await expect(submit).toHaveAttribute('aria-disabled', 'true');
@@ -4054,9 +4114,16 @@ test('Data keeps a Memory import visible, focused, and single-flight', async ({ 
   await expect(page.getByRole('button', { name: 'Memory', exact: true }))
     .toHaveAttribute('aria-pressed', 'true');
   await expect(submit).toBeFocused();
-  await expect.poll(
-    () => page.evaluate(() => window.__app.rpcCallCount('memory.import')),
-  ).toBe(1);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('memory.import'))).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('memory.import'))).toBe(1);
+
+  const result = form.getByRole('status');
+  await expect(result).toContainText('Imported — merged 0, inserted 1, deduped 0, skipped 0.');
+  await expect(result).toBeInViewport({ ratio: 1 });
+  await expect(input).toHaveValue(draft);
+  await close.press('Enter');
+  await expect(form).toHaveCount(0);
+  await expect(opener).toBeFocused();
 });
 
 test('D-336 slice K — Data → Memory says what the relation list misses, inside the lens on a phone', async ({ page }) => {
@@ -6364,7 +6431,7 @@ test.describe('Records CSV import', () => {
     await dialog.getByRole('button', { name: 'Next: match the columns', exact: true }).click();
     await dialog.locator('[data-var-key="account_label"]').fill('current-account');
     await expect(dialog.getByRole('button', { name: 'Import', exact: true })).toHaveCount(0);
-    await dialog.getByRole('button', { name: 'Check the file', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Check the file', exact: true }).press('Enter');
     await expect(dialog).toContainText('Check only — nothing recorded');
     return dialog;
   };
@@ -6412,6 +6479,113 @@ test.describe('Records CSV import', () => {
     await expect(rows(page)).toContainText('Coffee');
     await expect(receipt).toContainText('Import finished');
     expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem('recued-test-records-import-runs') ?? '[]').length)).toBe(2);
+  });
+
+  test('Records keeps the CSV review actions in reach and imports the rechecked conflict choice once', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await page.addInitScript(() => {
+      const rows = Array.from({ length: 10 }, (_, index) => ({
+        date: `2026-10-${String(index + 1).padStart(2, '0')}`,
+        description: `Statement line ${index + 1}`,
+        amount: `-${index + 1}.50`,
+      }));
+      const csv = ['Date,Description,Amount', ...rows.map(row =>
+        [row.date, row.description, row.amount].join(','))].join('\n');
+      const settingsReleased = new Promise<void>(resolve => {
+        window.addEventListener('csv-import-release-settings', () => resolve(), { once: true });
+      });
+      let firstSettingsRead = true;
+      window.__connectionsFixture = async (method, args) => {
+        if (method === 'dishes.list' && firstSettingsRead) {
+          firstSettingsRead = false;
+          await settingsReleased;
+        }
+        if (method === 'data.file.read' && (args as { record_id?: string }).record_id === 'file:statement') {
+          return { result: { bytes_b64: btoa(csv), filename: 'Statement.csv', size_bytes: csv.length } };
+        }
+        if (method !== 'execute') return undefined;
+        const { recipe_id, config } = args as { recipe_id?: string; config?: Record<string, unknown> };
+        if (recipe_id !== 'import-bank-statement' || config?.check_first !== true) return undefined;
+        return { result: {
+          recipe_id, recipe_hash: 'bank-import-hash', success: true, steps: [], errors: [], duration_ms: 1,
+          output: { sidebar: [], render: [{
+            type: 'summary',
+            data: { fields: [{ label: 'Outcome', value: 'Check only — nothing recorded' }] },
+          }, {
+            type: 'table', label: 'What would be recorded',
+            data: {
+              columns: [
+                { field: 'date', label: 'Date' }, { field: 'description', label: 'Description' },
+                { field: 'amount', label: 'Amount' },
+              ],
+              rows,
+            },
+          }] },
+        }};
+      };
+    });
+    await page.goto('/full-app-harness.html?data=records-navigation&records_import=1#data/records');
+    await ready(page);
+    await openRecordsManagement(page);
+    const entry = page.getByRole('region', { name: 'Import records', exact: true })
+      .getByRole('button', { name: 'Import CSV', exact: true });
+    await expect(entry).toBeEnabled();
+    const dialog = await checkCsvImport(page);
+    const importButton = dialog.getByRole('button', { name: 'Import', exact: true });
+    const keep = dialog.getByRole('checkbox', { name: /keep what I already have/ });
+    await expect(importButton).toBeFocused();
+    await expect(importButton).toBeInViewport({ ratio: 1 });
+    await expect(keep).toBeChecked();
+    await expect(keep).toBeInViewport({ ratio: 1 });
+
+    const preview = dialog.getByRole('region', { name: 'Import preview' });
+    const scrollArea = dialog.locator('.sheet-import-body');
+    const readScroll = () => scrollArea.evaluate(body => body.scrollTop);
+    const scrollEnd = await scrollArea.evaluate(body => body.scrollHeight - body.clientHeight);
+    expect(scrollEnd).toBeGreaterThan(0);
+    await preview.press('End');
+    await expect.poll(readScroll).toBe(scrollEnd);
+    await expect(importButton).toBeInViewport({ ratio: 1 });
+    await expect(keep).toBeInViewport({ ratio: 1 });
+    const scroll = await readScroll();
+    const originalPreview = await preview.elementHandle();
+    await page.evaluate(() => window.dispatchEvent(new Event('csv-import-release-settings')));
+    await expect.poll(() => originalPreview?.evaluate(element => element.isConnected)).toBe(false);
+    await expect(preview).toBeFocused();
+    expect(await readScroll()).toBe(scroll);
+
+    const runs = () => page.evaluate(() => {
+      const requests = JSON.parse(sessionStorage.getItem('recued-test-records-import-runs') ?? '[]') as
+        Array<{ config: { check_first: boolean; keep_mine: boolean } }>;
+      return requests.map(({ config }) => [config.check_first, config.keep_mine]);
+    });
+    await page.evaluate(() => window.__app.holdRpcResponses?.('execute'));
+    await keep.press('Space');
+    await expect(importButton).toHaveCount(0);
+    await expect(keep).toBeDisabled();
+    await expect(dialog.getByRole('button', { name: 'Check the file', exact: true })).toHaveAttribute('aria-busy', 'true');
+    await expect.poll(runs).toEqual([[true, true], [true, false]]);
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('execute'))).toBe(1);
+    await expect(keep).toBeFocused();
+    await expect(keep).not.toBeChecked();
+    await expect(importButton).toBeEnabled();
+
+    await page.setViewportSize({ width: 1280, height: 620 });
+    await expect(importButton).toBeInViewport({ ratio: 1 });
+    await page.evaluate(() => window.__app.holdRpcResponses?.('execute'));
+    await importButton.press('Enter');
+    const importing = dialog.getByRole('button', { name: 'Importing…', exact: true });
+    await expect(importing).toBeFocused();
+    await expect(importing).toHaveAttribute('aria-busy', 'true');
+    await expect(importing).toBeInViewport({ ratio: 1 });
+    await importing.press('Enter');
+    await expect.poll(runs).toEqual([[true, true], [true, false], [false, false]]);
+    expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('execute'))).toBe(1);
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole('region', { name: 'Last import result' })).toContainText('Import finished');
+    await expect(entry).toBeFocused();
+    expect(await runs()).toEqual([[true, true], [true, false], [false, false]]);
   });
 });
 
@@ -6566,6 +6740,7 @@ test('project commitments expose blockers, preserve closed history, and review n
   await blockers.getByRole('button', { name: 'All', exact: true }).click();
   await expect(blockers.locator('[data-project-item-id]')).toHaveCount(4);
   await expect(blockers.locator('[data-project-item-id="approval"]')).toContainText('Fulfilled');
+  await page.setViewportSize({ width: 1280, height: 620 });
   await blockers.getByRole('button', { name: 'New commitment', exact: true }).click();
   const newCommitment = page.getByRole('dialog', { name: 'New Commitment', exact: true });
   await newCommitment.locator('[data-form-field="statement"]').fill('Send the security review');
@@ -6574,6 +6749,7 @@ test('project commitments expose blockers, preserve closed history, and review n
   await expect(blockers).toContainText('Send the security review');
   expect(await page.evaluate(() => window.__projectOverview.writes.find(write => write.statement === 'Send the security review')))
     .toMatchObject({ kind: 'commitment', blocks_project_ids: ['launch'] });
+  await page.setViewportSize({ width: 390, height: 844 });
 
   await blockers.getByRole('button', { name: 'Link existing', exact: true }).click();
   await expect(page.locator('.project-link-context')).toContainText('Kestrel launch');
@@ -6585,6 +6761,7 @@ test('project commitments expose blockers, preserve closed history, and review n
   await expect(reader).toContainText('This promise is read-only here.');
   await expect(reader.getByRole('button', { name: 'Link to project', exact: true })).toHaveCount(0);
   await reader.getByRole('button', { name: 'Back to commitments', exact: true }).click();
+  await page.setViewportSize({ width: 1280, height: 620 });
   await search.fill('Arrange customer training');
   await page.locator('[data-entity-id="unlinked"]').click();
   await page.evaluate(() => window.__projectOverview.failNextCommitmentRead());
@@ -6603,7 +6780,7 @@ test('project commitments expose blockers, preserve closed history, and review n
   expect(await page.evaluate(() => window.__projectOverview.writes.find(write => write.id === 'unlinked')))
     .toEqual({ method: 'work_entity.upsert', kind: 'commitment', id: 'unlinked', blocks_project_ids: ['other', 'launch'] });
   await reader.getByRole('button', { name: 'Back to commitments', exact: true }).click();
-  await page.locator('.project-link-context').getByRole('button', { name: 'Back to project', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to project', exact: true }).click();
   await expect(blockers.getByRole('button', { name: 'All', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(blockers.locator('[data-project-item-id="unlinked"]')).toContainText('Arrange customer training');
   await expect(blockers.getByRole('button', { name: 'Link existing', exact: true })).toBeFocused();
@@ -6660,6 +6837,90 @@ test('projects review task moves and link existing notes without losing their ot
   await page.screenshot({ path: testInfo.outputPath('project-existing-links-desktop.png'), fullPage: true });
 });
 
+test('desktop project linking keeps the destination and filters in reach and returns to the exact result', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  await page.setViewportSize(desktop);
+  const fixture = await installTaskNoteSourceFixture(page, { searchable: true });
+  try {
+    const original = 'Client onboarding', other = 'Operations', query = 'Operations handoff';
+    fixture.updateProject('project-one', { title: original, description: 'Coordinate the client handoff and remaining work.' });
+    fixture.seedProject('other', { title: other });
+    for (let i = 1; i <= 12; i++) {
+      fixture.seedTask(`onboarding-${i}`, { title: `Onboarding checklist ${i}`, parent_project_id: 'project-one' });
+      fixture.seedTask(`candidate-task-${i}`, { title: `${query} task ${i}`, parent_project_id: 'other' });
+      fixture.seedNote(`candidate-note-${i}`, { title: `${query} note ${i}`, body: 'Prepare the handoff.', related_project_ids: ['other'] });
+      fixture.seedCommitment(`candidate-commitment-${i}`, { statement: `${query} commitment ${i}`, blocks_project_ids: ['other'] });
+    }
+    fixture.seedCommitment('inbound-handoff', { statement: `${query} from the client`, direction: 'inbound' });
+    fixture.seedCommitment('fulfilled-handoff', { statement: `${query} already delivered`, lifecycle_state: 'fulfilled' });
+    fixture.seedNote('original-note', { title: 'Client intake notes', body: 'Confirm the contract dates.', related_project_ids: ['project-one'] });
+    await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&settle_reads=1#data/project/project-one`);
+    const overview = page.locator('[data-project-overview="project-one"]');
+    for (const kind of ['task', 'note', 'commitment'] as const) {
+      const opener = overview.locator(`[data-project-section="${kind}"]`).getByRole('button', { name: 'Link existing', exact: true });
+      await opener.click();
+      const header = page.getByLabel(`Link existing ${kind}s`, { exact: true });
+      const back = header.getByRole('button', { name: 'Back to project', exact: true });
+      const destination = header.getByText(original, { exact: true });
+      const search = page.getByRole('searchbox', { name: `Search ${kind}s`, exact: true });
+      const source = header.getByRole('combobox', { name: 'Source', exact: true });
+      const expectHeaderInView = async () => {
+        for (const control of [destination, back, search, source]) await expect(control).toBeInViewport({ ratio: 1 });
+      };
+      await expect(search).toBeFocused();
+      await expectHeaderInView();
+      const sourceId = `recued.${kind}`;
+      await source.selectOption(sourceId);
+      await expect.poll(() => fixture.queries.some(({ method, args }) =>
+        method === 'work_entity.list' && args.kind === kind && args.source_id === sourceId)).toBe(true);
+      await search.fill(query);
+      const candidates = page.locator('.work-entity-list-row-button');
+      const direction = page.getByRole('combobox', { name: 'Who owes', exact: true });
+      const status = page.getByRole('combobox', { name: 'Commitment status', exact: true });
+      if (kind === 'commitment') {
+        await expect(candidates).toHaveCount(14);
+        await direction.selectOption('outbound');
+        await expect(candidates).toHaveCount(13);
+        await status.selectOption('open');
+      }
+      await expect(candidates).toHaveCount(12);
+      if (kind === 'note') {
+        await search.evaluate((input: HTMLInputElement) => input.setSelectionRange(0, 4));
+        for (const size of [{ width: 390, height: 844 }, desktop]) {
+          await page.setViewportSize(size);
+          await expect(search).toBeFocused();
+          await expect(search).toHaveValue(query);
+          expect(await search.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([0, 4]);
+        }
+      }
+      const chosenId = await candidates.last().getAttribute('data-entity-id');
+      expect(chosenId).toMatch(new RegExp(`^candidate-${kind}-`));
+      const chosen = page.locator(`.work-entity-list-row-button[data-entity-id="${chosenId}"]`);
+      await chosen.scrollIntoViewIfNeeded();
+      await expectHeaderInView();
+      await chosen.press('Enter');
+      const review = page.locator(kind === 'commitment' ? '.work-entity-commitment-reader' : '[data-project-link-review]');
+      await expect(review).toContainText(original);
+      if (kind === 'task') await expect(review).toContainText(other);
+      await review.getByRole('button', { name: `Back to ${kind}s`, exact: true }).click();
+      await expect(review).toHaveCount(0);
+      await expect(search).toHaveValue(query);
+      await expect(source).toHaveValue(sourceId);
+      if (kind === 'commitment') {
+        await expect(direction).toHaveValue('outbound');
+        await expect(status).toHaveValue('open');
+      }
+      await expect(chosen).toBeFocused();
+      await expect(chosen).toBeInViewport({ ratio: 1 });
+      await expectHeaderInView();
+      await back.press('Enter');
+      await expect(opener).toBeFocused();
+      await expect(opener).toBeInViewport();
+      expect(fixture.writes).toEqual([]);
+    }
+  } finally { fixture.dispose(); }
+});
+
 test('project linking rechecks task moves and source permissions and requires confirmed writes', async ({ page }) => {
   await installProjectOverviewFixture(page);
   await page.goto(`${HARNESS_URL}?data=today#data/project`);
@@ -6682,7 +6943,7 @@ test('project linking rechecks task moves and source permissions and requires co
   await expect(review.getByRole('button', { name: 'Link to project', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => window.__projectOverview.writes)).toEqual([]);
   await review.getByRole('button', { name: 'Back to tasks', exact: true }).click();
-  await page.locator('.project-link-context').getByRole('button', { name: 'Back to project', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to project', exact: true }).click();
 
   await overview.locator('[data-project-section="note"]').getByRole('button', { name: 'Link existing', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search notes', exact: true }).fill('Independent launch note');

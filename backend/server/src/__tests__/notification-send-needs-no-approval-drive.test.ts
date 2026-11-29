@@ -75,11 +75,12 @@ const notifyStep = {
   op: 'core.notification.send',
   args: { title: 'Nightly digest', text: '3 things happened' },
 };
-/** The CONTROL's step — a still-`write`, still-gated internal write. */
+/** The CONTROL's step — a still-`write`, still-gated outbound send. (An internal write was the control until D-409
+ *  ruling 8: a write only the owner sees now runs without asking in the owner's automation.) */
 const writeStep = {
   id: 'notify',
-  op: 'core.storage.shared.write',
-  args: { key: 'notification_drive.control', value: { at: 'tick' } },
+  op: 'core.mail.send',
+  args: { sender_mail_instance: 'work', to: ['digest@example.com'], subject: 'Nightly digest', body: 'tick', body_format: 'text' },
 };
 
 const checkpointStore = (): CheckpointStore => {
@@ -121,7 +122,8 @@ const fire = async (recipe: RecipeDefinition, source: ExecutionSource, trigger: 
           delivered.push(i.text);
           return { delivered_to: ['in_app' as const], failed: [] };
         },
-        write: async (i: { key: string }) => ({ key: i.key, revision: 1 }),
+        mailSend: async () => ({ source_id: 'sent-1', message_id: '<sent-1@example.com>', sent_at: 1_700_000_000_000,
+          _id: null, _collection: 'data.mail' as const }),
       },
     },
     baseVault: {},
@@ -173,9 +175,9 @@ describe('a notification to the owner needs no approval from the owner', () => {
   it('⚠ CONTROL — the same harness DOES still hold a gated write on cron', async () => {
     // Without this, "zero asks" is unfalsifiable: a harness that never gates
     // anything reports zero asks for every input, and the test above would pass
-    // just as happily against a broken gate. `core.storage.shared.write` is
-    // still `write` and still not an outbound send, so on the LOW `read`
-    // ceiling a cron fire must hold — proving the gate is live in this harness
+    // just as happily against a broken gate. `core.mail.send` is a `write`
+    // that reaches someone else, so on the LOW `read` ceiling a cron fire
+    // must hold (D-409 ruling 8 freed only what the owner alone sees) — proving the gate is live in this harness
     // and that the notification result above is a decision, not an absence.
     const { held, asks } = await fire(
       oneStepRecipe('control-write-cron', writeStep),

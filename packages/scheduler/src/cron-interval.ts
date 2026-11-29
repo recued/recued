@@ -112,10 +112,8 @@ export const nextCronMatch = (
   /** D-269 — the zone the expression is read in. Absent ⇒ host-local. */
   timeZone?: string,
 ): number | null => {
-  // Align to the start of the current minute
-  const d = new Date(startMs);
-  d.setSeconds(0, 0);
-  let ms = d.getTime();
+  // Align the instant to its minute, preserving which pass of a repeated hour it is in.
+  let ms = Math.floor(startMs / 60_000) * 60_000;
 
   // ⛔⛔ THE OFFSET MUST BE CACHED, AND A NAIVE PER-DAY CACHE IS WRONG. Measured:
   // one `zoneOffsetMsAt` per scanned minute is **63 SECONDS** over the 527,040

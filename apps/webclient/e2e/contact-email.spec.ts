@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailOptions } from './helpers/mail-compose.js';
 import type { MailDraft, TimelineEntry, TimelineRequest } from '@recued/contracts';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { openChatHistory } from './helpers/chat-history.js';
@@ -321,6 +322,7 @@ test('keeps a draft-only mailbox useful without enabling sending', async ({ page
   await email(page).click();
   await expect(dialog(page)).toBeVisible();
   await expect(dialog(page).getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+  await openMailOptions(dialog(page));
   await expect(dialog(page).getByRole('button', { name: 'Schedule…', exact: true })).toBeDisabled();
   await field(page, 'subject').fill('Follow up');
   await field(page, 'body').fill('Save this for later.');
@@ -469,7 +471,7 @@ test('Draft email uses the existing AI proposal and clears the contact label whe
   await field(page, 'body').fill('My edited version of the proposal.');
   await dialog(page).locator('[data-form-array-item="to"]').fill('blair@example.test');
   await expect(dialog(page).locator('[data-mail-compose-contact-context]')).toHaveCount(0);
-  await dialog(page).getByRole('button', { name: 'Draft with AI', exact: true }).click();
+  await dialog(page).getByRole('button', { name: 'Revise with AI', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__contactMail.executions.length)).toBe(2);
   const second = await page.evaluate(() => window.__contactMail.executions[1]!);
   expect(second.config.to).toEqual(['blair@example.test']);

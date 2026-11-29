@@ -140,10 +140,10 @@ const isBrowserLanguageValue = (schema: unknown, args: unknown, path: string, va
     return !isIdentifier(path, value);
   }
   if (typeof data.do !== 'string') return false;
-  if (/^\.(?:selector|then_read)$/.test(suffix)) return ['type', 'click', 'press', 'submit', 'wait', 'read', 'table', 'scroll', 'hover', 'download', 'upload', 'go', 'back', 'reload'].includes(data.do);
+  if (/^\.(?:selector|then_read)$/.test(suffix)) return ['type', 'click', 'press', 'submit', 'wait', 'read', 'table', 'scroll', 'hover', 'wheel', 'download', 'upload', 'go', 'back', 'reload'].includes(data.do);
   if (/^\.(?:success_when|fail_when)\.(?:shows|gone|text)$/.test(suffix)) return ['type', 'click', 'press', 'submit', 'wait'].includes(data.do);
   if (suffix === '.find' && data.do === 'read' || suffix === '.question' && data.do === 'ask') return true;
-  if (suffix === '.text') return ['type', 'click', 'press', 'submit', 'wait', 'scroll', 'hover', 'download', 'upload'].includes(data.do);
+  if (suffix === '.text') return ['type', 'click', 'press', 'submit', 'wait', 'scroll', 'hover', 'wheel', 'download', 'upload'].includes(data.do);
   return data.do === 'collect' && (/^\.(?:items|next\.(?:selector|text)|where\.(?:field|equals)|dedupe_by\[\d+\])$/.test(suffix)
     || /^\.fields\..+/.test(suffix));
 };

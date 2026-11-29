@@ -21,6 +21,69 @@ const preview = async (page: Page, key: string, kind: 'Contact' | 'Project' | 'T
   await expect(region.locator('dl')).toBeVisible(); return region;
 };
 
+test('desktop Edit Commitment saves a new contact and cleared deadline and keeps the original evidence and links', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const f = await boot(page, undefined, '#data/commitment');
+  try {
+    const newContact = await f.seedContact('morgan@example.test', 'Morgan Lee');
+    const selected = page.locator('button[data-entity-id="promise-one"]');
+    await selected.click();
+    const record = reader(page);
+    const edit = record.getByRole('button', { name: 'Edit', exact: true });
+    const evidence = record.locator('[data-commitment-section="evidence"]');
+    await evidence.locator('summary').click();
+    const editor = page.getByRole('dialog', { name: 'Edit Commitment', exact: true });
+    const statement = editor.getByRole('textbox', { name: 'Statement', exact: true });
+    const contact = editor.getByRole('combobox', { name: 'Counterparty contact', exact: true });
+    const deadline = editor.getByLabel('Promised for at', { exact: true });
+    const save = editor.getByRole('button', { name: 'Save', exact: true });
+    const cancel = editor.getByRole('button', { name: 'Cancel', exact: true });
+    await edit.press('Enter');
+    const status = editor.getByRole('region', { name: 'Commitment status', exact: true });
+    for (const control of [
+      status.getByRole('button', { name: 'Mark fulfilled', exact: true }),
+      status.getByRole('button', { name: 'Cancel commitment', exact: true }),
+      statement, contact, deadline, save, cancel,
+    ]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+    }
+
+    await statement.fill('Unfinished promise edit');
+    await cancel.press('Enter');
+    const discard = page.getByRole('alertdialog', { name: 'Discard your commitment changes?', exact: true });
+    await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter');
+    await expect(editor).toHaveCount(0);
+    await expect(edit).toBeFocused();
+    await expect(evidence).toHaveAttribute('open', '');
+    expect(f.saved()).toEqual(f.original);
+    expect(f.writes).toEqual([]);
+
+    await edit.press('Enter');
+    await deadline.fill('');
+    await contact.fill('Morgan');
+    await editor.getByRole('option').filter({ hasText: newContact.email }).click();
+    await expect(contact).toHaveValue('Morgan Lee');
+    await save.press('Enter');
+    await expect(record).toContainText('Commitment saved.');
+    await expect(record).toHaveAttribute('data-commitment-id', f.original.id);
+    await expect(record.locator('.work-entity-commitment-meta')).toContainText('Morgan Lee');
+    await expect(record.locator('.work-entity-commitment-meta')).toContainText('No deadline');
+    await expect(evidence).toHaveAttribute('open', '');
+    await expect(evidence).toContainText('I will send the revised proposal.');
+    await expect(selected).toHaveAttribute('aria-current', 'true');
+    expect(f.writes).toEqual([{ method: 'work_entity.upsert', args: expect.objectContaining({
+      kind: 'commitment', id: f.original.id, counterparty_contact_id: newContact.contact_id,
+    }) }]);
+    expect(f.saved()).toMatchObject({
+      counterparty_contact_id: newContact.contact_id,
+      blocks_project_ids: f.original.blocks_project_ids,
+      blocks_task_ids: f.original.blocks_task_ids,
+      evidence_blob: f.original.evidence_blob,
+    });
+    expect(f.saved()?.promised_for_at).toBeUndefined();
+  } finally { f.dispose(); }
+});
+
 test('the desktop commitment reader restores the filtered list, evidence and focus after a related visit', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   const f = await boot(page, fixture => fixture.seedProjects(18), '#data/commitment');
@@ -179,12 +242,15 @@ test('keeps an existing mail draft and its commitment in place when a linked-rec
   try {
     await expand(page); await expect(button(page, 'project:project-one')).toBeEnabled();
     await reader(page).getByRole('button', { name: 'Draft follow-up', exact: true }).click();
-    const mail = page.getByRole('dialog', { name: 'New mail', exact: true }); await mail.locator('[data-form-field="body"]').fill('Keep this unfinished draft.');
+    const mail = page.getByRole('dialog', { name: 'New mail', exact: true });
+    const body = mail.locator('[data-form-field="body"]');
+    await body.fill('Keep this unfinished draft.');
+    await expect(body).toBeFocused();
     const projectReads = f.reads.filter(read => read.method === 'work_entity.get' && read.id === 'project-one').length;
     const hash = await page.evaluate(() => location.hash);
     await button(page, 'project:project-one').evaluate(node => (node as HTMLButtonElement).click());
-    await expect(mail.getByRole('textbox', { name: 'What should this email say?', exact: true })).toBeFocused();
-    await expect(mail.locator('[data-form-field="body"]')).toHaveValue('Keep this unfinished draft.');
+    await expect(body).toBeFocused();
+    await expect(body).toHaveValue('Keep this unfinished draft.');
     expect(await page.evaluate(() => location.hash)).toBe(hash);
     expect(f.reads.filter(read => read.method === 'work_entity.get' && read.id === 'project-one')).toHaveLength(projectReads);
     await expect(reader(page)).toHaveAttribute('data-commitment-id', 'promise-one'); await expect(page.locator('[data-project-overview]')).toHaveCount(0);

@@ -540,10 +540,11 @@ describe('D-145 Slice I - DOM position invariant', () => {
     expect(permList).not.toBeNull();
     expect(collisionCallout).not.toBeNull();
 
-    const permListIndex = dialog.children.indexOf(permList!);
-    const headingIndex = dialog.children.indexOf(heading);
-    const listIndex = dialog.children.indexOf(list);
-    const collisionIndex = dialog.children.indexOf(collisionCallout!);
+    const reviewChildren = permList?.parent?.children ?? [];
+    const permListIndex = reviewChildren.indexOf(permList!);
+    const headingIndex = reviewChildren.indexOf(heading);
+    const listIndex = reviewChildren.indexOf(list);
+    const collisionIndex = reviewChildren.indexOf(collisionCallout!);
 
     expect(permListIndex).toBeGreaterThanOrEqual(0);
     expect(headingIndex).toBeGreaterThan(permListIndex);

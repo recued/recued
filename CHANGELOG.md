@@ -7,6 +7,240 @@ checkpoint was cut. One entry per published export; the machine-readable
 provenance for each — source commit, tree, payload digest, and what was omitted
 — lives in `.recued-public-export.json`.
 
+## 26.11.28 — 2026-11-28
+
+160 commits since 26.11.26.
+
+Each email conversation, contact, event, project, booking and commitment keeps one Chat, and an
+answer about an email can become a reply draft, from Telegram and Slack too. What a recipe's AI
+writes now asks before it reaches anyone, even in a run you start, and a send you keep approving
+can be allowed for 30 days. Storage can delete old copies, conversations and webhook messages from
+before a date you choose, and when the disk runs short Recued stops storing rather than deleting.
+Tasks repeat, files keep versions, a project can start from another, and with Browser Bridge
+0.0.16 your AI can do more in web pages.
+
+### Before you update
+
+- **Update Recued before installing or updating Browser Toolkit.** Its new version needs this
+  release; an older server refuses it and keeps the version it has.
+- **Update Recued before installing OfficeRoutines.** On an older server, the pack Recued made from
+  your OfficeRoutines connection stays beside it, so your chat is offered each tool twice, and
+  removing that pack removes the connection too.
+- **Some browser improvements need Browser Bridge 0.0.16**, which is being submitted to the Chrome
+  Web Store. They include clicking at a spot within an element, clicking with Shift, Control, Alt
+  or Command held, turning the mouse wheel over part of a page, dragging selected text, getting the
+  file an export prepares when Enter or Space is pressed, and the keys and fuller page reading
+  below. Until your Bridge updates, a step that clicks at a spot, clicks with keys held or turns
+  the wheel says to update it, and everything else works as it did with 0.0.15. Publishing Recued
+  does not update your installed Bridge.
+- **Recued now keeps 2 GB of your server's disk free**, or the database's size plus 512 MB if that
+  is more. If the disk has less free when you update, new mail and calendar copies wait and uploads
+  are refused until there is room. Nothing is deleted, and Settings → Server → Storage says which
+  kind of data grew most.
+- **Old webhook messages are cleared out when this release starts.** Each message has shown when
+  it can be cleared out, but only "Clear out what can go" did it. Now Recued does it every hour:
+  what a webhook was sent goes after 7 days, and a message with its events after 45. To keep what
+  an older message was sent, open it in Settings → Connections → Webhooks and copy it before you
+  update; afterwards, "Keep this message" keeps one.
+- **The hosted app's new controls need this release.** On an older server, repeating tasks, file
+  versions, copying a project, branching a Chat, one Chat for each email conversation or record,
+  preparing a reply when they reply, keeping a webhook message or a turned-away Reception request,
+  "Remove without replying" and Storage's new clean-ups cannot be used until you update it.
+
+### Added
+
+- **One Chat for each email conversation.** "Chat about this" on an email opens its conversation's
+  Chat, and "Follow this work" uses the same one; once that Chat has history, the button reads
+  "Continue in Chat". The Chat names the email it follows, with how many emails it holds and how
+  many arrived since its last answer. A question about text you select in the email goes there, and
+  your AI reads the conversation when your request needs it. Deleting followed work says its Chat
+  stays, with any notes it was given; following the email again continues that Chat, where your AI
+  treats the deleted work's notes as history, not as something you said.
+- **Reply drafts from Chat.** When an answer proposes a reply to an email that same turn read,
+  "Save as reply draft" opens it in the reply composer for you to edit and send. This works in any
+  Chat, so you can ask "I have this reply from Anna, how should I respond?". While you write a
+  reply, "Ask Chat about this draft" opens the conversation's Chat with your draft, and "Update my
+  draft" puts the answer into its text, only while your draft is as you left it. An email you saved
+  a reply to offers "Open draft", with "Start another reply" beside it.
+- **Reply drafts from Telegram and Slack.** Ask your Recued chat there how to answer an email, and
+  its answer names the email; reply "Save" to keep it as a draft in Recued and in your mailbox.
+  Replying to a "Reply received" alert reads that email first. Only you are offered it.
+- **An answer ready when they reply.** A reply watch can "Prepare a reply in Chat when they reply",
+  and a Chat that follows email can "Prepare an answer when a reply arrives": your AI reads the
+  reply and proposes an answer in the conversation's Chat, and you are told "Reply ready to
+  review". Both are off until you turn them on and never send anything, and a Chat does this at
+  most three times a day, once the newest reply is 10 minutes old.
+- **One Chat for each contact, event, project, booking and commitment.** "Chat about this" on one
+  reopens its Chat, instead of starting a new one each time.
+- **Branch a Chat.** "Branch from this answer" under an answer opens a new Chat holding the
+  conversation up to it, with its quotes, sources, the emails and events it was given and the file
+  versions it used, and "Original answer" leads back; the original Chat is unchanged. A branch of
+  an email's Chat keeps reading that conversation. A Chat on Telegram or Slack, or one holding
+  history from another server, cannot be branched.
+- **Always allow a send you keep approving, for 30 days or 100 uses.** A recipe you run yourself,
+  and each of your schedules, event triggers and auto-runs, now learns from the asks you answer, as
+  your chats do. Once you have approved the same send to the same people in three runs within 30
+  days, the next ask offers "Always allow (30 days / 100 uses)", saying what it lets happen and to
+  whom. It covers those addresses only, so a send to anyone new still asks. In Contracts, a request
+  learned from your chats offers the same button in place of "Accept".
+- **Clear out old copies and history from before a date.** In Settings → Server → Storage, "Delete
+  older than…" now also takes each mailbox's and calendar's copies, received files, conversations,
+  webhook messages and page and link visits, and can go by a Records kind's own dates instead of
+  when each row was saved. Your mail and events stay in your mailbox and calendar: Recued deletes
+  its own copies, with the attachments only those emails used, stores nothing from before that date
+  again, and marks the row "(kept from …)" until "Fetch older again…" brings them back, which starts
+  no recipe. A file goes only when its original is elsewhere and nothing uses it, a conversation
+  still in use stays, and the last 7 days of visits stay for the Abuse Inbox. The preview says what
+  stays and why before anything goes.
+- **Give freed space back to the disk.** Deleting data leaves room inside Recued's database that
+  the disk does not get back. With the server stopped, `recued compact` returns it. It is refused
+  while the server or an update runs, keeps the database encrypted, checks its copy before
+  replacing anything, and puts the original back if anything fails; `--keep-old` keeps the original
+  beside it.
+- **Keep, export and clear turned-away Reception requests.** In Reception's "Dismissed / expired"
+  view, "Keep this request" holds one as evidence, which Recued never clears, and a turned-away
+  request no longer offers Approve or Reject. "Export these requests" saves them all as one JSON
+  file. "When to clear these…" clears them a number of days after you turned them away, with what
+  the visitor sent when nothing else uses it, while a drop's file in Data → Files stays; it is off
+  until you choose. "Remove…" removes one now, and for a file sent through a drop link asks whether
+  to remove the file in Data → Files too.
+- **Keep a webhook message.** "Keep this message" on a message in Settings → Connections → Webhooks
+  keeps it, its events and what it was sent past the time they would be cleared out, until "Stop
+  keeping it". The list marks it, and Storage and "Clear out what can go" leave it alone.
+- **Tasks that repeat.** A task in Recued can repeat every week or every month, the next one made on
+  schedule or once you complete or skip the last, in your time zone. Its "Repeat schedule" lists
+  recent occurrences and offers "Pause repeat", "Resume repeat" and "Skip this occurrence".
+- **Files keep their versions.** In Data → Files, "Update file" adds a new version or replaces the
+  current one, and "Version history" lists older versions with when each was saved, to restore or
+  delete one at a time or together. Before a delete, a file lists what else uses it outside your
+  conversations, such as a mail draft, a follow-up, an asset or a Records row, and it cannot be
+  deleted while a send or a run is using it.
+- **Start a project from another.** "Start from this project" makes a new project with the tasks
+  you choose, a new name and an optional target date. Due dates move by the change in target date,
+  keeping each task's time of day, and "Include task descriptions" brings their descriptions.
+- **Remove an invitation without replying.** An Outlook invitation, and a Google one from an
+  organizer outside Google, such as on Outlook or iCloud, offer "Remove without replying" beside
+  Accept, Maybe and Decline. It takes the invitation off your calendar without telling the
+  organizer, so an invitation from a spammer can go without confirming your address.
+- **OfficeRoutines.** The new OfficeRoutines pack lets your AI work in Excel, Word and PowerPoint
+  files on your own computer through your OfficeRoutines connection: read and change cells,
+  paragraphs, slides and shapes, add, move or delete them, make several edits at once, copy a
+  document or make a PDF of it, and replay edits you recorded in Office on other files. A document
+  open in Office with its OfficeRoutines pane changes on screen, and a change can stay unsaved for
+  you to review. Reading never asks; a change from chat, a schedule or an AI app waits for your
+  approval.
+- **More your AI can do in web pages, with Browser Bridge 0.0.16.** It can click at a spot within
+  an element, such as a place on a map or a chart, click with Shift, Control, Alt or Command held,
+  and turn the mouse wheel over part of a page, such as a map that zooms or a panel that scrolls on
+  its own. It can drag text it selected onto a field or into an editor, and pressing Enter or Space
+  on an export button hands back the file it prepares, as a click does. Each asks as clicks do.
+- **Keys act more as they do for you, with Browser Bridge 0.0.16.** A letter or digit pressed goes
+  in at the cursor, and date and time fields take typed digits. Control+A or Command+A selects all,
+  copy and cut reach the page, Control or Command with B, I or U sets bold, italic or underline in
+  an editor, Control (Option on a Mac) with Left or Right moves a word, and Redo works as Undo does.
+  Escape also closes a page's pop-up, the arrows, Home and End move through lists and dropdowns,
+  Alt+Down opens a dropdown, Space and the arrows scroll the page, and Tab moves through frames.
+  After Tab your AI is told what has the focus, and after selecting, what it selected.
+- **Pages and tables read more fully, with Browser Bridge 0.0.16.** Reads now also mark
+  struck-through text, show quotation marks as the page draws them, read text cut short with "…" as
+  it shows, number lists in Roman numerals and the page's own counters, label icons drawn from a
+  shared set, name the error message a field points to, and tell a progress bar that is still
+  working from one at zero. A table marks struck-through cells, and keeps each cell under its
+  column when it shows only part of a larger grid.
+- **More of the app laid out for desktop.** In a wide window, creating and editing projects,
+  commitments, bookings, reminders, occasions, episodes and assets uses the width, as do Memory's
+  editor and import, your daily and weekly stream settings, a Body's readings and its Apple Health
+  Shortcut, a pursuit's progress, an asset's rules, attachments and automatic updates, and a
+  recipe's run and results. Long reviews keep their buttons in view, such as installing, updating
+  or removing a pack, installing a recipe, a CSV import and changing several reminders. Packs docks
+  its catalogue preview and opens "Installation health and repair" from its list, Contracts gives a
+  contract's recipes and operations a workspace you can search and keeps what runs without asking
+  in its toolbar, and activating an automation's tested setup opens a review.
+
+### Changed
+
+- **What a recipe's AI writes asks first, even in a run you start.** When an AI step decides what
+  goes to someone other than you, or whom it goes to, or picks the record a change touches, Recued
+  asks at that change, after the AI has written it, and the run goes on with exactly what you saw;
+  before, a recipe you ran yourself made it without asking. What the AI only fills in inside
+  Recued, or a change to a record the recipe names itself, does not ask. Schedules, event triggers
+  and auto-runs follow the same line: a send still asks, and a change only you see, to a record no
+  AI picked, now runs without asking. The ask shows each value the AI decided and its text in full,
+  and says "Its AI decides what it writes."; an ask sent to Telegram or Slack shows up to 4,096
+  characters of it, then "… (the rest in Recued)".
+- **"Always allow" says whom it reaches, and where to turn it off.** On an ask, a trigger's page and
+  the approvals you gave ahead, each send says whom it can reach: "whoever writes to you", "the
+  people in its settings", "whoever its AI picks", the recipe's own addresses, or "anyone". A
+  recipe's page lists its automations' "Always allow" under "Runs without asking", and an
+  automation's "What it may do without asking" opens by itself while one is on. "Turn off Always
+  allow" there also ends that automation's "Allow this session" and anything it learned; the
+  automation keeps running and asks you again. Your chats' and AI apps' cards in Contracts say
+  "Stop allowing" in place of "End it".
+- **Your copies take what the disk allows.** Mail and calendar copies and received files no longer
+  have a fixed 512 MB limit each. At the free space Recued keeps, new mail and calendar copies wait
+  and uploads are refused, then carry on once there is room, and a notice says when the disk is
+  nearly full, full or has room again. Nothing is deleted on its own: a mailbox past about 370 MB
+  used to lose Recued's copies of its mail older than a year. Storage shows the disk's free space
+  and what each kind added in the last 30 days, and an upload is refused only when it does not fit
+  or is over 1 GB.
+- **Webhook messages are cleared out on schedule.** What a webhook was sent goes after 7 days, a
+  message and its events after 45, and a turned-away message's summary after 7, checked every hour,
+  as each message's dates said; before, only "Clear out what can go" did it. Anything a run, a
+  retry or a message that did not reach its recipe still needs stays.
+- **Your chat knows who your work is with.** It is told who a task is assigned to, which contacts a
+  note or a project names, and who a commitment is with and how much it is for, and it reads that
+  person by the contact on file, so "What is their email address?" is answered at once, even beside
+  another contact of the same name. A commitment, booking or event you add with "Add records" is
+  the one your chat works with, as tasks and notes already were. AI apps are told only of contacts
+  their contract can read.
+- **A pack made for an MCP connection replaces the one Recued made from it.** Installing one, such
+  as OfficeRoutines, retires the pack Recued generated from that connection's tools and keeps the
+  connection, so your chat is offered each tool once. The connection reads "Served by a pack", and
+  connecting it again makes no second pack.
+- **Google invitations from outside Google can be answered.** Accept, Maybe and Decline on Google's
+  copy of an invitation from an organizer on Outlook, iCloud or another calendar said "Organizer
+  notification could not be verified for this invitation"; they now answer it, and Google emails
+  your reply to the organizer. A recipe's answer to such an invitation tells the organizer too.
+- **Saving a large file from a web page keeps going for up to 5 minutes** while it is still
+  arriving, instead of 2, with Browser Toolkit's new version. A site that sends nothing for 20
+  seconds is still let go.
+- **Adding an MCP connection offers Server-Sent Events and stdio.** WebSocket, which Recued could
+  not use, is no longer offered; one you saved still opens for editing.
+- **When the app cannot reach your server,** its steps include one for a Mac server with a watched
+  folder on a version before 26.11.22, which can stop at a restart: on that Mac, run
+  `recued update apply`, then `recued start`.
+
+### Fixed
+
+- **Gmail syncs finish when Gmail slows Recued down.** When Gmail refused a read for too many
+  requests a minute, a mailbox's first sync, or its catch-up after the server was off for about a
+  week, failed and started over. Recued now waits and tries the same read again, for up to five
+  minutes.
+- **New Gmail mail arrives during that catch-up**, while Recued re-reads the mailbox, instead of
+  after it, which can take minutes.
+- **Gmail replies join their conversation.** A reply you send from Recued, or save as a draft in
+  your Gmail mailbox, lands in the conversation it answers; Gmail had filed it as one of its own.
+  "Save" says plainly when your mailbox cannot keep a copy.
+- **Calendar Invites on an Outlook calendar keeps one event per invite.** Each update or
+  cancellation of an invite added another event. The pack needs no update.
+- **A calendar file in a watched folder is a calendar file**, so a recipe waiting for one from a
+  folder runs.
+- **A Mac server with watched folders starts sooner.** Each folder waits at most 30 seconds for
+  macOS to start watching it, where a busy Mac could take minutes, then catches up on what changed
+  meanwhile. A folder still not watched after 10 minutes shows as unavailable, and Re-sync tries
+  again.
+- **A file sent through a drop link is kept until it reaches Data → Files.** A backup could leave
+  out a drop's file Recued had not read yet, or one whose link saves no file, and a clean-up when
+  space ran short could delete it; both keep it now.
+- **Clearing run history frees all of it.** Deleting old runs, by hand or on schedule, left behind
+  each run's record of its changes; it now goes with the run, except where Recued may still need
+  it, such as a change still pending or in doubt. A run waiting for an answer from someone else's
+  Recued stays, as one waiting for yours does.
+- **Maintenance lists your mailboxes, calendars and watched folders.** Settings → Server →
+  Maintenance and the server's status never showed the storage each one uses; they do now.
+- **A file Chat cannot take says why**, such as "Not enough room on your server's disk" or "Too
+  large to upload", instead of a code.
+
 ## 26.11.26 — 2026-11-26
 
 136 commits since 26.11.22.

@@ -1,10 +1,12 @@
 import {
   MAIL_WORK_CLAIM_KINDS, type MailWorkClaimKind, type MailWorkCreateRequest, type MailWorkDetail,
   type MailWorkEmailRef, type MailWorkListRequest, type MailWorkListResult, type MailWorkSearchResult, type MailWorkUpdateRequest,
+  type MailWorkThreadChatChoice, type MailWorkThreadChatRequest, type MailWorkThreadChatResult,
 } from '@recued/contracts';
 import { serializeShellRoute, serializeSourceRecordAddress } from '../shell/route.js';
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { MAIL_WORK_INTENTS, mailWorkChatPrompt, type MailWorkChatHandoff, type MailWorkIntent } from './mail-work-investigation.js';
+import type { PreparedRecordLink } from '../data/record-link-insert.js';
 
 export interface MailWorkCallers {
   list(args: MailWorkListRequest): Promise<MailWorkListResult>;
@@ -15,6 +17,8 @@ export interface MailWorkCallers {
   review(args: { id: string; expected_revision: number }): Promise<MailWorkDetail>;
   search(args: { query: string }): Promise<MailWorkSearchResult>;
   openChat(args: { creation_id: string; title: string }): Promise<{ session_id: string }>;
+  threadChat?(args: MailWorkThreadChatRequest): Promise<MailWorkThreadChatResult>;
+  prepareEmail?(email: MailWorkEmailRef): Promise<PreparedRecordLink>;
 }
 export interface MailWorkRouteOptions {
   root: HTMLElement;
@@ -28,6 +32,7 @@ export interface MailWorkRouteOptions {
 const e = (value: string): string => value.replace(/[&<>"']/gu, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]!));
 export const mailWorkEmailHref = (email: MailWorkEmailRef): string => serializeSourceRecordAddress({ tab: 'mail', collectionSlug: email.slug, recordId: email.record_id });
 export const mailWorkFollowHref = (email: MailWorkEmailRef): string => serializeShellRoute('mail', 'follow', email.slug, email.record_id);
+export const mailThreadChatHref = (email: MailWorkEmailRef): string => serializeShellRoute('mail', 'thread-chat', email.slug, email.record_id);
 const workHref = (id: string): string => serializeShellRoute('mail', 'work', id);
 // Separate investigations of one conversation share its subject as their name,
 // so work rows also say when each was updated.
@@ -63,16 +68,25 @@ const STYLES = `
 @media(max-width:600px) { .mail-work { padding:14px; } }
 `;
 
+/** What Delete asks. A Chat stays with whatever "Investigate in Chat" gave it, the work's notes among them; the
+ *  conversation's own Chat is the one following the email again opens (D-408 follow-up). */
+export const deleteQuestion = (threadChat: boolean): string => 'Delete this followed work? Its notes and AI review are removed here. '
+  + (threadChat
+    ? 'The Chat stays, with any notes it was given, and following this email again continues it. Delete it in Chat if you want.'
+    : 'The Chat stays, with any notes it was given. Delete it in Chat if you want.');
+
 export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
   const { root, callers } = opts;
   const doc = root.ownerDocument;
-  const seed = opts.segments[0] === 'follow' && opts.segments.length === 3
+  const chatOnly = opts.segments[0] === 'thread-chat';
+  const seed = (opts.segments[0] === 'follow' || chatOnly) && opts.segments.length === 3
     ? { slug: opts.segments[1]!, record_id: opts.segments[2]! } : null;
   const id = opts.segments[0] === 'work' && opts.segments.length === 2 ? opts.segments[1]! : null;
   const valid = seed !== null || (opts.segments[0] === 'work' && opts.segments.length <= 2);
   const requestId = crypto.randomUUID();
   let current: MailWorkDetail | null = null;
-  let matches: MailWorkListResult['works'] = [];
+  let matches: MailWorkThreadChatChoice[] = [];
+  let choosingLinkedChat = false;
   let page: MailWorkListResult = { works: [], next_cursor: null };
   let found: MailWorkSearchResult | null = null;
   let query = '';
@@ -110,10 +124,11 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     let content = '';
     if (!valid) content = '<p role="alert">This work address is incomplete. Open an email to start following it.</p>';
     else if (seed) {
-      content = `<h1>Follow this work</h1><p>Opening Chat from ${link(seed, 'this email')}. Recued will investigate the conversation and relevant attachments there.</p>`;
-      if (matches.length > 1 && !current) content = `<h1>Choose an investigation</h1><p>This conversation is followed in more than one Chat.</p>
+      content = `<h1>${chatOnly ? 'Chat about this' : 'Follow this work'}</h1><p>Opening Chat from ${link(seed, 'this email')}.</p>`;
+      if (matches.length > 1 && !current) content = `<h1>${choosingLinkedChat ? 'Choose a linked Chat' : 'Choose an investigation'}</h1>
+        <p>${choosingLinkedChat ? 'Chat about this and Follow this work will both open the Chat you choose.' : 'This conversation is followed in more than one Chat.'}</p>
         ${matches.map((work, index) => `<div class="work-card">${button('resume', work.title, `data-index="${index}" aria-describedby="mail-work-choice-${index}"`)}<small class="work-meta" id="mail-work-choice-${index}">${e(work.status)} · ${e(updated(work.updated_at))}</small></div>`).join('')}
-        ${button('separate', 'Start a separate investigation')}`;
+        ${choosingLinkedChat ? '' : button('separate', 'Start a separate investigation')}`;
       if (current && error) content += `<p>Your work is saved: <a href="${e(workHref(current.work.id))}">${e(current.work.title)}</a>.</p>`;
       if (error) content += button('retry-entry', 'Try again');
     } else if (id && current) {
@@ -160,7 +175,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
         <div class="work-actions">${work.status === 'active' ? button('resolve', 'Mark resolved') + button('archive', 'Archive') : button('reopen', 'Reopen work')}</div>
         <p><small>Resolving this work records your decision. Any separate commitments keep their own status.</small></p>`;
       content += deleteAsked === work.revision
-        ? `<div class="work-notice" role="group" aria-label="Delete followed work"><p>Delete this followed work? Its notes and AI review are removed. The Chat stays; delete it in Chat if you want.</p>
+        ? `<div class="work-notice" role="group" aria-label="Delete followed work"><p>${e(deleteQuestion(current?.thread_chat === true))}</p>
           ${deleteError ? `<p role="alert">${e(deleteError)}</p>` : ''}<div class="work-actions">${button('confirm-delete', 'Delete')}${button('cancel-delete', 'Cancel')}</div></div>`
         : `<div class="work-actions">${button('delete', 'Delete followed work')}</div>`;
     } else if (id && deleted) {
@@ -181,12 +196,46 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     } else if (focusAction) root.querySelector<HTMLElement>(`[data-work-action="${focusAction}"]`)?.focus();
     focusAction = null;
   };
-  const load = async (more = false): Promise<void> => {
+  const load = async (more = false, workId?: string): Promise<void> => {
     if (disposed || !valid) return;
     const turn = ++generation;
     loading = true; error = ''; paint();
     try {
       if (seed) {
+        const owns = () => !disposed && turn === generation;
+        let linked: MailWorkThreadChatResult | undefined;
+        if (callers.threadChat) {
+          try { linked = await callers.threadChat({ email: seed, ...(workId ? { work_id: workId } : {}) }); }
+          catch (cause) { if (classifyRpcError(cause).code !== 'unknown_method') throw cause; }
+        }
+        if (!owns()) return;
+        if (linked?.state === 'choose') {
+          choosingLinkedChat = true;
+          matches = linked.works;
+          return;
+        }
+        matches = [];
+        if (chatOnly) {
+          if (!callers.prepareEmail) throw new Error('Opening an email in Chat is unavailable here.');
+          const record = await callers.prepareEmail(seed);
+          if (!owns()) return;
+          const session = linked?.state === 'ready' ? await callers.openChat({ creation_id: linked.chat_session_id, title: linked.title }) : null;
+          if (!owns()) return;
+          busy = false;
+          opts.explore({ sessionId: session?.session_id ?? null, record, replace: true,
+            ...(linked?.state === 'ready' && linked.has_messages ? {} : { question: 'What should I know about this email?' }) });
+          return;
+        }
+        if (linked?.state === 'ready') {
+          const detail = await callers.create({ request_id: requestId, email: seed });
+          if (!owns()) return;
+          if (detail.chat_session_id !== linked.chat_session_id) throw new Error('The linked Chat changed. Open it again from Mail.');
+          const firstFollow = !current && !detail.existing_work;
+          setCurrent(detail);
+          await enterChat(firstFollow, true, detail, linked.thread_id);
+          return;
+        }
+        choosingLinkedChat = false;
         if (current) { await enterChat(false, true); return; }
         const value = await callers.list({ email: seed });
         if (disposed || turn !== generation) return;
@@ -217,7 +266,7 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     const value = await callers.update({ id: current.work.id, expected_revision: current.work.revision, ...draft, ...extra });
     if (!disposed) setCurrent(value);
   };
-  const enterChat = async (investigate: boolean, initial = false, selected = current): Promise<void> => {
+  const enterChat = async (investigate: boolean, initial = false, selected = current, selectedThread?: string | null): Promise<void> => {
     if (!selected || disposed) return;
     if (!selected.chat_session_id) throw new Error('Update this server to start a saved work investigation. Your work is saved.');
     const { session_id } = await callers.openChat({ creation_id: selected.chat_session_id, title: selected.work.title });
@@ -226,23 +275,33 @@ export const bootstrapMailWorkRoute = (opts: MailWorkRouteOptions) => {
     const latest = await callers.get({ id: selected.work.id });
     if (disposed) return;
     if (!id || latest.work.id === id) setCurrent(latest);
-    busy = false;
     // Empty saved Chats can resume a failed handoff. Existing conversations open
     // without another turn. Initial submissions retain ordinary queue deduplication.
     const submit = initial ? latest.investigation_started === false || (latest.investigation_started === undefined && investigate) : investigate;
+    const record = seed && !submit && callers.prepareEmail ? await callers.prepareEmail(seed) : undefined;
+    if (disposed) return;
+    busy = false;
     // The follow address is a handoff, not a place. Chat takes its history entry,
     // so Back returns to the email instead of running the handoff again.
     opts.explore({ sessionId: session_id, ...(submit ? { prompt: mailWorkChatPrompt(latest, intent), repeat: !initial,
-      mailWork: { seeds: latest.work.threads.map(thread => ({ slug: thread.slug, record_id: thread.seed_record_id, thread_id: thread.thread_id })) } } : {}), ...(seed ? { replace: true } : {}) });
+      mailWork: { seeds: latest.work.threads.map(thread => ({
+        slug: thread.slug, thread_id: thread.thread_id,
+        record_id: seed && seed.slug === thread.slug && selectedThread !== undefined && selectedThread === thread.thread_id
+          && (selectedThread !== null || seed.record_id === thread.seed_record_id) ? seed.record_id : thread.seed_record_id,
+      })) } } : {}), ...(seed ? { replace: true } : {}), ...(record ? { record } : {}) });
   };
   const run = async (action: string, index: number): Promise<void> => {
     if (busy || loading) return;
     busy = true; error = ''; paint();
     try {
       if (action === 'resume' && matches[index]) {
-        const detail = await callers.get({ id: matches[index]!.id });
-        if (disposed) return;
-        setCurrent(detail); await enterChat(false, true);
+        const id = matches[index]!.id;
+        if (choosingLinkedChat) await load(false, id);
+        else {
+          const detail = await callers.get({ id });
+          if (disposed) return;
+          setCurrent(detail); await enterChat(false, true);
+        }
       } else if ((action === 'separate' && seed) || (action === 'separate-current' && current)) {
         if (dirty) await save();
         if (disposed) return;

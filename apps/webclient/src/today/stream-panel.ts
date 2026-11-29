@@ -11,6 +11,7 @@ import { deliveryCardStyles, nextDigestText } from '../settings/situation-delive
 
 export const STREAM_PANEL_ATTR = 'data-today-stream';
 export const STREAM_DIALOG_ATTR = 'data-today-stream-dialog';
+const STREAM_DESKTOP_MEDIA = '(min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine)';
 
 /** A channel the owner set up, as Send to offers it. */
 export interface StreamChannel { channel: NotificationDeliveryChannel; label: string }
@@ -95,6 +96,7 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
   const root = doc.createElement('section');
   root.setAttribute(STREAM_PANEL_ATTR, '');
   opts.host.appendChild(root);
+  const desktop = doc.defaultView?.matchMedia?.(STREAM_DESKTOP_MEDIA);
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, parent: HTMLElement = root, className?: string) => {
     const element = doc.createElement(tag);
     if (text !== undefined) element.textContent = text;
@@ -106,11 +108,13 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
   const tablist = node('div', undefined, root, 'stream-tabs');
   tablist.setAttribute('role', 'tablist');
   tablist.setAttribute('aria-label', 'Streams');
-  const notice = node('p');
+  const body = node('div', undefined, root, 'stream-body');
+  const feedback = node('div', undefined, body, 'stream-feedback');
+  const notice = node('p', undefined, feedback);
   notice.setAttribute('data-stream-message', '');
   notice.setAttribute('role', 'status');
   notice.setAttribute('tabindex', '-1');
-  const retry = node('button', 'Retry', root, 'rx-btn rx-btn-secondary rx-btn-sm');
+  const retry = node('button', 'Retry', feedback, 'rx-btn rx-btn-secondary rx-btn-sm');
   retry.type = 'button';
   retry.setAttribute('data-stream-retry', '');
   retry.hidden = true;
@@ -138,8 +142,9 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     form.setAttribute('role', 'tabpanel');
     form.setAttribute('aria-labelledby', button.id);
     form.setAttribute('data-stream-form', kind);
-    root.insertBefore(form, notice);
-    const check = (name: string, label: string, parent: HTMLElement = form) => {
+    body.insertBefore(form, feedback);
+    const settings = node('div', undefined, form, 'stream-settings');
+    const check = (name: string, label: string, parent: HTMLElement) => {
       const wrap = node('label', undefined, parent, 'sd-check');
       const input = node('input', undefined, wrap);
       input.type = 'checkbox'; input.name = name;
@@ -147,7 +152,8 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       node('span', label, wrap);
       return input;
     };
-    const fields = node('div', undefined, form, 'sd-fields');
+    const enabled = check('enabled', SEND_ME[kind], settings);
+    const fields = node('div', undefined, settings, 'sd-fields');
     const field = (label: string) => { const wrap = node('label', undefined, fields, 'sd-field'); node('span', label, wrap); return wrap; };
     const select = (name: string, label: string, choices: ReadonlyArray<readonly [string, string]>, parent?: HTMLElement) => {
       const control = node('select', undefined, parent ?? field(label), 'rx-select');
@@ -155,8 +161,6 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       for (const [value, text] of choices) node('option', text, control).value = value;
       return control;
     };
-    const enabled = check('enabled', SEND_ME[kind]);
-    form.insertBefore(enabled.parentElement!, fields);
     const weekday = kind === 'weekly' ? select('weekday', 'Day', WEEKDAYS.map((name, index) => [String(index + 1), name] as const)) : undefined;
     const day = select('day', kind === 'weekly' ? 'Which days' : 'Which day', kind === 'weekly' ? agendaWeekChoices(1) : [['today', 'Today'], ['tomorrow', 'Tomorrow']]);
     // D-340 ruling 13 (the owner, 2026-11-15) — the time Recued starts preparing the message, not when it
@@ -165,8 +169,8 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     time.type = 'time'; time.name = 'time'; time.required = true;
     time.setAttribute('aria-label', 'Starts preparing at');
     node('p', 'Recued starts preparing this message at this time. With AI suggestions on, it arrives once they are ready, '
-      + 'usually within a few minutes: to have it by a set time, set this a little earlier.', form, 'sd-hint');
-    const parts = node('fieldset', undefined, form, 'stream-parts');
+      + 'usually within a few minutes: to have it by a set time, set this a little earlier.', settings, 'sd-hint');
+    const parts = node('fieldset', undefined, settings, 'stream-parts');
     node('legend', 'In it', parts);
     const agenda = check('agenda', 'Agenda', parts);
     node('p', kind === 'weekly' ? 'The seven days in time order, a day at a time.' : 'The day in time order, recurring events included.', parts, 'sd-hint');
@@ -187,7 +191,8 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     const privateItems = check('include_private', 'Include private items', parts);
     const privateHint = node('p', `Private items, such as how you slept or a passport’s expiry, will be named in the channels this goes to${
       kind === 'daily' ? ', Close the day included' : ''}.`, parts, 'sd-hint');
-    const sendTo = node('fieldset', undefined, form, 'stream-channels');
+    const delivery = node('div', undefined, form, 'stream-delivery');
+    const sendTo = node('fieldset', undefined, delivery, 'stream-channels');
     node('legend', 'Send to', sendTo);
     const radio = (value: 'all' | 'some', label: string) => {
       const wrap = node('label', undefined, sendTo, 'sd-check');
@@ -200,13 +205,15 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     const someChannels = radio('some', 'Only these');
     const channelList = node('div', undefined, sendTo, 'stream-channel-list');
     channelList.setAttribute('data-stream-channels', '');
-    const actions = node('div', undefined, form, 'sd-actions');
+    const actions = node('div', undefined, delivery, 'sd-actions');
+    actions.setAttribute('data-stream-actions', kind);
     const save = node('button', 'Save', actions, 'rx-btn rx-btn-secondary rx-btn-sm');
     save.type = 'submit';
+    save.setAttribute('form', form.id);
     const sendNow = node('button', 'Send now', actions, 'rx-btn rx-btn-secondary rx-btn-sm');
     sendNow.type = 'button';
     sendNow.setAttribute('data-stream-send-now', '');
-    const preview = node('div', undefined, form, 'stream-preview');
+    const preview = node('div', undefined, delivery, 'stream-preview');
     preview.setAttribute('data-stream-preview', '');
     const next = node('p', undefined, preview);
     next.setAttribute('data-stream-next', '');
@@ -214,7 +221,7 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     node('summary', 'Show the full text', full);
     const text = node('p', undefined, full, 'sd-sent');
     text.setAttribute('data-stream-text', '');
-    const results = node('div', undefined, form);
+    const results = node('div', undefined, delivery);
     results.setAttribute('data-stream-results', '');
     let dirty = false;
     let boxes: HTMLInputElement[] = [];
@@ -346,15 +353,18 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       paintChannels(everyChannel.checked ? null : boxes.filter(box => box.checked).map(box => box.value));
       if (busy) for (const box of boxes) box.disabled = true;
     };
-    return { kind, button, form, paint, showPreview, channelsArrived, dirty: () => dirty || time.validity.badInput };
+    return { kind, button, form, delivery, actions, preview, paint, showPreview, channelsArrived, dirty: () => dirty || time.validity.badInput };
   };
   const tabs = KINDS.map(tab);
   const choose = (kind: SituationStreamKind, focus = false) => {
+    const changed = kind !== selected;
     selected = kind;
     for (const one of tabs) {
       const on = one.kind === kind;
       one.button.setAttribute('aria-selected', String(on)); one.button.tabIndex = on ? 0 : -1; one.form.hidden = !on;
+      one.actions.hidden = !on;
     }
+    if (changed && desktop?.matches) body.scrollTop = 0;
     if (focus) tabs.find(one => one.kind === kind)!.button.focus();
     void tabs.find(one => one.kind === kind)!.showPreview();
   };
@@ -366,8 +376,25 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
       event.preventDefault(); choose(one.kind === 'daily' ? 'weekly' : 'daily', true);
     });
   }
-  const closeDayHost = node('div', undefined, root, 'stream-close-day');
+  const closeDayHost = node('div', undefined, body, 'stream-close-day');
   const closeDay = opts.closeDay ? mountCloseDayPanel({ host: closeDayHost, document: doc, read: opts.read, ...opts.closeDay, onToday: true }) : null;
+  const footer = node('div', undefined, root, 'stream-footer');
+  const placeActions = () => {
+    const focused = doc.activeElement as HTMLElement | null;
+    // Move the original actions and status. Each tab keeps its form and the same submit button.
+    if (desktop?.matches) {
+      footer.append(feedback, ...tabs.map(one => one.actions));
+    } else {
+      for (const { delivery, actions, preview } of tabs) delivery.insertBefore(actions, preview);
+      body.insertBefore(feedback, closeDayHost);
+    }
+    if (focused && root.contains(focused)) {
+      if (doc.activeElement !== focused) focused.focus();
+      focused.scrollIntoView({ block: 'nearest' });
+    }
+  };
+  if (desktop?.matches) placeActions();
+  desktop?.addEventListener('change', placeActions);
 
   const refresh = async () => {
     if (disposed || busy) return;
@@ -401,7 +428,11 @@ export const mountStreamPanel = (opts: StreamPanelOptions) => {
     refresh,
     hasInFlightWork: () => !disposed && (busy || closeDay?.hasInFlightWork() === true),
     hasUnsavedChanges: () => !disposed && (tabs.some(one => one.dirty()) || closeDay?.hasUnsavedChanges() === true),
-    dispose() { disposed = true; generation += 1; closeDay?.dispose(); root.remove(); },
+    dispose() {
+      disposed = true; generation += 1;
+      desktop?.removeEventListener('change', placeActions);
+      closeDay?.dispose(); root.remove();
+    },
   };
 };
 
@@ -419,6 +450,7 @@ export const openStreamDialog = (doc: Document, opts: Omit<StreamPanelOptions, '
   const warning = doc.createElement('p'); warning.setAttribute('role', 'alert'); warning.hidden = true;
   warning.textContent = 'Your changes are not saved. Save them, or Close again to leave without them.';
   const host = doc.createElement('div');
+  host.className = 'stream-dialog-host';
   dialog.append(header, warning, host);
   const panel = mountStreamPanel({ host, document: doc, ...opts });
   let closed = false;
@@ -444,6 +476,8 @@ ${CLOSE_DAY_PANEL_STYLES}
 [${STREAM_PANEL_ATTR}] .stream-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 [${STREAM_PANEL_ATTR}] fieldset { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
 [${STREAM_PANEL_ATTR}] legend { padding: 0; margin-bottom: 4px; font-size: 12px; font-weight: 600; color: var(--fg-muted); }
+[${STREAM_PANEL_ATTR}] :is(.stream-body, .stream-settings, .stream-delivery, .stream-feedback) { display: contents; }
+[${STREAM_PANEL_ATTR}] .stream-footer:empty { display: none; }
 [${STREAM_PANEL_ATTR}] .stream-channel-list { display: flex; flex-wrap: wrap; gap: 4px 16px; padding-left: 24px; }
 [${STREAM_PANEL_ATTR}] .stream-preview { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--fg-muted); }
 [${STREAM_PANEL_ATTR}] .stream-close-day { margin-top: 8px; }
@@ -455,4 +489,71 @@ dialog[${STREAM_DIALOG_ATTR}] .stream-dialog-header { display: flex; align-items
 dialog[${STREAM_DIALOG_ATTR}] .stream-dialog-header h2 { margin: 0; font-size: 18px; }
 dialog[${STREAM_DIALOG_ATTR}] > p[role="alert"] { margin: 0 0 8px; color: var(--danger); }
 @media (max-width: 600px) { dialog[${STREAM_DIALOG_ATTR}] { width: 100vw; max-width: none; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; } }
+@media ${STREAM_DESKTOP_MEDIA} {
+  dialog[${STREAM_DIALOG_ATTR}][open] {
+    display: flex; flex-direction: column; width: min(1080px, calc(100vw - 64px)); padding: 0; overflow: clip;
+  }
+  dialog[${STREAM_DIALOG_ATTR}] .stream-dialog-header { flex: none; padding: 12px 24px 8px; margin: 0; }
+  dialog[${STREAM_DIALOG_ATTR}] > p[role="alert"] { margin: 0; padding: 0 24px 8px; }
+  dialog[${STREAM_DIALOG_ATTR}] .stream-dialog-host { display: flex; flex-direction: column; min-height: 0; }
+  [${STREAM_PANEL_ATTR}] { min-height: 0; gap: 0; }
+  [${STREAM_PANEL_ATTR}] > .sd-lede { flex: none; max-width: none; padding: 0 24px 12px; }
+  [${STREAM_PANEL_ATTR}] .stream-tabs { flex: none; padding-inline: 24px; }
+  [${STREAM_PANEL_ATTR}] .stream-body {
+    display: flex; flex-direction: column; gap: 16px; min-height: 0; padding: 16px 24px 20px;
+    overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: 12px; scrollbar-gutter: stable;
+  }
+  [${STREAM_PANEL_ATTR}] [data-stream-form] {
+    display: grid; flex: none; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); align-items: start; gap: 24px;
+  }
+  [${STREAM_PANEL_ATTR}] :is(.stream-settings, .stream-delivery) {
+    display: grid; align-content: start; gap: 12px; min-width: 0;
+  }
+  [${STREAM_PANEL_ATTR}] .stream-delivery { padding-inline-start: 24px; border-inline-start: 1px solid var(--border); }
+  [${STREAM_PANEL_ATTR}] [data-stream-form] .sd-fields {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+  }
+  [${STREAM_PANEL_ATTR}] [data-stream-form="weekly"] .sd-fields {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, 1fr);
+  }
+  [${STREAM_PANEL_ATTR}] .sd-fields :is(.sd-field, .rx-select, .rx-input) { min-width: 0; width: 100%; }
+  [${STREAM_PANEL_ATTR}] .stream-preview {
+    gap: 6px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  }
+  [${STREAM_PANEL_ATTR}] .stream-preview summary { cursor: pointer; color: var(--fg); }
+  [${STREAM_PANEL_ATTR}] .stream-close-day { margin: 0; }
+  [${STREAM_PANEL_ATTR}] .stream-footer {
+    flex: none; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 10px 24px; border-top: 1px solid var(--border);
+  }
+  [${STREAM_PANEL_ATTR}] .stream-feedback {
+    display: flex; align-items: center; gap: 8px; min-width: 0; overflow-wrap: anywhere;
+  }
+  [${STREAM_PANEL_ATTR}] .stream-feedback > p:empty { display: none; }
+  [${STREAM_PANEL_ATTR}] [data-stream-actions] { flex: none; margin-inline-start: auto; }
+  dialog[${STREAM_DIALOG_ATTR}] :is(.rx-input, .rx-select, .rx-btn) {
+    box-sizing: border-box; min-height: var(--wc-control-h, 40px); padding: 8px 11px; font: inherit; font-size: 13px;
+    color: var(--fg); background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: var(--wc-radius, 9px);
+  }
+  dialog[${STREAM_DIALOG_ATTR}] .sd-field:has(> .rx-select) { position: relative; }
+  dialog[${STREAM_DIALOG_ATTR}] .rx-select { appearance: none; padding-inline-end: 28px; }
+  dialog[${STREAM_DIALOG_ATTR}] .sd-field:has(> .rx-select)::after {
+    content: ""; position: absolute; inset-inline-end: 14px; inset-block-end: calc(var(--wc-control-h, 40px) / 2 - 2px);
+    width: 6px; height: 6px; color: var(--fg-muted); border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg); pointer-events: none;
+  }
+  dialog[${STREAM_DIALOG_ATTR}] .rx-btn { font-weight: 600; cursor: pointer; }
+  dialog[${STREAM_DIALOG_ATTR}] .rx-btn:hover:enabled { background: var(--surface-sunk); }
+  dialog[${STREAM_DIALOG_ATTR}] [data-stream-actions] > button[type="submit"] {
+    color: var(--on-accent); background: var(--accent); border-color: var(--accent);
+  }
+  dialog[${STREAM_DIALOG_ATTR}] [data-stream-actions] > button[type="submit"]:hover:enabled {
+    background: var(--accent-dim, var(--accent));
+  }
+  dialog[${STREAM_DIALOG_ATTR}] :is(.rx-input, .rx-select, .rx-btn):focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  dialog[${STREAM_DIALOG_ATTR}] :is(.rx-input, .rx-select, .rx-btn):disabled { opacity: .6; cursor: not-allowed; }
+}
 `;

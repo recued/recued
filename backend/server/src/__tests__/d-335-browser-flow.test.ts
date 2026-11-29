@@ -163,6 +163,17 @@ describe('D-335 slice W2 — the adapter takes acted_on out of what the model re
       steps: [{ do: 'click', selector: '#edit', count: 2 }],
     }) }));
   });
+  it('preserves the acknowledged click position and modifiers when drafting a recipe from a browser flow', async () => {
+    const point = { x: 19, y: 27 };
+    const modifiers = ['Shift'];
+    const t = harness(request => request.action === 'click' && request.args.click_point && request.args.click_modifiers
+      ? ok({ clicked: true, acted_on: acted('button', 'Grid', '#grid') }) : ok({}));
+    await t.run('dom-act', { page: PAGE, steps: [{ do: 'click', ref: 'e4', point, modifiers }] });
+    const { recipe } = recipeFromBrowserFlow({ flow_id: 'click-point', steps: t.steps() });
+    expect(recipe.steps).toContainEqual(expect.objectContaining({ op: 'core.dom.act', args: expect.objectContaining({
+      steps: [{ do: 'click', selector: '#grid', point, modifiers }],
+    }) }));
+  });
   it('preserves paste delivery when drafting a recipe from an acknowledged browser flow', async () => {
     const t = harness(request => request.action === 'fill' && request.args.delivery === 'paste'
       ? ok({ pasted: true, acted_on: acted('grid', 'Import rows', '#import') }) : ok({}));

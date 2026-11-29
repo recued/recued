@@ -404,6 +404,8 @@ export interface ServerConfig {
   /** D-315 — the owner's mail templates and standards switches (`mail_fact.*`). */
   mailFactRpcDeps?: import('./mail-facts/mail-fact-rpc-handler.js').MailFactRpcDeps;
   mailWorkService?: import('./mail-work-service.js').MailWorkService;
+  /** D-408 slice 3 — a record's lasting Chat (`record_chat.*`). Forwarded by name below, like `mailWorkService`. */
+  recordChatService?: import('./record-chat-service.js').RecordChatService;
   /** Mail follow-ups (`mail.follow_up.*`) and the follow-up checks a held run makes. ⛔ Forwarded by name below like
    *  every member: undeclared here, `composeListeners` set it inside a conditional spread, nothing carried it to the
    *  websocket binding, and every `mail.follow_up.*` call answered `unknown_method` on a real server while each
@@ -1644,6 +1646,7 @@ export const createServerHandlerSet = (config: ServerConfig = {}): ServerHandler
     formResponseDeps: config.formResponseDeps,
     mailFactRpcDeps: config.mailFactRpcDeps,
     mailWorkService: config.mailWorkService,
+    recordChatService: config.recordChatService,
     mailFollowUpDeps: config.mailFollowUpDeps,
     recordsRpcDeps: config.recordsRpcDeps,
     ownerStorageRpcDeps: config.ownerStorageRpcDeps,

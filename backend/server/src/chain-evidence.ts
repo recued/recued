@@ -7,11 +7,19 @@
  *  change the run made is kept when the owner undoes it (`recordChainUndo`). The store is
  *  `storage/chain-evidence-store.ts`.
  *
+ *  D-409 slice 3: a recipe's run the owner started, or the owner's automation ran, learns too. Its hold opens its
+ *  own request (`noteRecipeChainHeldRun`), under the recipe and how it was started; its answer keeps the call per
+ *  address (`chainCallAtoms`); its rule is spent only when every address is on it (`createRecipeChainRuleAdmission`).
+ *
  *  ⚠ LEARNING NEVER COSTS THE WORK. Each writer here is logged and swallowed when it fails: a
  *  chain not learned is friction (the next call asks), never harm. */
 
 import {
+  CHAIN_RECIPIENT_PIN,
+  chainRecipeKeyHash,
   type ChainCallSignature,
+  type ChainRecipeKey,
+  type ChainRuleAskOffer,
   type ChainRuleAdmission,
   type ChainRuleHooks,
   type ChainRuleRead,
@@ -30,7 +38,8 @@ import type { PreflightNotifier } from '@recued/gateway';
 import type { AuditLogStore } from '@recued/storage';
 
 import {
-  chainCallSignatureOf, chainRawOpSignature, chainStepSignature, chainTier1Signature, type ChainSignatureContext,
+  chainCallAtoms, chainCallSignatureOf, chainHeldCallAtoms, chainRawOpSignature, chainStepSignature, chainTier1Signature,
+  type ChainSignatureContext,
 } from './chain-signature.js';
 import { namedIn, ownDeleteRecord, ownReadRecords } from './chain-own-records.js';
 import { ownerEditsFor } from './chat-plan-edits.js';
@@ -190,6 +199,29 @@ export const chainRuleSuggestedNotice = (words: string | undefined): { title: st
     + 'Until you do, it keeps asking.',
 });
 
+/** D-409 slice 3 — a recipe's runs, as a notice names them. */
+const recipeRunsWords = (recipe: ChainRecipeKey, name: string | undefined): string => {
+  const named = quoted(name ?? recipe.recipe_id);
+  return recipe.started === 'by_hand' ? `When you run ${named} yourself`
+    : recipe.started === 'schedule' ? `When ${named} runs on its schedule`
+      : `When ${named} runs by itself`;
+};
+
+/** D-409 slice 3 — the owner, told once, when a recipe's suggestion opens or grows. */
+export const chainRecipeRuleSuggestedNotice = (recipe: ChainRecipeKey, name: string | undefined): { title: string; text: string } => ({
+  title: 'A rule Recued suggests: changes you approve again and again',
+  text: `${recipeRunsWords(recipe, name)}, you have said yes to the same changes in three runs this month. You can `
+    + 'let them happen without asking, for up to 30 days and 100 times: see Rules Recued suggests, under Contracts. '
+    + 'A send goes without asking only to the people you said yes to. Until you choose, it keeps asking.',
+});
+
+/** D-409 slice 3 — the owner, told once an undo ended the rule for a recipe's runs. */
+export const chainRecipeRuleEndedByUndoNotice = (recipe: ChainRecipeKey, name: string | undefined): { title: string; text: string } => ({
+  title: 'A rule ended because you undid a change',
+  text: `You undid a change ${quoted(name ?? recipe.recipe_id)} made. The rule that let it make that change without `
+    + 'asking has ended, so Recued asks again. It may suggest the rule again after you approve it in three more runs.',
+});
+
 /** The owner, told once an undo ended the rule for a request they repeat. */
 export const chainRuleEndedByUndoNotice = (words: string | undefined): { title: string; text: string } => ({
   title: 'A rule ended because you undid a change',
@@ -214,8 +246,53 @@ const learnForRun = (deps: ChainDeps, run_id: string, now: number): void => {
   const key_hash = learned.key_hash;
   void (async () => {
     const words = await rules.wordsOf(key_hash).catch(() => undefined);
-    await notifier.notify(chainRuleSuggestedNotice(words));
+    let recipe: ChainRecipeKey | undefined;
+    try { recipe = rules.recipeOfKey(key_hash); } catch { recipe = undefined; }
+    await notifier.notify(recipe !== undefined ? chainRecipeRuleSuggestedNotice(recipe, words) : chainRuleSuggestedNotice(words));
   })().catch(() => undefined);
+};
+
+/** D-409 ruling 16 — the learned rule a recipe's held call is offered on its ask, "Always allow (30 days / 100 uses)":
+ *  exactly this call (its atoms), once the learner's open suggestion holds every one of them. None for a held loop of
+ *  several items, a delete (offered on its own, in Contracts), a call no chain can name (one set to ask every time, a
+ *  review), or a store that cannot tell. */
+export const chainRuleAskOfferFor = (
+  rules: Pick<ChainRuleStore, 'askOfferCovers'> | undefined,
+  recipe: ChainRecipeKey | undefined,
+  checkpoint: Checkpoint,
+  now: number,
+): ChainRuleAskOffer | undefined => {
+  if (rules === undefined || recipe === undefined) return undefined;
+  try {
+    const signature = chainCallSignatureOf(checkpoint);
+    if (signature === undefined || signature.delete === true) return undefined;
+    const atoms = chainHeldCallAtoms(checkpoint, signature);
+    const signature_hashes = atoms.map(chainCallSignatureHash);
+    const key_hash = chainRecipeKeyHash(recipe);
+    if (!rules.askOfferCovers(key_hash, signature_hashes, now)) return undefined;
+    return {
+      key_hash, recipe, signature_hashes,
+      ...(atoms.some((atom) => CHAIN_RECIPIENT_PIN in atom.pins) ? { per_address: true as const } : {}),
+    };
+  } catch (error) {
+    warn(`the ask of run ${checkpoint.run_id} offers no rule`, error);
+    return undefined;
+  }
+};
+
+/** D-409 slice 3 — a recipe's run the owner started, or the owner's automation ran, was held for the owner's
+ *  approval: it opens its own request, under its recipe and how it was started, so its answer and outcome are kept
+ *  as a chat's are. Logged and swallowed when it fails. */
+export const noteRecipeChainHeldRun = (
+  store: ChainEvidenceStore | undefined,
+  input: { readonly run_id: string; readonly recipe: ChainRecipeKey; readonly name: string; readonly at: number },
+): void => {
+  if (store === undefined) return;
+  try {
+    void store.openRunRequest(input).catch((error) => warn(`held run ${input.run_id} was not kept`, error));
+  } catch (error) {
+    warn(`held run ${input.run_id} was not noted`, error);
+  }
 };
 
 /** Keep the owner's answer to a held call, with what the call is. A call no request of the owner's
@@ -233,10 +310,16 @@ export const recordChainAnswer = async (
     if (store.requestOfRun(checkpoint.run_id) === undefined) return;
     let signature: ReturnType<typeof chainCallSignatureOf>;
     try { signature = chainCallSignatureOf(checkpoint, chainSignatureContextOf(deps)); } catch { signature = undefined; }
+    // D-409 slice 3 — a recipe's run learns its call per address.
+    let atoms: ChainCallSignature[] | undefined;
+    if (signature !== undefined && store.recipeKeyOfRun(checkpoint.run_id) !== undefined) {
+      try { atoms = chainHeldCallAtoms(checkpoint, signature); } catch { atoms = undefined; signature = undefined; }
+    }
     await store.recordAnswer({
       checkpoint_id: checkpoint.checkpoint_id,
       run_id: checkpoint.run_id,
       ...(signature !== undefined ? { signature } : {}),
+      ...(atoms !== undefined ? { atoms } : {}),
       answer: answer === 'approved' && changedBeforeApproving(checkpoint) ? 'approved_changed' : answer,
       at: (deps?.now ?? Date.now)(),
     });
@@ -372,7 +455,9 @@ export const tellChainRuleEndedByUndo = (
   if (rules === undefined || notifier === undefined) return;
   void (async () => {
     const words = await rules.wordsOf(ended.key_hash).catch(() => undefined);
-    await notifier.notify(chainRuleEndedByUndoNotice(words));
+    let recipe: ChainRecipeKey | undefined;
+    try { recipe = rules.recipeOfKey(ended.key_hash); } catch { recipe = undefined; }
+    await notifier.notify(recipe !== undefined ? chainRecipeRuleEndedByUndoNotice(recipe, words) : chainRuleEndedByUndoNotice(words));
   })().catch(() => undefined);
 };
 
@@ -486,6 +571,8 @@ const chainRuleAdmission = (deps: {
   readonly rules: ChainRuleStore;
   readonly key_hash: string;
   readonly signatureOf: (call: ChainRuleAdmission) => ChainCallSignature | undefined;
+  /** D-409 slice 3 — a recipe's run: the call is on the rule only when each of its atoms is (`chainCallAtoms`). */
+  readonly perAddress?: boolean;
   readonly target: (call: ChainRuleAdmission) => string;
   readonly found: ChainFound;
   readonly auditLog?: Pick<AuditLogStore, 'logActivity'>;
@@ -506,7 +593,9 @@ const chainRuleAdmission = (deps: {
     const now = (deps.now ?? Date.now)();
     let used: ReturnType<ChainRuleStore['use']>;
     try {
-      used = deps.rules.use(deps.key_hash, chainCallSignatureHash(signature), now);
+      used = deps.perAddress === true
+        ? deps.rules.useAll(deps.key_hash, chainCallAtoms(signature, call.args).map(chainCallSignatureHash), now)
+        : deps.rules.use(deps.key_hash, chainCallSignatureHash(signature), now);
     } catch (error) {
       warn(`the chain rule for '${call.slug}' could not be read`, error);
       return null;
@@ -544,6 +633,36 @@ export const createChainRuleAdmission = (deps: {
   found: createChainFound(),
   signatureOf: (call) => chainStepSignature({
     recipe_id: deps.recipe_id,
+    recipe_source_hash: deps.recipe_source_hash,
+    ingredient: call.slug,
+    ...(call.operation_id !== undefined ? { operation_id: call.operation_id } : {}),
+    ...(call.connection_name !== undefined ? { connection_name: call.connection_name } : {}),
+    destructive: call.risk_tier === 'destructive',
+    args: call.args,
+  }),
+  target: (call) => `${deps.run_id}:${call.slug}`,
+});
+
+/** D-409 slice 3 — the gates' hook for a recipe's run the owner started, or the owner's automation ran: a held call
+ *  on the rule the owner accepted for its recipe and how it was started goes ahead without asking, only when every
+ *  address it names is on the rule, spending one use, audited `chain_rule_used` (`<run>:<slug>`). A delete, only of
+ *  a record the same run found, as a chat's run. */
+export const createRecipeChainRuleAdmission = (deps: {
+  readonly rules: ChainRuleStore;
+  readonly recipe: ChainRecipeKey;
+  readonly run_id: string;
+  readonly recipe_source_hash: string;
+  readonly auditLog?: Pick<AuditLogStore, 'logActivity'>;
+  readonly now?: () => number;
+}): ChainRuleHooks => chainRuleAdmission({
+  rules: deps.rules,
+  key_hash: chainRecipeKeyHash(deps.recipe),
+  perAddress: true,
+  ...(deps.auditLog !== undefined ? { auditLog: deps.auditLog } : {}),
+  ...(deps.now !== undefined ? { now: deps.now } : {}),
+  found: createChainFound(),
+  signatureOf: (call) => chainStepSignature({
+    recipe_id: deps.recipe.recipe_id,
     recipe_source_hash: deps.recipe_source_hash,
     ingredient: call.slug,
     ...(call.operation_id !== undefined ? { operation_id: call.operation_id } : {}),

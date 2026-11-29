@@ -56,6 +56,7 @@ import {
 // browse list (discover panel over the catalog ∪ roster union) → the detail
 // (the packs panel in detail-only mode). Both mount here.
 import {
+  PACKS_SURFACE_DETAIL_ATTR,
   PACKS_SURFACE_STYLES,
   mountPacksSurface,
   type PacksSurfaceMount,
@@ -66,10 +67,12 @@ import { DISCOVER_PANEL_STYLES } from '../discover/discover-panel.js';
 // The Use tab's surface styles — inert until a recipe-owning pack's detail
 // renders one.
 import {
+  PACK_APP_ATTR,
   PACK_APP_STYLES,
   type PackAppExecuteCaller,
   type PackAppRecordRefSearchCaller,
 } from './pack-app-view.js';
+import { PACK_REVIEW_MEDIA } from './pack-detail-styles.js';
 // The result panel's OWN stylesheet — scoped to `RECIPE_RESULT_HOST_ATTR`, not
 // to the recipes route, which is what lets a view's output render here at all.
 import { RECIPE_RESULT_PANEL_STYLES } from '../recipes/recipe-result-panel.js';
@@ -156,6 +159,9 @@ export const PACKS_ROUTE_PACKS_SECTION_ATTR =
 export const PACKS_ROUTE_UNAVAILABLE_ATTR =
   'data-recued-packs-route-unavailable';
 
+const useWorkspace = `[${PACKS_ROUTE_PACKS_SECTION_ATTR}]:has([${PACKS_SURFACE_DETAIL_ATTR}]:not([hidden]) [${PACK_APP_ATTR}])`;
+const collapsedWorklists = `${useWorkspace}:has(> [${PACKS_ROUTE_NEEDS_ATTR}] > details:not([open])):has(> .packs-route-sign-ins > details:not([open]))`;
+
 const PACKS_ROUTE_CHROME_STYLES = `
 [${PACKS_ROUTE_HOST_ATTR}] {
   /* Inherit the shell's light/dark tokens instead of hard-pinning light
@@ -225,6 +231,19 @@ const PACKS_ROUTE_CHROME_STYLES = `
 }
 [${PACKS_ROUTE_NEEDS_ATTR}] .packs-needs-list li { overflow-wrap: anywhere; }
 [${PACKS_ROUTE_NEEDS_ATTR}] .packs-needs-state { color: var(--fg-muted); }
+@media ${PACK_REVIEW_MEDIA} {
+  ${useWorkspace} > [${PACKS_ROUTE_NEEDS_ATTR}]:empty { display: none; }
+  ${collapsedWorklists} {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+  ${collapsedWorklists} > :not([${PACKS_ROUTE_NEEDS_ATTR}], .packs-route-sign-ins) {
+    grid-column: 1 / -1;
+  }
+  ${collapsedWorklists} > :is([${PACKS_ROUTE_NEEDS_ATTR}], .packs-route-sign-ins) > details {
+    margin-block-end: 0;
+  }
+}
 @media (max-width: 720px) {
   [${PACKS_ROUTE_HOST_ATTR}] {
     padding: 18px 14px 28px;
@@ -635,7 +654,12 @@ export const bootstrapPacksRoute = (
     ...(opts.authenticationAccessCaller ? { verify: opts.authenticationAccessCaller } : {}),
     ...(opts.onWorklistReconnect ? { onReconnect: opts.onWorklistReconnect } : {}),
     ...(opts.initialWorklistReturn ? { returned: opts.initialWorklistReturn } : {}) }) : null;
-  if (worklist) { const host = doc.createElement('div'); packsSection.appendChild(host); worklist.mount(host); }
+  if (worklist) {
+    const host = doc.createElement('div');
+    host.className = 'packs-route-sign-ins';
+    packsSection.appendChild(host);
+    worklist.mount(host);
+  }
   const worklistUnsubs = opts.subscribe && worklist ? [
     opts.subscribe('pack_installed', () => { void worklist.refresh(); }),
     opts.subscribe('pack_uninstalled', () => { void worklist.refresh(); }),
@@ -718,7 +742,7 @@ export const bootstrapPacksRoute = (
           ...(opts.subscribe !== undefined ? { subscribe: opts.subscribe } : {}),
           onNeedsChange: renderPackNeeds,
         }),
-      mountDetail: (host, onSelectSlug) => {
+      mountDetail: (host, onSelectSlug, repairPlacement) => {
         packs = mountPacksPanel({
           host,
           document: doc,
@@ -842,7 +866,7 @@ export const bootstrapPacksRoute = (
           ...(opts.copyPackInKitchen ? { copyPackInKitchen: opts.copyPackInKitchen } : {}),
           ...(opts.packUpdateCaller ? { packUpdateCaller: opts.packUpdateCaller } : {}),
           ...(opts.packRemovalCaller ? { packRemovalCaller: opts.packRemovalCaller } : {}),
-          ...(opts.packRepairCaller ? { packRepairCaller: opts.packRepairCaller } : {}),
+          ...(opts.packRepairCaller ? { packRepairCaller: opts.packRepairCaller, repairPlacement } : {}),
           ...(opts.packUpdateRegressionCaller ? { packUpdateRegressionCaller: opts.packUpdateRegressionCaller } : {}),
           ...(opts.packsInstallPreviewCaller !== undefined
             ? { runInstallPreview: opts.packsInstallPreviewCaller }

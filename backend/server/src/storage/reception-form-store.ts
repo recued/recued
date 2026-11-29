@@ -341,6 +341,11 @@ export interface FormSubmissionStore {
    *  Now: omit `resolved` to leave the columns untouched; pass `null` to clear
    *  them explicitly. The two are different intentions and no longer spell the
    *  same. */
+  /** 2026-11-28 (D-173 D10) — the owner's cleanup of a turned-away request deletes what the visitor sent:
+   *  this record, its sealed details with it. ⛔ Only a record nothing was made from (`resolved_target_id` is
+   *  null: no task, note, event or response points back at it), and only when the caller has checked that
+   *  no other inbox item and no open request still points at it. True when it went. */
+  deleteUnresolved(submission_id: string): boolean;
   markProcessed(input: {
     submission_id: string;
     /** ⛔ A TERMINAL state of THIS ROW'S kind, checked at runtime.
@@ -594,6 +599,9 @@ export const createReceptionFormSubmissionStore = (
     )
   `);
 
+  const deleteUnresolvedStmt = db.prepare(
+    `DELETE FROM reception_form_submission WHERE submission_id = ? AND resolved_target_id IS NULL`,
+  );
   const findByIdStmt = db.prepare(
     `SELECT * FROM reception_form_submission WHERE submission_id = @submission_id`,
   );
@@ -884,6 +892,10 @@ export const createReceptionFormSubmissionStore = (
         count: row.n,
         oldest_submitted_at: row.oldest_submitted_at,
       };
+    },
+
+    deleteUnresolved(submission_id) {
+      return deleteUnresolvedStmt.run(submission_id).changes > 0;
     },
 
     markProcessed(input) {

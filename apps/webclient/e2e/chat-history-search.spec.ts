@@ -23,6 +23,12 @@ declare global {
 const globalSearch = (page: Page) => page.getByRole('searchbox', { name: 'Search everything' });
 const chatGroup = (page: Page) => page.getByRole('region', { name: 'Chat message search results' });
 const globalResult = (page: Page, id: string) => page.locator(`[data-search-chat-message="${id}"]`);
+/** Since 211b585dff a source with nothing loaded yet waits under the results' Details, with the other sources'
+ *  notes, as `universal-search.spec.ts` opens it. */
+const sourceDetails = async (page: Page) => {
+  const details = page.locator('.rq-sources');
+  if (!await details.evaluate(el => (el as HTMLDetailsElement).open)) await details.locator('summary').click();
+};
 const bootGlobal = async (page: Page, populated = false, saved = false) => {
   await page.addInitScript(({ populated, saved }) => {
     const state: Window['__globalChatSearch'] = {
@@ -130,6 +136,7 @@ test('universal chat search retains saved-view pages, scroll and focus through B
 test('universal chat scans distinguish older unsearched rows, retry the same failed page and retire stale queries', async ({ page }) => {
   await bootGlobal(page);
   await page.evaluate(() => { window.__globalChatSearch.emptyFirst = true; window.__globalChatSearch.incomplete = true; });
+  await sourceDetails(page);
   await globalSearch(page).fill('needle');
   await expect(chatGroup(page)).toContainText('Older messages remain to search');
   await expect(chatGroup(page)).toContainText('Results may be incomplete');

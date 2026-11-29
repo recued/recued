@@ -33,6 +33,7 @@ import type { AuditLogStore } from '@recued/storage';
 import { RESERVE_ACTIONS } from '@recued/storage';
 
 import { readAuditUsageBytes } from './audit-usage-counter.js';
+import { RUN_NOT_HELD_SQL, runCommits } from './storage/run-commits.js';
 
 export interface AuditRetentionConfig {
   /** Keep all entries younger than this. `null` disables age-based
@@ -105,7 +106,12 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
   // is INSERT-OR-REPLACEd to a terminal status the moment the run
   // resumes / is denied / is expired by the checkpoint staleness guard,
   // and outstanding-approval volume is a handful of rows at most.
-  const nonAwaitingSql = `(json_extract(data, '$.commit_status') IS NULL OR json_extract(data, '$.commit_status') != 'awaiting_approval')`;
+  // ⛔ D-403 slice 5 — and a run held for a PEER'S answer (`awaiting_peer`, D-234): the same checkpoint
+  // waits on it. This kept only `awaiting_approval` before (`storage/run-commits.ts`).
+  const nonAwaitingSql = RUN_NOT_HELD_SQL;
+  // A run's commits go with it, but those a failed run, a reviewed execution or the owner still needs.
+  // Looked up at each pass: the commits table may be made after this pruner.
+  const commitsNow = () => { try { return runCommits(deps.db); } catch { return undefined; } };
 
   /** ⛔ WAS A FULL SCAN OF THE ENTIRE AUDIT CORPUS, on an HOURLY tick, to
    *  answer "am I over the trigger?" — which on a healthy server is always
@@ -157,6 +163,13 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
       )
       .get(cutoff) as { total: number };
 
+    const commits = commitsNow();
+    if (commits) {
+      for (const run of deps.db.prepare(`SELECT key, json_extract(data, '$.commit_status') AS status FROM audit_entries
+          WHERE json_extract(data, '$.started_at') < ? AND ${reserveSql} AND ${nonAwaitingSql}`).all(cutoff) as Array<{ key: string; status: unknown }>) {
+        commits.drop(run.key, run.status);
+      }
+    }
     const entriesRes = deps.db
       .prepare(
         `DELETE FROM audit_entries
@@ -201,12 +214,12 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
     // activities (by timestamp). Shared cap across both tables.
     const entriesOldest = deps.db
       .prepare(
-        `SELECT key, length(data) AS len FROM audit_entries
+        `SELECT key, length(data) AS len, json_extract(data, '$.commit_status') AS status FROM audit_entries
            WHERE ${reserveSql} AND ${nonAwaitingSql}
            ORDER BY json_extract(data, '$.started_at') ASC
            LIMIT ?`,
       )
-      .all(cap) as Array<{ key: string; len: number }>;
+      .all(cap) as Array<{ key: string; len: number; status: unknown }>;
     // ⛔ MEASURED ONCE, THEN TRACKED — not re-measured per row.
     //
     //  `measureAuditUsage()` is `SUM(length(data))` over both audit tables: a
@@ -242,6 +255,7 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
     //  transactions are synchronous by construction; an `await` in here would
     //  silently break atomicity rather than fail.
     const deleteEntry = deps.db.prepare(`DELETE FROM audit_entries WHERE key = ?`);
+    const commits = commitsNow();
     const deleteActivity = deps.db.prepare(`DELETE FROM audit_activities WHERE key = ?`);
 
     deps.db.transaction(() => {
@@ -249,6 +263,7 @@ export const createAuditRetention = (deps: AuditRetentionDeps): AuditRetention =
         // Check floor BEFORE deleting.
         if (nonReserveBytes - row.len < minNonReserveFloor) break;
         deleteEntry.run(row.key);
+        commits?.drop(row.key, row.status);
         nonReserveBytes -= row.len;
         rowsRemoved++;
         bytesFreed += row.len;

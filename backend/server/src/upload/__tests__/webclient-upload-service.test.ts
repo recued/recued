@@ -17,7 +17,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { createStorageGate } from '@recued/storage-gate';
+import { createStorageGate, type DiskRoom } from '@recued/storage-gate';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import {
   encodeUploadChunkFrame,
@@ -279,13 +279,12 @@ describe('webclient upload service — create rejections + finalize states', () 
   });
 });
 
-describe('webclient upload service — capacity-bounded effective cap (D-172 size-cap alignment)', () => {
-  // A service whose effective per-create cap is `min(sizeCapBytes, capacity())`,
-  // mirroring the compose-collection-context wiring (capacity = the finalize
-  // surface's `available` = quota - reserve). The default `service` above has no
-  // `availableBytes`, so the static policy cap alone applies there.
-  const serviceWithCapacity = (
-    capacity: () => number,
+describe('webclient upload service — the disk is the limit (D-403)', () => {
+  // Received files have no quota of their own: one upload may take the room the disk has above
+  // Recued's floor, and none at the floor. The default `service` above has no `diskRoom`, so the
+  // static policy cap alone applies there.
+  const serviceWithRoom = (
+    room: () => DiskRoom,
     sizeCapBytes = 1_000_000,
   ): WebclientUploadService =>
     createWebclientUploadService({
@@ -296,7 +295,7 @@ describe('webclient upload service — capacity-bounded effective cap (D-172 siz
       now: () => clock,
       mintUploadId: () => `cap_${++idCounter}`,
       sizeCapBytes,
-      availableBytes: capacity,
+      diskRoom: room,
       ttlMs: TTL,
     });
 
@@ -308,63 +307,45 @@ describe('webclient upload service — capacity-bounded effective cap (D-172 siz
       mime_reported: 'application/octet-stream',
     });
 
-  it('rejects a file larger than the surface capacity even when under the policy cap', async () => {
-    const svc = serviceWithCapacity(() => 400_000); // capacity < the 1 MiB policy cap
+  it('refuses a file larger than the room above the floor, and says it is the disk', async () => {
+    const svc = serviceWithRoom(() => ({ headroom: 400_000, level: 'low' }));
     expect((await createSized(svc, 300_000)).status).toBe('created');
-    expect(await createSized(svc, 500_000)).toEqual({
-      status: 'rejected',
-      reason: 'size_cap_exceeded',
-    });
+    expect(await createSized(svc, 500_000)).toEqual({ status: 'rejected', reason: 'insufficient_disk' });
   });
 
-  it('still enforces the static policy cap when the surface capacity is large', async () => {
-    const svc = serviceWithCapacity(() => 50 * 1024 * 1024); // 50 MiB capacity
-    expect(await createSized(svc, 2_000_000)).toEqual({
-      status: 'rejected',
-      reason: 'size_cap_exceeded', // > the 1 MiB policy cap
-    });
+  it('a file over the policy cap is still too large, whatever room the disk has', async () => {
+    const svc = serviceWithRoom(() => ({ headroom: 50 * 1024 * 1024, level: 'ok' }));
+    expect(await createSized(svc, 2_000_000)).toEqual({ status: 'rejected', reason: 'size_cap_exceeded' });
   });
 
-  it('a zero-capacity surface rejects any non-empty upload', async () => {
-    const svc = serviceWithCapacity(() => 0);
-    expect(await createSized(svc, 1)).toEqual({
-      status: 'rejected',
-      reason: 'size_cap_exceeded',
-    });
+  it('at the floor no upload is stored, though the disk has climbed back a little', async () => {
+    // Leaving `full` takes 256 MB more than the floor, so the room can read above 0 while full.
+    const svc = serviceWithRoom(() => ({ headroom: 100_000, level: 'full' }));
+    expect(await createSized(svc, 1)).toEqual({ status: 'rejected', reason: 'insufficient_disk' });
+    // An empty file takes no room.
+    expect((await createSized(svc, 0)).status).toBe('created');
   });
 
-  it('re-reads the capacity on every create (a reconfigured smaller quota tightens the cap)', async () => {
-    let capacity = 400_000;
-    const svc = serviceWithCapacity(() => capacity);
+  it('a disk it cannot measure leaves only the policy cap: a probe failing is not the disk filling', async () => {
+    const rooms: Array<() => DiskRoom> = [
+      () => ({ headroom: null, level: 'ok' }),
+      () => { throw new Error('statfs failed'); },
+    ];
+    for (const room of rooms) {
+      const svc = serviceWithRoom(room);
+      expect((await createSized(svc, 900_000)).status).toBe('created');
+      expect(await createSized(svc, 2_000_000)).toEqual({ status: 'rejected', reason: 'size_cap_exceeded' });
+    }
+  });
+
+  it('reads the room at every create: a filling disk tightens it, room again loosens it', async () => {
+    let room: DiskRoom = { headroom: 400_000, level: 'ok' };
+    const svc = serviceWithRoom(() => room);
     expect((await createSized(svc, 300_000)).status).toBe('created');
-    capacity = 200_000; // the surface quota was reconfigured smaller
-    expect(await createSized(svc, 300_000)).toEqual({
-      status: 'rejected',
-      reason: 'size_cap_exceeded',
-    });
-  });
-
-  it('the per-file ceiling is the surface CAPACITY, independent of current usage', async () => {
-    // Mirrors the compose-collection-context thunk: capacity = gate.info().available.
-    const gate = createStorageGate({
-      quota: 100 * 1024 * 1024, // reserve = max(10 MiB, 10%) = 10 MiB → available 90 MiB
-      reservePct: 10,
-      surface: 'collection:file:received',
-    });
-    const svc = serviceWithCapacity(() => gate.info().available, 1024 * 1024 * 1024);
-    // A 50 MiB file fits the 90 MiB capacity...
-    expect((await createSized(svc, 50 * 1024 * 1024)).status).toBe('created');
-    // ...and STILL fits after 85 MiB is already stored — the ceiling is the
-    // capacity (90 MiB), NOT the live headroom (5 MiB). Total-storage pressure
-    // is the gate's accounting job (the ingest path accounts, never rejects),
-    // not this per-file admission check.
-    gate.setUsed(85 * 1024 * 1024);
-    expect((await createSized(svc, 50 * 1024 * 1024)).status).toBe('created');
-    // A file larger than the surface capacity is always rejected.
-    expect(await createSized(svc, 95 * 1024 * 1024)).toEqual({
-      status: 'rejected',
-      reason: 'size_cap_exceeded',
-    });
+    room = { headroom: 200_000, level: 'low' };
+    expect(await createSized(svc, 300_000)).toEqual({ status: 'rejected', reason: 'insufficient_disk' });
+    room = { headroom: 900_000, level: 'ok' };
+    expect((await createSized(svc, 300_000)).status).toBe('created');
   });
 });
 

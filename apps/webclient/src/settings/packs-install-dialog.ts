@@ -1217,7 +1217,7 @@ export interface PacksInstallDialogProps {
   /** D-321 C1 — the programs the pack runs, as this server has them (the pack
    *  page's Programs block read them). Absent or empty: nothing is said. */
   programs?: readonly PackToolStatus[];
-  updateTests?: { element: HTMLElement; blocked: boolean };
+  updateTests?: { element: HTMLElement; blocked: boolean; sidebar?: HTMLElement };
   vendorPermissionsReviewed?: boolean;
   vendorPermissionsLoading?: boolean;
   onReconnectVendorPermissions?(name: string): void;
@@ -1401,10 +1401,10 @@ export const renderPacksInstallDialog = (
   const doc = props.document;
   const { pack, collision, grantOverlap, installing } = props;
   const isUpdate = pack.installed_any_version === true && !pack.installed;
-  const container = doc.createElement('section');
-  container.setAttribute(PACKS_DIALOG_ATTR, '');
-  container.setAttribute(PACKS_DIALOG_SLUG_ATTR, pack.slug);
-  container.className = 'packs-dialog';
+  const dialog = doc.createElement('section');
+  dialog.setAttribute(PACKS_DIALOG_ATTR, '');
+  dialog.setAttribute(PACKS_DIALOG_SLUG_ATTR, pack.slug);
+  dialog.className = 'packs-dialog';
   // Slice C — index colliding recipe slugs for the per-recipe inline
   // marker. Built once per render so the recipe loop is O(1) per row.
   // Map value carries the other-pack slugs the user sees in the
@@ -1425,10 +1425,14 @@ export const renderPacksInstallDialog = (
   // keep the labelledby reference stable; collision across packs is
   // impossible because the DD#2 single-row invariant means only one
   // dialog renders at a time.
-  container.setAttribute('role', 'region');
-  container.tabIndex = -1;
+  dialog.setAttribute('role', 'region');
+  dialog.tabIndex = -1;
   const headingId = `packs-dialog-heading-${pack.slug}`;
-  container.setAttribute('aria-labelledby', headingId);
+  dialog.setAttribute('aria-labelledby', headingId);
+
+  const container = doc.createElement('div');
+  container.className = 'packs-dialog-review';
+  dialog.appendChild(container);
 
   const eyebrow = doc.createElement('p');
   eyebrow.className = 'packs-dialog-eyebrow';
@@ -2117,6 +2121,7 @@ export const renderPacksInstallDialog = (
 
   const actions = doc.createElement('div');
   actions.className = 'packs-dialog-actions';
+  let guidance: string | undefined;
 
   const installBtn = doc.createElement('button');
   installBtn.type = 'button';
@@ -2151,31 +2156,48 @@ export const renderPacksInstallDialog = (
     installBtn.setAttribute('aria-busy', 'true');
   } else if (props.deleting) {
     installBtn.disabled = true;
+    guidance = 'A pack removal is in progress.';
   } else if (refusal !== null) {
     // ⛔ D-311 § 5 — the install would refuse this before writing anything,
     // whatever the owner chooses here; the notice at the top says why.
     installBtn.disabled = true;
     installBtn.setAttribute('aria-describedby', INSTALL_REFUSAL_NOTICE_ID);
+    guidance = refusal.code === 'version_mismatch'
+      ? 'Update Recued before continuing.'
+      : 'This pack failed its install checks. See the reason in the review.';
   } else if (missingFirst.length > 0) {
     // ⛔ The install refuses while a pack it needs is missing, whatever else the
     // owner chooses here; the notice at the top says which, with a link to each.
     installBtn.disabled = true;
     installBtn.setAttribute('aria-describedby', MISSING_PACKS_NOTICE_ID);
+    guidance = missingFirst.length === 1
+      ? 'Install the required pack first.'
+      : 'Install the required packs first.';
   } else if (webhooksUnchosen) {
     // ⛔ D-295 — the install refuses without one webhook per binding; say what
     // is missing here rather than after a round trip.
     installBtn.disabled = true;
     installBtn.setAttribute('aria-describedby', 'packs-dialog-webhooks-needed');
+    guidance = props.webhooksLoading
+      ? 'Checking required webhooks…'
+      : 'Choose a webhook for each required binding.';
   } else if (props.permissionsLoading === true) {
     // ⛔ D-305 — nor without what the packs it brings in need, which the preview
     // has not named yet.
     installBtn.disabled = true;
     installBtn.setAttribute('aria-describedby', 'packs-dialog-permissions-checking');
+    guidance = 'Checking what the packs it brings in need…';
   } else if (props.vendorPermissionsLoading || vendorPermissionReviewRequired(props.installPreview) && !props.vendorPermissionsReviewed) {
     installBtn.disabled = true;
     installBtn.setAttribute('aria-describedby', 'packs-dialog-vendor-permissions');
+    guidance = props.vendorPermissionsLoading
+      ? 'Checking vendor permissions…'
+      : 'Complete the vendor permission review to continue.';
   }
-  if (!installing && props.updateTests?.blocked) installBtn.disabled = true;
+  if (!installing && props.updateTests?.blocked) {
+    installBtn.disabled = true;
+    if (!props.updateTests.sidebar) guidance ??= 'Complete the required update review to continue.';
+  }
   installBtn.addEventListener('click', () => {
     props.onSubmit();
   });
@@ -2192,6 +2214,19 @@ export const renderPacksInstallDialog = (
   });
   actions.appendChild(cancelBtn);
 
-  container.appendChild(actions);
-  return container;
+  const decision = doc.createElement('div');
+  decision.className = 'packs-dialog-decision';
+  if (props.updateTests?.sidebar) decision.appendChild(props.updateTests.sidebar);
+  if (props.error !== null) guidance ??= isUpdate
+    ? 'The update failed. See the error in the review.'
+    : 'The install failed. See the error in the review.';
+  if (guidance !== undefined) {
+    const note = doc.createElement('p');
+    note.className = 'packs-dialog-decision-note';
+    note.textContent = guidance;
+    decision.appendChild(note);
+  }
+  decision.appendChild(actions);
+  dialog.appendChild(decision);
+  return dialog;
 };

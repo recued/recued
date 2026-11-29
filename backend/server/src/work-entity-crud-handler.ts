@@ -30,6 +30,9 @@ import { handleWorkEntityLinkedFrom } from './work-entity-linked-from.js';
 import {
   RpcError,
   AssetValidationError,
+  RECUED_BUILTIN_SOURCE_ID,
+  readTaskRepeatOptions,
+  type TaskRepeatChangeRequest,
   WORK_ENTITY_KIND_SET,
   type Commitment,
   type ExecutionSource,
@@ -56,6 +59,7 @@ import type { WsClient } from './ws-server.js';
 import { handleWorkEntitySearch } from './work-entity-search.js';
 import { handleWorkEntityProjectAttention } from './work-entity-project-attention.js';
 import { handleWorkEntityProjectItems } from './work-entity-project-items.js';
+import { createProjectCopy, readProjectCopySource } from './work-entity-project-copy.js';
 import { commitmentCounterparties } from './work-entity-contact-labels.js';
 import {
   SourceRegistrationError,
@@ -225,6 +229,11 @@ const withEntityMutation = async <T>(mutations: WeakMap<WorkEntityStore, Map<str
 
 const withTaskMutation = <T>(store: WorkEntityStore, id: string, mutate: () => Promise<T>): Promise<T> =>
   withEntityMutation(taskMutations, store, id, mutate);
+
+const taskEntity = (store: WorkEntityStore, task: Task): Extract<WorkEntity, { _kind: 'task' }> => {
+  const repeat = task.source_id === RECUED_BUILTIN_SOURCE_ID('task') ? store.taskRepeats.read(task.id) : null;
+  return { _kind: 'task', ...task, ...(repeat ? { repeat_series: repeat } : {}) };
+};
 
 /** ⛔⛔ THE COMPLETION GUARD FOR THE SURFACES THAT ARE NOT THE RPC — the chat
  *  Tier-1 `work.update` tool and the kernel `task-mark-done` ingredient (every
@@ -473,7 +482,14 @@ export const handleWorkEntityGet = async (
   const kind = requireKind('work_entity.get', args.kind);
   const id = requireId('work_entity.get', args.id);
   try {
-    const entity = deps.resolver.readEntity(kind, id);
+    let entity = deps.resolver.readEntity(kind, id);
+    if (entity === null && kind === 'task' && args.include_task_repeat_history === true) {
+      const task = deps.store.readTask(id);
+      if (task?.source_id === RECUED_BUILTIN_SOURCE_ID('task') && task.sync_state === 'tombstoned') {
+        const historical = taskEntity(deps.store, task);
+        if (historical.repeat_series) entity = historical;
+      }
+    }
     if (entity === null) return { entity };
     // D-192 read resolution — the row own Source verdict.
     const [source_freshness] = deps.resolver.sourceFreshness(kind, {
@@ -500,7 +516,7 @@ export const handleWorkEntityGet = async (
           })
         : undefined;
     return {
-      entity,
+      entity: entity._kind === 'task' && !entity.repeat_series ? taskEntity(deps.store, entity) : entity,
       ...(entity._kind === 'note' && deps.store.readNote(entity.id) ? { note_edit_revision: noteEditRevision(entity) } : {}),
       ...(kind === 'commitment' ? { counterparty_labels: commitmentCounterparties([entity], deps.contactDisplay) } : {}),
       ...(source_freshness !== undefined ? { source_freshness } : {}),
@@ -561,18 +577,28 @@ export const handleWorkEntityUpsert = async (
         return { entity: { _kind: 'asset', ...asset } };
       }
       case 'task': {
+        const repeat = 'repeat' in safeArgs ? readTaskRepeatOptions(safeArgs.repeat) : undefined;
+        if ('repeat' in safeArgs && !repeat)
+          throw new RpcError('bad_request', 'Choose a weekly or monthly repeat and a time zone.', 400);
+        const confirm = (task: Task) => {
+          const entity = taskEntity(deps.store, task);
+          if (repeat && (!entity.repeat_series || entity.repeat_series.frequency !== repeat.frequency
+            || entity.repeat_series.mode !== repeat.mode || entity.repeat_series.time_zone !== repeat.time_zone))
+            throw new RpcError('resource_changed', 'This save request already belongs to a different task or repeat schedule.', 409);
+          return { entity };
+        };
         if (update) {
           const input = safeArgs as Parameters<WorkEntityDispatchers['taskUpdate']>[0];
           return await withTaskMutation(deps.store, input.id, async () => {
             requireWritableStoredTask(deps, input.id);
             const { task } = await deps.dispatchers.taskUpdate(input);
-            return { entity: { _kind: 'task', ...task } };
+            return confirm(task);
           });
         }
         const { task } = await deps.dispatchers.taskCreate(
           safeArgs as unknown as Parameters<WorkEntityDispatchers['taskCreate']>[0],
         );
-        return { entity: { _kind: 'task', ...task } satisfies WorkEntity };
+        return confirm(task);
       }
       case 'note': {
         const { note } = update
@@ -663,13 +689,30 @@ export const handleWorkEntityTaskMarkDone = async (
       const entity = requireWritableStoredTask(deps, id);
       // A retry after a lost response must retain the original completion
       // time. Pending vendor writes still need their normal retry path.
-      if (entity.done === args.done && !entity.pending_write) return { entity };
+      if (entity.done === args.done && !entity.pending_write) return { entity: taskEntity(deps.store, entity) };
       const { task } = await deps.dispatchers.taskMarkDone({ id, done: args.done });
-      return { entity: { _kind: 'task', ...task } };
+      return { entity: taskEntity(deps.store, task) };
     });
   } catch (error) {
     return mapCrudError(method, error);
   }
+};
+
+export const handleTaskRepeatChange = async (
+  deps: WorkEntityCrudRpcDeps, args: TaskRepeatChangeRequest,
+): Promise<{ entity: Extract<WorkEntity, { _kind: 'task' }> }> => {
+  const id = requireId('work_entity.task.repeat.change', args?.id);
+  if (!Number.isSafeInteger(args.expected_revision) || args.expected_revision < 1
+    || (args.action !== 'pause' && args.action !== 'resume' && args.action !== 'skip')
+    || Object.keys(args).some(key => key !== 'id' && key !== 'action' && key !== 'expected_revision'))
+    throw new RpcError('bad_request', 'Choose a repeat action and the current revision.', 400);
+  return withTaskMutation(deps.store, id, async () => {
+    if (!deps.store.readTask(id)) throw new RpcError('not_found', 'This task occurrence is unavailable.', 404);
+    const repeat_series = deps.dispatchers.taskRepeatChange({ ...args, id });
+    const task = deps.store.readTask(id);
+    if (!task) throw new RpcError('not_found', 'This task occurrence is unavailable.', 404);
+    return { entity: { _kind: 'task', ...task, repeat_series } };
+  });
 };
 
 /** Whether a commitment's Source can confirm a close of it: a local one, or one that writes
@@ -723,12 +766,15 @@ export const handleWorkEntityCommitmentClose = async (
 type WorkEntityCrudMethods =
   | 'work_entity.project.attention'
   | 'work_entity.project.items'
+  | 'work_entity.project.copy.source'
+  | 'work_entity.project.copy.create'
   | 'work_entity.linked_from'
   | 'work_entity.search'
   | 'work_entity.list'
   | 'work_entity.get'
   | 'work_entity.upsert'
   | 'work_entity.task.mark_done'
+  | 'work_entity.task.repeat.change'
   | 'work_entity.commitment.fulfill'
   | 'work_entity.commitment.cancel'
   | 'work_entity.refund_credits.read'
@@ -745,12 +791,15 @@ export const makeWorkEntityCrudHandlers = (
     methods: [
       'work_entity.project.attention',
       'work_entity.project.items',
+      'work_entity.project.copy.source',
+      'work_entity.project.copy.create',
       'work_entity.linked_from',
       'work_entity.search',
       'work_entity.list',
       'work_entity.get',
       'work_entity.upsert',
       'work_entity.task.mark_done',
+      'work_entity.task.repeat.change',
       'work_entity.commitment.fulfill',
       'work_entity.commitment.cancel',
       'work_entity.refund_credits.read',
@@ -769,6 +818,17 @@ export const makeWorkEntityCrudHandlers = (
       'work_entity.project.items': async (args, client) => {
         requireRegisteredClient(client);
         return handleWorkEntityProjectItems(deps, args);
+      },
+      'work_entity.project.copy.source': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return readProjectCopySource(deps.store, args);
+      },
+      'work_entity.project.copy.create': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        try { return createProjectCopy(deps, args); }
+        catch (error) { return mapCrudError('work_entity.project.copy.create', error); }
       },
       'work_entity.search': async (args, client) => {
         requireRegisteredClient(client);
@@ -800,6 +860,11 @@ export const makeWorkEntityCrudHandlers = (
       'work_entity.task.mark_done': async (args, client) => {
         requireRegisteredClient(client);
         return handleWorkEntityTaskMarkDone(deps, args);
+      },
+      'work_entity.task.repeat.change': async (args, client) => {
+        requireRegisteredClient(client);
+        if (client.client_kind !== 'webclient') throw new RpcError('unauthorized', 'A paired webclient is required.', 401);
+        return handleTaskRepeatChange(deps, args);
       },
       'work_entity.commitment.fulfill': async (args, client) => {
         requireRegisteredClient(client);

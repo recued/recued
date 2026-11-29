@@ -12,8 +12,17 @@ export type StorageKindGroup = (typeof STORAGE_KIND_GROUPS)[number];
  *  - `yours`: the owner's own (knowledge, shared data), never deleted here;
  *  - `with_source`: derived from other data, it goes when that goes;
  *  - `resyncs`: a copy a sync would bring back;
- *  - `not_yet`: a later slice of D-403. */
-export type StorageKindHold = 'yours' | 'with_source' | 'resyncs' | 'not_yet';
+ *  - `only_copy`: held nowhere else (Recued's own local calendar, the files the owner uploaded or
+ *    was sent through a drop link): deleted one at a time where it is shown, never by date here
+ *    (the owner, 2026-11-27, choosing "Leave them out");
+ *  - `from_folder`: a folder Recued watches; the files are the folder's, and Recued keeps only what
+ *    it read from them, which its next scan reads again;
+ *  - `not_yet`: a later slice of D-403;
+ *  - `once`: kept so nothing happens twice (a mail sent once, a declined commitment not proposed again):
+ *    deleting one lets the thing it guards happen again. Never purged;
+ *  - `visitor_record`: what visitors sent through a public form or booking page. A booking is one, and each
+ *    is the sealed record an approved answer is checked against. Never purged. */
+export type StorageKindHold = 'yours' | 'with_source' | 'resyncs' | 'only_copy' | 'from_folder' | 'not_yet' | 'once' | 'visitor_record';
 
 /** One kind of stored data. */
 export interface StorageKindRow {
@@ -32,15 +41,31 @@ export interface StorageKindRow {
   oldest_at?: number;
   /** Items added in the last 30 days. */
   added_30d?: number;
+  /** Bytes those items take, where the server knows them (slice 6: which kind is growing). */
+  added_bytes_30d?: number;
   /** Present when the owner can delete this kind's items older than a date here. */
   purge?: {
-    /** What "older than" counts by: when a row was last saved, a run started, a reading was taken. */
-    by: 'saved' | 'started' | 'taken';
+    /** What "older than" counts by: when a row was last saved, a run started, a reading was taken,
+     *  a message or a file was received (a mailbox's copies, received files), an event ended (a
+     *  calendar's copies), a conversation was last active. */
+    by: 'saved' | 'started' | 'taken' | 'received' | 'ended' | 'active' | 'visited';
     /** The export to offer before deleting, when the kind has one. */
     export?: 'records' | 'runs';
+    /** D-403 — a Records kind's own dates: each `date` or `datetime` field every row has, in the pack's
+     *  words. A purge can go by one (`by`) instead of by when each row was saved: a backfill saves
+     *  months of readings on one day. Absent when the kind has none. */
+    dates?: Array<{ field: string; label: string; kind: 'date' | 'datetime' }>;
   };
   /** Why it can't be purged here; absent when it can. */
   hold?: StorageKindHold;
+  /** D-403 slice 4 — a mailbox's or a calendar's sync start date (epoch ms): its copies from before
+   *  it were deleted here, and no listing stores them again. The mail and the events stay in the
+   *  account. */
+  kept_from?: number;
+  /** D-403 — the start date can move back (`storage.copies.keep_from`): the copies from the earlier
+   *  date are fetched again, as copies, never as news. `earliest_at`: a mailbox lists no further back
+   *  than its window. */
+  refetch?: { earliest_at?: number };
 }
 
 export interface StorageDatabaseInfo {
@@ -50,25 +75,70 @@ export interface StorageDatabaseInfo {
   free_bytes: number;
 }
 
+/** D-403 — the disk the server keeps its data on, and the floor it keeps free. The owner's mail and
+ *  calendar copies have no quota of their own: they take what the disk allows above the floor, and
+ *  at the floor their sync holds (nothing is deleted) until there is room. */
+export interface StorageDiskInfo {
+  /** Free bytes on the disk; absent when it could not be measured. */
+  free_bytes?: number;
+  /** The free space Recued keeps: the owner's `storage.disk_floor_bytes`, or the database's size
+   *  plus 512 MB when that is more. */
+  floor_bytes: number;
+  /** `low` within 2 GB of the floor, `full` at it (mail and calendar sync held). */
+  level: 'ok' | 'low' | 'full';
+}
+
+/** D-403 slice 6 — the kind that added the most bytes in the last 30 days. */
+export interface StorageGrowingKind {
+  kind: string;
+  label: string;
+  added_bytes_30d: number;
+}
+
 export interface StorageKindsResponse {
   measured_at: number;
   database: StorageDatabaseInfo;
   kinds: StorageKindRow[];
+  /** Absent from a server that does not measure its disk (an older one, a harness). */
+  disk?: StorageDiskInfo;
+  /** The kind that grew most in the last 30 days, by bytes; absent when none grew by a known size. */
+  growing?: StorageGrowingKind;
 }
 
 export interface StoragePurgePreviewRequest {
   kind: string;
   /** Epoch ms: items older than this go. At least a day ago. */
   before: number;
+  /** One of the kind's own dates (`purge.dates[].field`); absent ⇒ `purge.by`. A `date` field goes by the
+   *  owner's calendar day `before` falls on. */
+  by?: string;
 }
 
 export interface StoragePurgePreview {
   kind: string;
   before: number;
+  /** The kind's own date it went by, when one was asked for. */
+  by?: string;
   items: number;
   bytes?: number;
   oldest_at?: number;
   newest_at?: number;
+  /** Items from before the cutoff that stay: a file something still uses, a calendar row that stands
+   *  for its whole series. Absent when none do. */
+  kept?: number;
+  /** Received files from before the cutoff that stay because Recued holds their only copy: the owner
+   *  uploaded them, was sent them through a drop link, or a tool made them (the owner, 2026-11-27,
+   *  choosing "Leave them out"). Each is deleted where it is shown. Absent when none do. */
+  only_copy?: number;
+  /** A mailbox's purge: the attachments (received files) its messages take with them because nothing
+   *  else uses them, and those that stay because something does. Absent when the messages carry none,
+   *  or on a server that does not check a file's uses. */
+  attachments?: {
+    items: number;
+    bytes: number;
+    /** Attachments of those messages that stay: another email, a dish, a draft or a send uses them. */
+    kept?: number;
+  };
   /** Binds a run to this preview: the same kind, cutoff and count, within `expires_at`. */
   token: string;
   expires_at: number;
@@ -78,16 +148,39 @@ export interface StoragePurgeRunRequest {
   kind: string;
   before: number;
   token: string;
+  /** The same date the preview went by: a run binds to its preview. */
+  by?: string;
 }
 
 export interface StoragePurgeRunResult {
   kind: string;
   before: number;
+  by?: string;
   deleted: number;
-  /** Items left because something else still points at them (a Records row another row restricts). */
+  /** Items left because something else still points at them (a Records row another row restricts, a
+   *  file a conversation took up or a read held while the purge ran). */
   blocked: number;
-  /** Bytes freed inside the database file, where the kind accounts them. */
+  /** Bytes freed inside the database file, where the kind accounts them; a received file's, on the disk. */
   bytes_freed?: number;
+  /** A mailbox's purge: the attachments deleted with its messages, those left because a conversation
+   *  or a read took them up while it ran, and the bytes they took. */
+  attachments?: { deleted: number; blocked: number; bytes_freed: number };
+}
+
+/** D-403 — move a mailbox's or a calendar's start date back: its copies from `from` on are fetched
+ *  again. */
+export interface StorageKeepFromRequest {
+  kind: string;
+  /** Epoch ms, before the row's `kept_from`. */
+  from: number;
+}
+
+export interface StorageKeepFromResult {
+  kind: string;
+  /** The start date now. */
+  from: number;
+  /** The date it moved back from: a copy from before it that comes again is one Recued held before. */
+  until: number;
 }
 
 /** How long a preview binds a run. */

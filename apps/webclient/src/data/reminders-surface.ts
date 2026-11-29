@@ -50,6 +50,7 @@ import { matchesReminderRecord } from './work-reminder.js';
 export const REMINDERS_HOST_ATTR = 'data-recued-reminders';
 export const REMINDERS_FOCUS_ATTR = 'data-recued-reminders-focus';
 export const REMINDER_READER_SCROLL_ATTR = 'data-reminder-reader-scroll';
+const REMINDER_REVIEW_SCROLL_ATTR = 'data-reminder-review-scroll';
 /** The wording and time fields. */
 export const REMINDERS_FIELD_ATTR = 'data-recued-reminders-field';
 /** Every action this tab handles starts with this. */
@@ -205,6 +206,12 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
   let againPending = Promise.resolve();
   let seq = 0;
   let disposed = false;
+  let reviewList: HTMLElement | null = null;
+  let reviewScroll: { key: string | null; top: number } | undefined;
+  let editFocusInReader = false;
+  let editSelection: {
+    key: string; start: number; end: number; direction: HTMLTextAreaElement['selectionDirection'];
+  } | null = null;
   let pendingFocus: {
     key: string;
     /** An asynchronous reply may redirect only the focus its action owns. */
@@ -460,7 +467,7 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     const doc = target.ownerDocument;
     if (!createHost) {
       createHost = doc.createElement('div');
-      createForm = mountReminderCreateForm({ host: createHost, create: callers.create, now,
+      createForm = mountReminderCreateForm({ host: createHost, create: callers.create, now, desktopSplit: true,
         ...(deps.recovery ? { recovery: deps.recovery } : {}),
         ...(deps.timeZone ? { timeZone: deps.timeZone } : {}),
         onClose: (result, keptId) => {
@@ -679,7 +686,14 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     for (const button of editor?.querySelectorAll<HTMLElement>('[data-reminder-time-preset]') ?? []) button.setAttribute('aria-pressed', 'false');
   };
 
-  const renderActions = (reminder: ReminderView): string => {
+  const renderEditButtons = (id: string): string => {
+    const busy = state.working === id;
+    return `
+      <button type="button" class="data-button" ${act('reminders-save', id)} ${focus(`save:${id}`)} ${busy ? 'disabled' : ''}>${busy ? 'Saving…' : 'Save'}</button>
+      <button type="button" class="data-button" ${act('reminders-edit-close', id)} ${focus(`keep-time:${id}`)} ${busy ? 'disabled' : ''}>Discard changes</button>`;
+  };
+
+  const renderActions = (reminder: ReminderView, pinEditButtons = false): string => {
     const id = reminder.reminder_id;
     const busy = state.working === id;
     if (reminder.managed_by === 'clock') return `<div class="reminders-managed"><span>Managed in Yours</span>
@@ -695,22 +709,21 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
             <textarea rows="3" maxlength="${REMINDER_TEXT_MAX}" ${REMINDERS_FIELD_ATTR}="text" data-reminder-id="${e(id)}"
               ${focus(`text:${id}`)}${state.editing.errorField === 'text' ? ' aria-invalid="true"' : ''}${busy ? ' disabled' : ''}>${e(state.editing.text)}</textarea>
           </label>
-          <label class="reminders-field">
-            <span>When${otherClock ? ` <span class="reminders-subtle">(${e(zone)} time)</span>` : ''}</span>
-            <input type="datetime-local" ${REMINDERS_FIELD_ATTR}="at" data-reminder-id="${e(id)}"
-              value="${e(state.editing.value)}" ${focus(`at:${id}`)}${state.editing.errorField === 'at' ? ' aria-invalid="true"' : ''} ${busy ? 'disabled' : ''}>
-          </label>
-          <div class="reminders-buttons" role="group" aria-label="Choose a reminder time">
-            ${REMINDER_TIME_PRESETS.map(preset => `<button type="button" class="data-button" ${act('reminders-time-preset', id)}
-              data-reminder-time-preset="${preset.key}" ${focus(`preset:${preset.key}:${id}`)} aria-pressed="${state.editing?.choice?.preset === preset.key}" ${busy ? 'disabled' : ''}>${preset.label}</button>`).join('')}
+          <div class="reminders-edit-timing">
+            <label class="reminders-field">
+              <span>When${otherClock ? ` <span class="reminders-subtle">(${e(zone)} time)</span>` : ''}</span>
+              <input type="datetime-local" ${REMINDERS_FIELD_ATTR}="at" data-reminder-id="${e(id)}"
+                value="${e(state.editing.value)}" ${focus(`at:${id}`)}${state.editing.errorField === 'at' ? ' aria-invalid="true"' : ''} ${busy ? 'disabled' : ''}>
+            </label>
+            <div class="reminders-buttons" role="group" aria-label="Choose a reminder time">
+              ${REMINDER_TIME_PRESETS.map(preset => `<button type="button" class="data-button" ${act('reminders-time-preset', id)}
+                data-reminder-time-preset="${preset.key}" ${focus(`preset:${preset.key}:${id}`)} aria-pressed="${state.editing?.choice?.preset === preset.key}" ${busy ? 'disabled' : ''}>${preset.label}</button>`).join('')}
+            </div>
+            <p class="reminders-subtle" data-reminder-time-preview role="status">${e(previewText(state.editing))}</p>
+            <p class="reminders-subtle">${e(zone)} time. Presets use the time you choose them. Save to apply the selected time.</p>
+            ${state.editing.error !== null ? `<p class="reminders-error" role="alert">${e(state.editing.error)}</p>` : ''}
           </div>
-          <p class="reminders-subtle" data-reminder-time-preview role="status">${e(previewText(state.editing))}</p>
-          <p class="reminders-subtle">${e(zone)} time. Presets use the time you choose them. Save to apply the selected time.</p>
-          ${state.editing.error !== null ? `<p class="reminders-error" role="alert">${e(state.editing.error)}</p>` : ''}
-          <div class="reminders-buttons">
-            <button type="button" class="data-button" ${act('reminders-save', id)} ${focus(`save:${id}`)} ${busy ? 'disabled' : ''}>${busy ? 'Saving…' : 'Save'}</button>
-            <button type="button" class="data-button" ${act('reminders-edit-close', id)} ${focus(`keep-time:${id}`)} ${busy ? 'disabled' : ''}>Discard changes</button>
-          </div>
+          ${pinEditButtons ? '' : `<div class="reminders-buttons">${renderEditButtons(id)}</div>`}
         </div>`;
     }
     if (state.confirming === id) {
@@ -827,7 +840,9 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     const heading = inline
       ? `<h3 id="reminders-reader-title" class="reminders-detail-text" tabindex="-1" ${focus('detail')}>${e(reminder?.text ?? 'Reminder')}</h3>`
       : `<h2 class="data-section-title" tabindex="-1" ${focus('detail')}>Reminder</h2>`;
-    const actions = reminder ? renderActions(reminder) : '';
+    const pinnedEdit = inline && reminder?.state === 'pending' && reminder.managed_by !== 'clock'
+      && state.editing?.id === reminder.reminder_id;
+    const actions = reminder ? renderActions(reminder, pinnedEdit) : '';
     const body = `${detail.error ? `<p class="reminders-error" role="alert">${e(detail.error)} <button type="button" class="data-button" ${act('reminders-retry')} ${focus('retry')}>Try again</button></p>` : ''}
       ${reminder ? `<article class="reminders-detail" data-reminder-id="${e(detail.id)}" data-state="${e(reminder.state)}">
         ${inline ? '' : `<p class="reminders-detail-text">${e(reminder.text)}</p>`}
@@ -845,8 +860,9 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
         ${inline ? '' : actions}
       </article>` : detail.loaded ? '<p class="reminders-empty">This reminder is no longer available. It may have been removed, or its 30-day history has expired.</p>'
         : detail.loading ? '<p class="reminders-empty" role="status">Loading reminder…</p>' : ''}`;
-    if (inline) return `<section class="reminders-reader" aria-labelledby="reminders-reader-title">
+    if (inline) return `<section class="reminders-reader${pinnedEdit ? ' reminders-reader--editing' : ''}" aria-labelledby="reminders-reader-title">
       ${toolbar}<div class="reminders-reader-content" ${REMINDER_READER_SCROLL_ATTR}="${e(detail.id)}">${heading}${renderNotice()}${body}</div>
+      ${pinnedEdit ? `<footer class="reminders-buttons reminders-reader-footer">${renderEditButtons(detail.id)}</footer>` : ''}
     </section>`;
     return `<section class="reminders" ${REMINDERS_HOST_ATTR}>
       ${toolbar}${heading}${renderNotice()}<div data-reminders-create-slot></div>${recoveries()}${body}
@@ -855,10 +871,15 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
   const render = (): string => {
     const detail = state.detail;
     if (detail && !showWorkspace()) return renderDetail(detail);
-    const desktop = deps.desktopWorkspace?.() === true && callers.get !== undefined;
-    const inline = detail !== null;
+    const desktop = deps.desktopWorkspace?.() === true;
+    const reviewPane = desktop ? triage.render({ reviewScrollAttr: REMINDER_REVIEW_SCROLL_ATTR }) : '';
+    const reader = detail ? renderDetail(detail, true) : '';
+    const side = reviewPane && reader ? `<div class="reminders-review-and-reader">${reviewPane}${reader}</div>` : reviewPane || reader;
+    const inline = side !== '';
+    const canOpenRows = desktop && callers.get !== undefined;
     const list = `${state.error !== null && state.loaded ? `<p class="reminders-error" role="alert">${e(state.error)}</p>` : ''}
-        ${renderFilters(inline)}${triage.render(inline)}${renderUpcoming(desktop, inline)}${renderHistory(desktop, inline)}`;
+        ${renderFilters(inline)}${reviewPane ? '' : triage.render({ compact: inline })}
+        ${renderUpcoming(canOpenRows, inline && canOpenRows)}${renderHistory(canOpenRows, inline && canOpenRows)}`;
     return `<section class="reminders" ${REMINDERS_HOST_ATTR}>
         <header class="reminders-header">
           <h2 class="data-section-title">Reminders</h2>
@@ -871,8 +892,8 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
         ${detail ? '' : '<p class="reminders-intro">Each reminder rings once, at its time, on every channel you set up.</p>'}
         <div data-reminders-create-slot></div>
         ${recoveries()}
-        ${detail ? `<div class="reminders-workspace"><div class="reminders-workspace-list">${list}</div>${renderDetail(detail, true)}</div>`
-          : renderNotice() + list}
+        ${detail ? '' : renderNotice()}
+        ${side ? `<div class="reminders-workspace"><div class="reminders-workspace-list">${list}</div>${side}</div>` : list}
       </section>`;
   };
   return {
@@ -1077,13 +1098,24 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
     hasInFlightWork: () => triage.writing() || state.working !== null || createForm?.pending() === true,
 
     captureFocus: (active) => {
+      if (reviewList) reviewScroll = { key: reviewList.getAttribute(REMINDER_REVIEW_SCROLL_ATTR), top: reviewList.scrollTop };
       createFocus = createHost?.contains(active as Node) ? active as HTMLElement : null;
-      const key = (active as HTMLElement | null | undefined)?.getAttribute?.(REMINDERS_FOCUS_ATTR);
-      return typeof key === 'string' && key.length > 0 ? key : null;
+      const key = active?.getAttribute?.(REMINDERS_FOCUS_ATTR);
+      editFocusInReader = Boolean(active?.closest?.('.reminders-reader--editing'));
+      editSelection = null;
+      if (active?.tagName === 'TEXTAREA' && key && state.editing && key === `text:${state.editing.id}`) {
+        const input = active as HTMLTextAreaElement;
+        editSelection = { key, start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection };
+      }
+      return key || null;
     },
 
     restoreFocus: (root, key) => {
       if (disposed) return;
+      const hadReviewPane = reviewList !== null;
+      reviewList = root.querySelector?.<HTMLElement>(`[${REMINDER_REVIEW_SCROLL_ATTR}]`) ?? null;
+      if (reviewList && reviewScroll?.key === reviewList.getAttribute(REMINDER_REVIEW_SCROLL_ATTR)) reviewList.scrollTop = reviewScroll.top;
+      const reviewLayoutChanged = hadReviewPane !== (reviewList !== null);
       const searchForm = root.querySelector?.<HTMLFormElement>('[data-reminders-search]');
       if (searchForm) searchForm.onsubmit = event => { event.preventDefault(); applyFilters(); };
       const createSlot = root.querySelector?.('[data-reminders-create-slot]');
@@ -1100,10 +1132,28 @@ export const createRemindersSurface = (deps: RemindersSurfaceDeps): RemindersSur
         `[${REMINDERS_FOCUS_ATTR}="${value.replace(/["\\]/g, '\\$&')}"]`,
       ) as HTMLElement | null | undefined;
       const fallbacks = owned && request.fallback !== undefined ? typeof request.fallback === 'string' ? [request.fallback] : request.fallback : [];
-      const found = control(wanted) ?? fallbacks.map(control).find(Boolean);
+      const found = control(wanted) ?? (wanted === 'triage-results' ? control('triage-review') ?? control('detail') : undefined)
+        ?? fallbacks.map(control).find(Boolean);
       const foundKey = found?.getAttribute?.(REMINDERS_FOCUS_ATTR) ?? wanted;
       found?.focus?.({ preventScroll: !owned || foundKey === key });
-      return !!found && owned && foundKey !== key;
+      if (found?.tagName === 'TEXTAREA' && editSelection?.key === foundKey) {
+        (found as HTMLTextAreaElement).setSelectionRange(editSelection.start, editSelection.end, editSelection.direction);
+      }
+      editSelection = null;
+      const reader = found?.closest?.('.reminders-reader--editing');
+      const editorMoved = state.editing !== null && found?.getAttribute?.('data-reminder-id') === state.editing.id
+        && Boolean(reader) !== editFocusInReader;
+      const footer = editorMoved ? reader?.querySelector<HTMLElement>('.reminders-reader-footer') : undefined;
+      const reviewFooter = (owned || reviewLayoutChanged) && foundKey === 'triage-review' ? found?.closest('.reminders-triage--pane')
+        ?.querySelector<HTMLElement>('.reminders-triage-review-footer') : undefined;
+      const reveal = footer ?? reviewFooter;
+      if (reveal && found) {
+        // The route restores scroll after focus. Reveal the actions once that restoration has finished.
+        found.ownerDocument.defaultView?.requestAnimationFrame?.(() => {
+          if (reveal.isConnected && found.ownerDocument.activeElement === found) reveal.scrollIntoView({ block: 'nearest' });
+        });
+      }
+      return editorMoved || (!!found && (reviewLayoutChanged || (owned && foundKey !== key)));
     },
 
     dispose: () => {
@@ -1180,6 +1230,7 @@ export const REMINDERS_STYLES = `
 [${REMINDERS_HOST_ATTR}] .reminders-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 [${REMINDERS_HOST_ATTR}] .reminders-edit,
 [${REMINDERS_HOST_ATTR}] .reminders-confirm { display: grid; gap: 6px; grid-column: 1 / -1; font-size: 13px; }
+[${REMINDERS_HOST_ATTR}] .reminders-edit-timing { display:contents; }
 [${REMINDERS_HOST_ATTR}] .reminders-edit { gap: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
 [${REMINDERS_HOST_ATTR}] .reminders-field { display: grid; gap: 2px; font-size: 12px; color: var(--muted); max-width: 20em; }
 [${REMINDERS_HOST_ATTR}] .reminders-field input,
@@ -1218,6 +1269,30 @@ export const REMINDERS_STYLES = `
 [${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-triage-select { grid-column:1; justify-content:center; align-self:stretch; min-width:44px; }
 [${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-triage-select + .reminders-open-row { grid-column:2; }
 [${REMINDERS_HOST_ATTR}] .reminders-workspace-list .reminders-when { font-size:12px; color:var(--muted); }
+[${REMINDERS_HOST_ATTR}] .reminders-triage--pane {
+  display:block; position:sticky; top:var(--wc-space-md,16px); margin:0; padding:0;
+  border-radius:var(--wc-radius,9px); background:var(--surface);
+}
+[${REMINDERS_HOST_ATTR}] .reminders-triage--pane .reminders-triage-review {
+  display:flex; flex-direction:column; gap:0;
+  max-height:max(22rem, calc(100dvh - var(--wc-header-height,56px) - var(--wc-connection-banner-h,0px) - 16.5rem));
+}
+[${REMINDERS_HOST_ATTR}] .reminders-triage-review-header {
+  flex-shrink:0; display:grid; gap:8px; padding:12px 16px; border-bottom:1px solid var(--border);
+}
+[${REMINDERS_HOST_ATTR}] .reminders-triage-review-header h3 { font-size:16px; }
+[${REMINDERS_HOST_ATTR}] .reminders-triage-review-list {
+  min-height:7.5rem; overflow:auto; overscroll-behavior:contain; padding:0 16px;
+}
+[${REMINDERS_HOST_ATTR}] .reminders-triage-review-list:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+[${REMINDERS_HOST_ATTR}] .reminders-triage-review-list ul { list-style:none; gap:0; margin:0; padding:0; }
+[${REMINDERS_HOST_ATTR}] .reminders-triage-review-list li { display:grid; gap:4px; padding:12px 0; }
+[${REMINDERS_HOST_ATTR}] .reminders-triage-review-list li + li { border-top:1px solid var(--border); }
+[${REMINDERS_HOST_ATTR}] .reminders-triage-review-footer {
+  flex-shrink:0; justify-content:flex-end; padding:10px 16px; border-top:1px solid var(--border);
+}
+[${REMINDERS_HOST_ATTR}] .reminders-review-and-reader { display:grid; gap:var(--wc-space-md,16px); min-width:0; }
+[${REMINDERS_HOST_ATTR}] .reminders-review-and-reader .reminders-triage--pane { position:static; }
 [${REMINDERS_HOST_ATTR}] .reminders-reader {
   display:flex; flex-direction:column; min-width:0; overflow:hidden;
   border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface);
@@ -1231,6 +1306,22 @@ export const REMINDERS_STYLES = `
 }
 [${REMINDERS_HOST_ATTR}] .reminders-reader .reminders-detail { gap:16px; max-width:none; padding:0; border:0; border-radius:0; background:none; }
 [${REMINDERS_HOST_ATTR}] .reminders-reader .reminders-detail-meta > div { align-content:start; }
+[${REMINDERS_HOST_ATTR}] .reminders-reader--editing {
+  position:sticky; top:var(--wc-space-md,16px);
+  max-height:max(12rem, calc(100dvh - var(--wc-header-height,56px) - var(--wc-connection-banner-h,0px) - 128px));
+}
+[${REMINDERS_HOST_ATTR}] .reminders-reader--editing .reminders-detail { gap:12px; }
+[${REMINDERS_HOST_ATTR}] .reminders-reader--editing .reminders-detail-meta dd { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; }
+[${REMINDERS_HOST_ATTR}] .reminders-reader--editing .reminders-message { max-width:none; }
+[${REMINDERS_HOST_ATTR}] .reminders-reader--editing .reminders-edit { gap:8px; padding-top:8px; }
+[${REMINDERS_HOST_ATTR}] .reminders-reader--editing .reminders-edit-timing {
+  display:grid; gap:8px; min-width:0; padding:8px 12px; border:1px solid var(--border);
+  border-radius:var(--wc-radius,9px); overflow-wrap:anywhere;
+}
+[${REMINDERS_HOST_ATTR}] .reminders-reader-footer {
+  flex-shrink:0; justify-content:flex-end; padding:10px 16px; border-top:1px solid var(--border);
+}
+[${REMINDERS_HOST_ATTR}] .reminders-reader-footer > button { min-height:var(--wc-control-h,40px); }
 [${REMINDERS_HOST_ATTR}] .reminders-reader :is(.reminders-notice,.reminders-empty) { margin:0; }
 @media (min-height:600px) {
   [${REMINDERS_HOST_ATTR}] .reminders-reader {

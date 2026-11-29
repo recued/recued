@@ -51,6 +51,7 @@ export { fetchSlackUserEmail, type FetchSlackUserEmailOptions } from './slack-us
 export {
   createTelegramTransport,
   telegramMessageFits,
+  TELEGRAM_TEXT_BUDGET,
   type TelegramTransportOptions,
 } from './telegram.js';
 // D-192 CORE #6 make-live — the third chat transport. The address codec is

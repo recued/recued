@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { createStorageGate } from '@recued/storage-gate';
-import { TIER1_TOOL_DESCRIPTORS, type ToolEntry, type InternalToolRegistry } from '@recued/contracts';
+import { TIER1_TOOL_DESCRIPTORS, type ChatMailRef, type ChatMailRefInput, type ToolEntry, type InternalToolRegistry } from '@recued/contracts';
 import { createWarehouseEventBus } from '@recued/warehouse-events';
 import { createInboundFileCollection } from '../../../../backend/server/src/collections/file/inbound-file-collection.js';
 import { createEncryptedBlobStore } from '../../../../backend/server/src/storage/blob-store.js';
@@ -21,6 +21,8 @@ const CHAT_FILES_PREFIX = 'chat-file-browser-';
 
 export const createQueueFixture = (broadcast: ChatBroadcastEmitter, delivery = false, attachmentDelivery = false,
   options: { holdInModel?: boolean; holdClosingBrief?: boolean; answer?: string; beforeAnswer?: () => Promise<void>; registry?: InternalToolRegistry;
+    pickedMail?: (ref: ChatMailRefInput) => ChatMailRef | null;
+    resolveLinkedMailThreads?: import('../../../../backend/server/src/chat-linked-mail.js').ResolveLinkedMailThreads;
     modelResponse?: (packet: Record<string, unknown>) => unknown | Promise<unknown> } = {}) => {
   const db = new Database(':memory:'); ensureChatSchema(db); const store = createChatStore(db);
   store.createSession({ id: 's', title: 'Shared conversation' });
@@ -41,6 +43,7 @@ export const createQueueFixture = (broadcast: ChatBroadcastEmitter, delivery = f
   const tools: ToolEntry[] = options.holdClosingBrief ? [{ ...TIER1_TOOL_DESCRIPTORS['mail.read'], tier: 1 }] : [];
   const modelInputs: Record<string, unknown>[] = [];
   const raw = createChatOrchestrator({ chatStore: store, selfSignature, broadcast,
+    resolveLinkedMailThreads: options.resolveLinkedMailThreads,
     registry: options.registry ?? { list: () => tools, listByTier: () => tools, getByName: name => tools.find(tool => tool.name === name) ?? null,
       dispatch: async () => ({ ok: true, result: { body: 'Please prepare a revised offer for Acme.' } }), subscribeRefresh: () => () => {} },
     ...(options.holdInModel || options.holdClosingBrief || options.modelResponse ? { executeAiCall: async (_manifest, input) => {
@@ -121,9 +124,9 @@ export const createQueueFixture = (broadcast: ChatBroadcastEmitter, delivery = f
   const orchestrator = withQueuedChatTurns({ ...raw, runTurn: async input => {
     executions.push(input.message); if (executions.length === 1 && !options.holdInModel && !options.holdClosingBrief) await held; return raw.runTurn(input);
   } }, { db, store, broadcast, pollMs: 20, ...(bridge ? { messengerBridge: bridge } : {}) });
-  const deps = { store, orchestrator, selfSignature };
+  const deps = { store, orchestrator, selfSignature, pickedMail: options.pickedMail };
   return { executions, release, modelInputs, deliveryCount: () => deliveries, snapshot: () => orchestrator.turnQueue!.snapshot('s'),
-    uploads, files, blobs, db,
+    uploads, files, blobs, db, store,
     messages: () => store.listMessages('s'),
     /** Store a running note, as a fold during a turn would. */
     writeBrief: (session: string, brief: Record<string, unknown>) => store.writeSessionBrief(session, JSON.stringify(brief)),

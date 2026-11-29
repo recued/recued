@@ -534,6 +534,29 @@ describe('calendar dispatcher — write handlers', () => {
     expect(h.upserted).toHaveLength(1);
   });
 
+  // ⛔ Graph's `iCalUId` is read-only: an Outlook event made from an invite
+  // carries Exchange's own id, and the Calendar Invites recipe never found it
+  // again by the invite's UID (2026-11-26).
+  it("create keeps the UID it asked for when the calendar made the event under its own", async () => {
+    const res = await handleCalendarCreate(h.deps, {
+      slug: 'work', calendar_id: 'cal-1',
+      event: { calendar_id: 'cal-1', summary: 'Dr. Lee follow-up', start_at: 100, end_at: 200, timezone: 'UTC',
+        is_all_day: false, status: 'confirmed', ical_uid: 'invite-1@clinic.example' } as never,
+    });
+    expect(res).toEqual({ source_id: 'evt-from-provider-1', ical_uid: 'invite-1@clinic.example' });
+    expect(h.upserted[0]).toMatchObject({ kept_ical_uid: 'invite-1@clinic.example', event: { ical_uid: 'invite-1@clinic.example' } });
+  });
+
+  it('create keeps nothing when the calendar kept the UID asked for', async () => {
+    const res = await handleCalendarCreate(h.deps, {
+      slug: 'work', calendar_id: 'cal-1',
+      event: { calendar_id: 'cal-1', summary: 'Kept', start_at: 100, end_at: 200, timezone: 'UTC',
+        is_all_day: false, status: 'confirmed', ical_uid: 'uid-1@example' } as never,
+    });
+    expect(res.ical_uid).toBe('uid-1@example');
+    expect(h.upserted[0]).not.toHaveProperty('kept_ical_uid');
+  });
+
   it('create surfaces CalendarAdapterError as RpcError; warehouse untouched', async () => {
     const harness = buildHarness('gcal', {
       async createEvent() {

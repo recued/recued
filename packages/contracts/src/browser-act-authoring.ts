@@ -2,7 +2,8 @@ import { BROWSER_ACT_MAX_STEPS, BROWSER_ACT_MAX_WAIT_SECONDS, BROWSER_ACT_READ_M
 import { BROWSER_COLLECT_MAX_ITEMS, BROWSER_COLLECT_MAX_PAGES, BROWSER_COLLECT_MAX_SECONDS } from './browser-collect.js';
 import { BROWSER_DATA_MAX_OPERATIONS, BROWSER_DATA_TRANSFORMS } from './browser-data.js';
 import { OPS } from './conditions.js';
-import { BRIDGE_SCROLL_TO, BRIDGE_UPLOAD_MAX_FILES } from './bridge.js';
+import { BROWSER_CLICK_MODIFIERS, BRIDGE_SCROLL_TO, BRIDGE_UPLOAD_MAX_FILES,
+  BRIDGE_WHEEL_DIRECTIONS, BRIDGE_WHEEL_DEFAULT_PIXELS, BRIDGE_WHEEL_MAX_PIXELS } from './bridge.js';
 
 /** Compact common authoring surface. The strict runtime parsers remain the
  * authority for operation-specific combinations; advanced parameters are open
@@ -22,20 +23,29 @@ export const BROWSER_ACT_STEPS_ARGUMENT_SCHEMA = {
     if: { properties: { do: { const: 'seek' } }, required: ['do'] },
     then: { required: ['at_seconds'], oneOf: [{ required: ['ref'] }, { required: ['selector'] }, { required: ['text'] }] },
   }, {
+    if: { properties: { do: { const: 'wheel' } }, required: ['do'] },
+    then: { required: ['direction'], oneOf: [{ required: ['ref'] }, { required: ['selector'] }, { required: ['text'] }] },
+  }, {
     if: { properties: { do: { const: 'data' } }, required: ['do'] },
     then: { not: { required: ['id'] } },
   }], properties: {
-    do: { type: 'string', enum: ['type', 'click', 'press', 'submit', 'wait', 'read', 'collect', 'data', 'table', 'ask', 'scroll', 'go', 'back', 'reload', 'close', 'hover', 'drag', 'seek', 'download', 'upload'],
-      description: `Choose an operation supported by the observed target. type requires a captured editable target; links/buttons use click. For an unfamiliar destination, batch its observed click and a read. collect requires max_pages (integer 1-${BROWSER_COLLECT_MAX_PAGES}); max_items is integer 1-${BROWSER_COLLECT_MAX_ITEMS}. Larger limits refuse the whole batch before actions.` },
+    do: { type: 'string', enum: ['type', 'click', 'press', 'submit', 'wait', 'read', 'collect', 'data', 'table', 'ask', 'scroll', 'go', 'back', 'reload', 'close', 'hover', 'wheel', 'drag', 'seek', 'download', 'upload'],
+      description: `Press a navigation key at current focus by omitting ref, selector and text. An explicit press target receives focus before the key. Use wheel with direction and an observed target for a mouse-wheel gesture. Scroll by screen uses a scroll area ref; untargeted scroll moves the document. press also accepts letter keys for typeahead. click activates by pointer. type requires a captured editable target. For an unfamiliar destination, batch its observed activation and a read. collect requires max_pages (integer 1-${BROWSER_COLLECT_MAX_PAGES}); max_items is integer 1-${BROWSER_COLLECT_MAX_ITEMS}. Larger limits refuse the whole batch before actions.` },
     page: { type: 'string', description: 'Each new browser batch needs a starting page: supply the call page or the first step page/url. Later steps in that batch may omit page to follow its current tab, including a read after navigation. Exact returned document handle for observed refs; copy page/ref together. A URL does not bind refs after navigation. Do not combine with url.' },
     url: { type: 'string', description: 'HTTP/S address of this step\'s tab; use page for a handle. Do not combine with page.' },
-    ref: { type: 'string', pattern: '^e[1-9]\\d{0,8}$', description: 'Observed outline ref for an action, table or scoped read. [button: Save](e13) means {"do":"click","ref":"e13"}; e13 belongs in ref, not selector. Refs name one document: page must be its returned handle after navigation. Wait does not take ref.' },
+    ref: { type: 'string', pattern: '^e[1-9]\\d{0,8}$', description: 'Observed outline ref for an action, table or scoped read. The e13 in [button: Save](e13) goes in ref. The do field chooses the operation. Refs name one document, so use its returned page handle after navigation. Wait does not take ref.' },
     selector: { type: 'string', description: 'Observed CSS selector for an action, table, wait or scoped read. A read selects one matching root, not all matches. matched_count counts matches; selected_index is 1-based DOM order: 1=first, 2=second. Complete covers only that root subtree, not another ordinal or the full page. Outline refs such as e13 belong in ref.' },
     role: { type: 'string', description: 'Element action: optionally narrow an observed text label by its role, such as button or link.' },
     value: { type: 'string', description: 'Type: actual text or an observed native option. Finish any data call first and copy its result into value. $input and {{...}} are literal text here. Set delivery:"paste" for a paste event. Checkbox uses "true"/"false", radio "true". Password/PIN/sign-in code use secret.' },
-    key: { type: 'string', description: 'Press: a key such as ArrowDown, Enter, Escape or Tab. Supply the observed target ref or selector. Use the focus owner ref to move within a focused widget.' },
+    key: { type: 'string', description: 'Home, End, arrow and paging keys, Escape and Shift+F10 can use current focus. Join requested modifiers with +. Use the focus owner ref for keys within a widget. Enter or Space can return a file_ref for an immediate export.' },
     at_seconds: { type: 'number', minimum: 0, description: 'Seek: absolute playback timestamp in seconds on an observed audio or video element. Preserves play/pause.' },
     count: { type: 'integer', enum: [1, 2], description: 'Click only. Set count: 2 for one double-click gesture on the observed target. Default 1.' },
+    point: { type: 'object', additionalProperties: false, required: ['x', 'y'],
+      description: 'Click only. Exact CSS-pixel offset from the target box’s top-left, when a position within it matters.',
+      properties: { x: { type: 'number', minimum: 0 }, y: { type: 'number', minimum: 0 } } },
+    modifiers: { type: 'array', minItems: 1, maxItems: BROWSER_CLICK_MODIFIERS.length, uniqueItems: true,
+      items: { type: 'string', enum: BROWSER_CLICK_MODIFIERS },
+      description: 'Click only. Hold these keys during the click, for example modifiers: ["Shift"]. Include them in the click step itself.' },
     download_wait: { type: 'number', exclusiveMinimum: 0, maximum: BROWSER_ACT_MAX_WAIT_SECONDS,
       description: 'Click: seconds to wait for a generated export. For an observed file link use do:"download" with its ref. Returns stored file_ref values.' },
     secret: { type: 'string', enum: ['password', 'PIN', 'sign-in code'], description: 'Type: supported site-bound secret entry. Name the observed field by ref/selector/text and omit value. The server uses a saved secret or asks the owner outside the model; it types the answer into that field.' },
@@ -49,10 +59,13 @@ export const BROWSER_ACT_STEPS_ARGUMENT_SCHEMA = {
     delivery: { type: 'string', enum: ['paste', 'drop'], description: 'Type: "paste" sends the provided value as plain-text paste data (including tabs and newlines) to the observed field or paste area. Read the result before submitting. Upload: "drop" delivers stored files to an observed drop area. Omit for ordinary typing or a file input.' },
     drop: { type: 'object', additionalProperties: false, oneOf: [{ required: ['ref'] }, { required: ['selector'] }],
       properties: { ref: { type: 'string', pattern: '^e[1-9]\\d{0,8}$' }, selector: { type: 'string' } },
-      description: 'Drag goes from the draggable element named by the step ref or selector to this observed target on the same page.' },
+      description: 'Drag from the named draggable element or block containing the active text selection. Give the observed destination on the same page by ref or selector.' },
     question: { type: 'string', description: 'Ask: page question; invokes a separate AI. Use read/table for direct extraction.' },
     to: { type: 'string', enum: [...BRIDGE_SCROLL_TO],
-      description: 'Scroll direction. next and previous move vertically, left and right horizontally. Scope by ref or selector when the page has several panels. Defaults to next.' },
+      description: 'Scroll direction, default next. next and previous move vertically. left and right move horizontally.' },
+    direction: { type: 'string', enum: [...BRIDGE_WHEEL_DIRECTIONS], description: 'Direction of one wheel gesture over the observed target.' },
+    pixels: { type: 'integer', minimum: 1, maximum: BRIDGE_WHEEL_MAX_PIXELS, default: BRIDGE_WHEEL_DEFAULT_PIXELS,
+      description: 'Optional wheel distance in CSS pixels.' },
     screen: { type: 'integer', minimum: 1, description: 'Scroll: numbered screen from the top, instead of to.' },
     success_when: { type: 'object', additionalProperties: false, properties: {
       page_changes: { type: 'boolean', description: 'Document/address navigation, not an in-place DOM update. Same-URL pagination needs wait/read or an observed result condition.' },
@@ -68,9 +81,9 @@ export const BROWSER_ACT_STEPS_ARGUMENT_SCHEMA = {
     }, description: 'Action/wait: observed failure condition; stops when reached.' },
     then_read: { type: 'string', description: 'Action: observed CSS region to wait for and read afterward. For an unfamiliar result page, append a full read step instead.' },
     then_read_form: { type: 'string', enum: ['outline', 'text'], description: 'then_read presentation; requires then_read. The returned region is limited to 4,000 characters.' },
-    until: { type: 'string', enum: ['shown', 'gone', 'ready'], description: 'Wait with selector: shown (default) or gone. ready waits only for observed document readiness, without selector/text/url_includes; it does not establish delayed AJAX content or application success. A plain wait of seconds waits for the page to change and hold still.' },
+    until: { type: 'string', enum: ['shown', 'gone', 'ready'], description: 'Wait for a selector or rendered text to be shown (default) or gone. ready waits only for document readiness and takes no selector, text or URL condition. A plain wait of seconds waits for the page to change and hold still.' },
     seconds: { type: 'number', exclusiveMinimum: 0, maximum: BROWSER_ACT_MAX_WAIT_SECONDS, description: 'Wait: at most these seconds. A plain wait ends once the page has changed since it was last read and holds still.' },
-    text: { type: 'string', description: 'Wait with selector: expected text; actions: observed control label.' },
+    text: { type: 'string', description: 'Expected rendered text for a wait. A selector scopes the match. On element actions, use the observed control label.' },
     url_includes: { type: 'string', description: 'Wait: expected URL fragment; cannot combine with selector.' },
     form: { type: 'string', enum: ['outline', 'text'], description: 'Read presentation only. entries belongs in data_format, never form.' },
     find: { type: 'string', minLength: 1, maxLength: 200, description: 'Read: heading/text search; CSS find requires form:"text". ref or selector instead scopes outline/text to one observed element. Omit find with ref/selector or from.' },

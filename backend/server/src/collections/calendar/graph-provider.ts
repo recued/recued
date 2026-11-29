@@ -1376,7 +1376,9 @@ export const createGraphCalProvider = (
           : input.response === 'declined'
             ? 'decline'
             : 'tentativelyAccept';
-      const body: Record<string, unknown> = { sendResponse: true };
+      // `sendResponse: false` declines without telling the organizer; Outlook
+      // still takes a declined invitation off the calendar.
+      const body: Record<string, unknown> = { sendResponse: input.send_reply !== false };
       if (input.comment) body.comment = input.comment;
       input.before_send?.();
       await graphMutate<void>(

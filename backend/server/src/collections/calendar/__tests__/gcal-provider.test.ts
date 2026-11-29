@@ -25,6 +25,7 @@ import {
   createGcalAdapterFactory,
   createGcalProvider,
   type GcalEvent,
+  type GcalEventAttendee,
   type GcalProviderConfig,
 } from '../gcal-provider.js';
 import type { CalendarSyncEvent, CalendarSyncOutcome } from '../provider.js';
@@ -1557,7 +1558,7 @@ describe('GcalProvider — rsvpEvent', () => {
     ],
   };
 
-  it('qualifies organizer propagation and rejects private and organizer copies', async () => {
+  it('qualifies organizer propagation, a private copy from outside Google included, and rejects organizer copies', async () => {
     let current = { ...seed, organizer: { email: 'host@x.com', self: false }, privateCopy: false };
     let accessRole = 'owner';
     const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig,
@@ -1568,10 +1569,100 @@ describe('GcalProvider — rsvpEvent', () => {
     accessRole = 'reader';
     expect((await provider.readInvitation!('primary', seed.id)).notification_supported).toBe(false);
     accessRole = 'owner';
+    current = { ...current, privateCopy: true }; // an invitation from outside Google: Google emails the reply
+    expect((await provider.readInvitation!('primary', seed.id)).notification_supported).toBe(true);
+    current = { ...current, organizer: { email: 'alice@x.com', self: true } };
+    expect((await provider.readInvitation!('primary', seed.id)).notification_supported).toBe(false);
+    current = { ...current, privateCopy: false };
+    expect((await provider.readInvitation!('primary', seed.id)).notification_supported).toBe(false);
+  });
+
+  // An invitation from outside Google reaches its organizer only as the reply Google
+  // emails, which it sends when asked; a Google organizer's event shares the response.
+  it("answers its copy of an invitation from outside Google asking Google to send the reply, a Google organizer's as before", async () => {
+    let current: GcalEvent = { ...seed, etag: '"inv-v1"', organizer: { email: 'host@elsewhere.com' }, privateCopy: true };
+    const patches: string[] = [];
+    const fetcher: HttpFetcher = async (url, init) => {
+      if (url.includes('/users/me/calendarList')) return mkJson(200, { items: [{ id: 'alice@x.com', primary: true, accessRole: 'owner' }] });
+      if ((init?.method ?? 'GET') === 'PATCH') {
+        patches.push(url);
+        const body = JSON.parse(init?.body as string) as { attendees: Array<{ responseStatus: GcalEventAttendee['responseStatus'] }> };
+        current = { ...current, attendees: [{ ...seed.attendees![0], responseStatus: body.attendees[0].responseStatus }, seed.attendees![1]] };
+      }
+      return mkJson(200, current);
+    };
+    const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig, fetcher,
+      scheduler: () => () => undefined });
+    cleanup.push(() => provider.close());
+    const answer = (response: 'accepted' | 'tentative' | 'declined', owner = true) => provider.rsvpEvent({ calendar_id: 'primary',
+      source_id: 'evt-rsvp', response, self_email: 'alice@x.com', ...(owner ? { before_send: () => undefined } : {}) });
+    for (const response of ['accepted', 'tentative', 'declined'] as const) {
+      const payload = await answer(response);
+      if ('removed' in payload) throw new Error('Expected the answered copy back.');
+      expect(payload.event.attendees?.[0].response_status).toBe(response);
+    }
+    await answer('accepted', false); // a recipe's answer is the same request
+    expect(patches).toHaveLength(4);
+    for (const url of patches) expect(url).toMatch(/\/calendars\/primary\/events\/evt-rsvp\?sendUpdates=all$/);
+    current = { ...current, privateCopy: false, organizer: { email: 'host@x.com', self: false } };
+    await answer('declined');
+    expect(patches[4]).toMatch(/\/calendars\/primary\/events\/evt-rsvp$/);
+    current = { ...current, privateCopy: true, organizer: { email: 'alice@x.com', self: true } };
+    await expect(answer('accepted')).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(patches).toHaveLength(5);
+  });
+
+  // Google keeps an invitation from outside Google as a private copy, which shares nothing with
+  // the organizer's event: deleting it tells nobody (live 2026-11-26, an Outlook organizer).
+  it('offers a decline without a reply only on its copy of an invitation from outside Google', async () => {
+    let current: GcalEvent = { ...seed, organizer: { email: 'host@elsewhere.com' }, privateCopy: true };
+    let accessRole = 'owner';
+    const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig,
+      fetcher: async url => url.includes('/calendarList')
+        ? mkJson(200, { items: [{ id: 'alice@x.com', primary: true, selected: true, accessRole }] }) : mkJson(200, current),
+      scheduler: () => () => undefined });
+    cleanup.push(() => provider.close());
+    const offered = async () => [(await provider.readInvitation!('primary', seed.id)).decline_without_reply,
+      (await provider.readEventForEdit!('primary', seed.id)).decline_without_reply];
+    expect(await offered()).toEqual([true, true]);
+    expect((await provider.readInvitation!('primary', seed.id)).notification_supported).toBe(true);
+    expect((await provider.readEventForEdit!('primary', seed.id)).notification_supported).toBe(true);
+    current = { ...current, privateCopy: false }; // a Google organizer's invitation
+    expect(await offered()).toEqual([false, false]);
+    current = { ...current, privateCopy: true, organizer: { email: 'alice@x.com', self: true } }; // its own event
+    expect(await offered()).toEqual([false, false]);
+    current = { ...current, organizer: { email: 'host@elsewhere.com' } };
+    accessRole = 'reader';
+    expect(await offered()).toEqual([false, false]);
+  });
+
+  it('declines its copy of an invitation from outside Google without a reply: deletes it, and Google notifies nobody', async () => {
+    let current: GcalEvent = { ...seed, etag: '"inv-v1"', organizer: { email: 'host@elsewhere.com' }, privateCopy: true };
+    const order: string[] = [];
+    const writes: Array<{ method: string; url: string; ifMatch: string | null }> = [];
+    const fetcher: HttpFetcher = async (url, init) => {
+      if (url.includes('/users/me/calendarList')) return mkJson(200, { items: [{ id: 'alice@x.com', primary: true, accessRole: 'owner' }] });
+      const method = init?.method ?? 'GET';
+      if (method === 'GET') return mkJson(200, current);
+      writes.push({ method, url, ifMatch: new Headers(init?.headers).get('If-Match') });
+      order.push('sent');
+      return { status: 204, ok: true, async json() { return {}; }, async text() { return ''; } };
+    };
+    const provider = createGcalProvider({ slug: 'work', config: mkConfig(), accountStore: seedStore(), providerConfig, fetcher,
+      scheduler: () => () => undefined });
+    cleanup.push(() => provider.close());
+    const quiet = { calendar_id: 'primary', source_id: 'evt-rsvp', response: 'declined' as const, send_reply: false as const,
+      self_email: 'alice@x.com', expected_etag: '"inv-v1"', before_send: () => { order.push('checked'); } };
+    expect(await provider.rsvpEvent(quiet)).toEqual({ removed: true, source_id: 'evt-rsvp', response_status: 'declined' });
+    expect(writes).toEqual([{ method: 'DELETE', url: expect.stringMatching(/\/calendars\/primary\/events\/evt-rsvp\?sendUpdates=none$/),
+      ifMatch: '"inv-v1"' }]);
+    expect(order).toEqual(['checked', 'sent']);
+    // A Google organizer's invitation, and any answer but a decline, are refused before anything is sent.
+    current = { ...current, privateCopy: false };
+    await expect(provider.rsvpEvent(quiet)).rejects.toMatchObject({ code: 'permission_denied' });
     current = { ...current, privateCopy: true };
-    expect((await provider.readInvitation!('primary', seed.id)).notification_supported).toBe(false);
-    current = { ...current, privateCopy: false, organizer: { email: 'alice@x.com', self: true } };
-    expect((await provider.readInvitation!('primary', seed.id)).notification_supported).toBe(false);
+    await expect(provider.rsvpEvent({ ...quiet, response: 'accepted' } as never)).rejects.toMatchObject({ code: 'permission_denied' });
+    expect(writes).toHaveLength(1);
   });
 
   it('PATCHes the self attendee with the mapped response', async () => {

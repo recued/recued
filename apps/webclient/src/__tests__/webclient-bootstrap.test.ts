@@ -431,6 +431,15 @@ const makeFakeElement = (tag: string): FakeElement => {
     get firstChild(): FakeElement | null {
       return childList[0] ?? null;
     },
+    // Packs puts its detail panel straight after the catalogue toolbar
+    // (`insertBefore(panel, toolbar.nextSibling)`); as in the DOM, the
+    // last child's `nextSibling` is null, never undefined.
+    get nextSibling(): FakeElement | null {
+      const siblings = (el as FakeElement).parentRef?.childList;
+      if (siblings === undefined) return null;
+      const index = siblings.indexOf(el as FakeElement);
+      return index < 0 ? null : siblings[index + 1] ?? null;
+    },
     removeChild: ((target: FakeElement): FakeElement => {
       const idx = childList.indexOf(target);
       if (idx < 0) throw new Error('removeChild: not a child');

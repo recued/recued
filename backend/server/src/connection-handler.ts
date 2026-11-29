@@ -335,6 +335,14 @@ export interface ConnectionRpcDeps {
    *  fail the delete, because the connection row is already gone and refusing
    *  would leave the owner unable to retry. */
   teardownGeneratedPack?: (pack_slug: string) => Promise<void>;
+  /** D-225 amendment (2026-11-27, `mcp-curated-pack.ts`) — the catalogs bound to
+   *  a connection other than its own generated pack's. A connection with one is
+   *  served by a curated marketplace pack, which supersedes the generated pack:
+   *  no mint, no owner Save, and the status says which pack serves it.
+   *
+   *  ⚠ Absent (dbless / partial harness) ⇒ every connection reads as uncovered,
+   *  which is the behaviour before the amendment, never a loosening. */
+  curatedCatalogsFor?: (connection_name: string, generated_slug: string) => string[];
   cascadeForConnectionDelete?: (
     kind: 'api' | 'mcp' | 'notification',
     name: string,
@@ -3735,6 +3743,8 @@ export const handleMcpPackStatus = async (
   added: number;
   removed: number;
   last_probed_at?: number;
+  /** The curated catalogs serving this connection instead of a generated pack. */
+  covered_by?: string[];
 }> => {
   const a = ensureRecordArgs('collection.connection.mcpPackStatus', args);
   const name = ensureName('collection.connection.mcpPackStatus', a.name);
@@ -3753,6 +3763,12 @@ export const handleMcpPackStatus = async (
     );
   }
   const pack_slug = await mcpGeneratedPackSlug({ kind, name });
+  // D-225 amendment — a curated pack serves this connection, so it has no
+  // generated pack by design: say which pack serves it rather than offering one.
+  const covered_by = deps.curatedCatalogsFor?.(name, pack_slug) ?? [];
+  if (covered_by.length > 0) {
+    return { pack_slug, status: 'no_pack', added: 0, removed: 0, covered_by };
+  }
   // ⛔ "cannot look up" and "looked up, found nothing" are DIFFERENT FACTS.
   // Collapsing them would make a host with no manifest registry report
   // `no_pack` for connections that DO have one — the same false-negative
@@ -3888,7 +3904,10 @@ export type McpFirstMintOutcome =
        *  owner's decision (see the header). `installer_unavailable` /
        *  `catalog_lookup_unavailable` — a partial host that cannot install or
        *  cannot tell whether a pack exists. */
-      reason: 'already_installed' | 'installer_unavailable' | 'catalog_lookup_unavailable';
+      reason: 'already_installed' | 'installer_unavailable' | 'catalog_lookup_unavailable'
+        /** A curated marketplace pack is bound to this connection and serves its
+         *  tools; it supersedes a generated pack (`mcp-curated-pack.ts`). */
+        | 'curated_pack_installed';
       pack_slug: string;
     }
   | { status: 'deferred'; pack_slug: string; reason: string };
@@ -3928,6 +3947,9 @@ export const firstMintGeneratedPack = async (
   connection: { name: string; kind: 'mcp' },
 ): Promise<McpFirstMintOutcome> => {
   const pack_slug = await mcpGeneratedPackSlug(connection);
+  if ((deps.curatedCatalogsFor?.(connection.name, pack_slug) ?? []).length > 0) {
+    return { status: 'skipped', reason: 'curated_pack_installed', pack_slug };
+  }
   if (!deps.installGeneratedPack) {
     return { status: 'skipped', reason: 'installer_unavailable', pack_slug };
   }
@@ -4024,6 +4046,14 @@ export const handleMcpPackCommit = async (
     throw new RpcError(
       'unavailable',
       'collection.connection.mcpPackCommit: no pack installer is wired on this host',
+    );
+  }
+  const curated = deps.curatedCatalogsFor?.(name, await mcpGeneratedPackSlug({ kind, name })) ?? [];
+  if (curated.length > 0) {
+    throw new RpcError(
+      'conflict',
+      `collection.connection.mcpPackCommit: '${name}' is served by an installed pack (${curated.join(', ')}), `
+        + 'which replaces a generated pack. Manage its actions on that pack.',
     );
   }
 

@@ -150,6 +150,7 @@ import { lookupTargetVariable } from './pack-app-model.js';
 import type { LaterRunResult } from '../held-run-follow.js';
 import type { PackAppRecipe, PackAppSurface } from './pack-app-model.js';
 import { projectPackAppNavigation } from './pack-app-navigation.js';
+import { PACK_REVIEW_MEDIA } from './pack-detail-styles.js';
 import { serializeShellRoute } from '../shell/route.js';
 import { runPageContextFromOutput, type RunPageContext } from '../shell/run-page-context.js';
 import {
@@ -1341,8 +1342,10 @@ export const mountPackAppView = (
     for (const picker of gridRefPickers.splice(0)) picker.destroy();
     root.innerHTML = `
       ${renderMissing()}
-      ${renderContext()}
-      ${renderViewTabs()}
+      <div class="pack-app-header">
+        ${renderContext()}
+        ${renderViewTabs()}
+      </div>
       <div class="pack-app-body"
         ${activeViewId === null
           ? ''
@@ -2045,9 +2048,13 @@ export const mountPackAppView = (
   };
 };
 
+const viewContext = `[${PACK_APP_CONTEXT_ATTR}="view"]`;
+const viewHeader = `[${PACK_APP_ATTR}] > .pack-app-header:has(> ${viewContext})`;
+
 export const PACK_APP_STYLES = `
 ${PACK_INSTALL_OFFER_STYLES}
 [${PACK_APP_ATTR}] { display: grid; gap: 16px; }
+[${PACK_APP_ATTR}] > .pack-app-header { display: contents; }
 [${PACK_APP_ATTR}] .pack-app-context {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
   padding: 16px; border: 1px solid var(--border); border-radius: 12px;
@@ -2142,6 +2149,18 @@ ${PACK_INSTALL_OFFER_STYLES}
 [${PACK_APP_ATTR}] .pack-app-operation-name { font-size: 13px; font-weight: 650; }
 [${PACK_APP_ATTR}] .pack-app-operation-description {
   color: var(--fg-muted); font-size: 12px; line-height: 1.4;
+}
+@media ${PACK_REVIEW_MEDIA} {
+  [${PACK_APP_ATTR}]:has(> .pack-app-header > ${viewContext}) { row-gap: 12px; }
+  ${viewHeader} {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0;
+  }
+  ${viewHeader} > ${viewContext} {
+    flex: 1 1 270px; min-width: 0; align-items: center;
+    padding: 0; border: 0; background: transparent;
+  }
+  ${viewHeader} .pack-app-context-kind { display: none; }
+  ${viewHeader} > .pack-app-views { min-width: 0; max-width: 100%; border-bottom: 0; }
 }
 @media (max-width: 560px) {
   [${PACK_APP_ATTR}] .pack-app-context { padding: 12px; }

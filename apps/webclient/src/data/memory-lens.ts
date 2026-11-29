@@ -1041,21 +1041,23 @@ const renderComposeForm = (
     <div class="memory-compose-editor"${editorStateAttr}>
       <header class="memory-compose-head"><h3 class="memory-compose-title">${e(title)}</h3></header>
       ${compose.mode === 'replace' ? `<p class="memory-field-hint">${e(MEMORY_REPLACE_HINT)}</p>` : ''}
-      <label class="memory-field">
-        <span class="memory-field-label">Kind</span>
-        <input class="memory-input" type="text" placeholder="e.g. note, preference, fact"
-          value="${e(compose.kind)}" ${MEMORY_FIELD_ATTR}="kind"${readonlyAttr} />
-      </label>
-      <label class="memory-field">
-        <span class="memory-field-label">Summary <span class="memory-field-hint">(optional)</span></span>
-        <input class="memory-input" type="text" placeholder="The question this answers, in the words someone would ask it"
-          value="${e(compose.summary)}" ${MEMORY_FIELD_ATTR}="summary"${readonlyAttr} />
-      </label>
-      <label class="memory-field">
-        <span class="memory-field-label">Body</span>
-        <textarea class="memory-textarea" rows="6" placeholder="${e(MEMORY_BODY_PLACEHOLDER)}" ${MEMORY_FIELD_ATTR}="body"${readonlyAttr}>${e(compose.body)}</textarea>
-        <span class="memory-field-hint">${e(MEMORY_KEYWORDS_HINT)}</span>
-      </label>
+      <div class="memory-compose-fields">
+        <label class="memory-field">
+          <span class="memory-field-label">Kind</span>
+          <input class="memory-input" type="text" placeholder="e.g. note, preference, fact"
+            value="${e(compose.kind)}" ${MEMORY_FIELD_ATTR}="kind"${readonlyAttr} />
+        </label>
+        <label class="memory-field">
+          <span class="memory-field-label">Summary <span class="memory-field-hint">(optional)</span></span>
+          <input class="memory-input" type="text" placeholder="The question this answers, in the words someone would ask it"
+            value="${e(compose.summary)}" ${MEMORY_FIELD_ATTR}="summary"${readonlyAttr} />
+        </label>
+        <label class="memory-field memory-compose-body">
+          <span class="memory-field-label">Body</span>
+          <textarea class="memory-textarea" rows="6" placeholder="${e(MEMORY_BODY_PLACEHOLDER)}" ${MEMORY_FIELD_ATTR}="body"${readonlyAttr}>${e(compose.body)}</textarea>
+          <span class="memory-field-hint">${e(MEMORY_KEYWORDS_HINT)}</span>
+        </label>
+      </div>
       ${renderMemoryClaimFields(compose, actionAttr, readonlyAttr)}
       ${err}
       <footer class="memory-compose-actions">
@@ -1111,23 +1113,26 @@ const renderImportPanel = (
     ${discardGuard}
     <div class="memory-import-editor"${editorStateAttr}>
       <header class="memory-compose-head"><h3 class="memory-compose-title">Import memory</h3></header>
-      <p class="memory-field-hint">Paste exported memory JSON — a <code>{ "entries": [ … ] }</code> object or a bare array. Your own entries merge by id; shared entries dedupe by content.</p>
-      <label class="memory-field">
-        <span class="memory-field-label">JSON</span>
-        <textarea class="memory-textarea" rows="8" ${MEMORY_FIELD_ATTR}="import" placeholder='{ "entries": [ … ] }'${readonlyAttr}>${e(state.text)}</textarea>
-      </label>
-      ${err}
-      ${tally}
-      <footer class="memory-compose-actions">
-        <button type="button" class="memory-btn memory-import-cancel"
-          ${actionAttr}="${MEMORY_IMPORT_CANCEL_ACTION}"${state.submitting
-            ? ' aria-disabled="true"'
-            : ''}>Close</button>
-        <button type="button" class="memory-btn memory-btn--primary"
-          ${actionAttr}="${MEMORY_IMPORT_SUBMIT_ACTION}"${state.submitting
-            ? ' aria-disabled="true" aria-busy="true"'
-            : ''}>${state.submitting ? 'Importing…' : 'Import'}</button>
-      </footer>
+      <div class="memory-field memory-import-field">
+        <label class="memory-field-label" for="memory-import-json">JSON</label>
+        <textarea id="memory-import-json" class="memory-textarea" rows="8" ${MEMORY_FIELD_ATTR}="import"
+          aria-describedby="memory-import-guide" placeholder='{ "entries": [ … ] }'${readonlyAttr}>${e(state.text)}</textarea>
+      </div>
+      <div class="memory-import-sidebar">
+        <p class="memory-field-hint memory-import-guide" id="memory-import-guide">Paste exported memory JSON — a <code>{ "entries": [ … ] }</code> object or a bare array. Your own entries merge by id; shared entries dedupe by content.</p>
+        ${err}
+        ${tally}
+        <footer class="memory-compose-actions">
+          <button type="button" class="memory-btn memory-import-cancel"
+            ${actionAttr}="${MEMORY_IMPORT_CANCEL_ACTION}"${state.submitting
+              ? ' aria-disabled="true"'
+              : ''}>Close</button>
+          <button type="button" class="memory-btn memory-btn--primary"
+            ${actionAttr}="${MEMORY_IMPORT_SUBMIT_ACTION}"${state.submitting
+              ? ' aria-disabled="true" aria-busy="true"'
+              : ''}>${state.submitting ? 'Importing…' : 'Import'}</button>
+        </footer>
+      </div>
     </div>
   </section>`;
 };
@@ -1461,6 +1466,10 @@ export const MEMORY_LENS_STYLES = `
 .memory-row-revision { margin: 0.25rem 0 0; font-size: 0.8125rem; color: var(--fg-muted); }
 .memory-compose, .memory-detail { display: flex; flex-direction: column; gap: 0.625rem; min-width: 0; }
 .memory-compose-editor, .memory-import-editor { display: flex; flex-direction: column; gap: 0.625rem; min-width: 0; }
+.memory-compose-fields, .memory-import-sidebar { display: contents; }
+/* In the stacked form the guidance appears immediately above its field. */
+.memory-import-editor > .memory-compose-head { order: -2; }
+.memory-import-guide { order: -1; }
 .memory-compose-title { margin: 0; font-size: 1rem; }
 .memory-field { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
 .memory-field-label { font-size: 0.8125rem; font-weight: 600; color: var(--fg-muted); }
@@ -1498,6 +1507,53 @@ ${MEMORY_CLAIM_TAKES_STYLES}
 [${MEMORY_COMPOSE_DISCARD_GUARD_ATTR}] h3,
 [${MEMORY_COMPOSE_DISCARD_GUARD_ATTR}] p { margin: 0; }
 .memory-compose-discard-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+@media (min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine) {
+  [data-recued-webclient-content]:has(.memory-compose-editor:not([inert])) {
+    scroll-padding-block-end: calc(var(--wc-control-h, 40px) + 24px);
+  }
+  .memory-compose-editor {
+    display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; gap: 12px 24px;
+  }
+  .memory-compose-editor > :is(.memory-compose-head, .memory-field-hint, .memory-compose-error) {
+    grid-column: 1 / -1;
+  }
+  .memory-compose-editor > .memory-field-hint { margin: 0; font-size: 13px; }
+  .memory-compose-editor > .memory-compose-fields {
+    display: grid; grid-template-columns: minmax(0, 12rem) minmax(0, 1fr); gap: 12px; min-width: 0;
+  }
+  .memory-compose-fields > .memory-compose-body { grid-column: 1 / -1; }
+  /* Leave room for the Replace guidance and pinned actions in short desktop windows. */
+  .memory-compose-body > .memory-textarea { block-size: clamp(5rem, calc(100dvh - 31rem), 8.875rem); }
+  .memory-compose-editor > [data-memory-claim] {
+    padding: 12px; border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface);
+  }
+  .memory-compose-editor .memory-claim-matches > .memory-btn { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .memory-compose-editor > .memory-compose-actions {
+    grid-column: 1; padding-block: 8px; border-block-start: 1px solid var(--border); background: var(--surface);
+  }
+  .memory-compose-editor:not([inert]) > .memory-compose-actions { position: sticky; inset-block-end: 0; z-index: 2; }
+  .memory-compose-editor > .memory-compose-actions > .memory-btn { min-height: var(--wc-control-h, 40px); }
+  .memory-import-editor {
+    display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr); align-items: start; gap: 12px 24px;
+  }
+  .memory-import-editor > .memory-compose-head { grid-column: 1 / -1; }
+  .memory-import-field > .memory-textarea {
+    block-size: clamp(11.5rem, calc(100dvh - 22rem), 17rem);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    line-height: 1.45;
+  }
+  .memory-import-sidebar {
+    display: grid; gap: 12px; min-width: 0; padding: 16px;
+    border: 1px solid var(--border); border-radius: var(--wc-radius, 9px); background: var(--surface);
+  }
+  .memory-import-editor:not([inert]) > .memory-import-sidebar {
+    position: sticky; inset-block-start: var(--wc-space-md, 16px);
+  }
+  .memory-import-sidebar > :is(.memory-import-guide, .memory-import-result) { margin: 0; font-size: 0.875rem; line-height: 1.5; }
+  .memory-import-sidebar > .memory-import-result { overflow-wrap: anywhere; }
+  .memory-import-sidebar > .memory-compose-actions { padding-block-start: 12px; border-block-start: 1px solid var(--border); }
+  .memory-import-sidebar .memory-btn { min-height: var(--wc-control-h, 40px); }
+}
 [${MEMORY_IMPORT_DISCARD_GUARD_ATTR}] {
   display: grid; gap: 0.625rem; padding: 0.875rem;
   border: 1px solid var(--danger); border-radius: 0.5rem; background: var(--danger-weak);

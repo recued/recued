@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { openMailActions } from './helpers/mail-compose.js';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installMailTaskFixture } from './helpers/mail-task-fixture.js';
 
@@ -13,11 +14,11 @@ const boot = async (page: Page, prepare?: (fixture: Awaited<ReturnType<typeof in
   await page.waitForFunction(() => window.__app?.ready === true);
   await expect(page.locator('[data-collection-record]')).toHaveCount(30);
   await page.locator('[data-collection-record="mail-1"]').click();
-  await expect(email(page).getByRole('button', { name: 'Create task', exact: true })).toBeVisible();
+  await openMailActions(page); await expect(email(page).getByRole('button', { name: 'Create task', exact: true })).toBeVisible();
   return fixture;
 };
 const create = async (page: Page) => {
-  await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
+  await openMailActions(page); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
   await expect(editor(page)).toHaveAttribute('data-mode', 'create');
   await expect(editor(page).locator('[data-form-field="title"]')).toBeFocused();
 };
@@ -77,7 +78,7 @@ test('requires discard for a prefilled draft and restores reader Find, scroll, i
     await host.evaluate(node => { node.scrollTop = 500; });
     // Let the click's visibility and sticky-overlay checks finish scrolling
     // before recording the viewport that starts this workflow.
-    await email(page).getByRole('button', { name: 'Create task', exact: true }).click({ trial: true });
+    await openMailActions(page); await email(page).getByRole('button', { name: 'Create task', exact: true }).click({ trial: true });
     const readerTop = await host.evaluate(node => node.scrollTop);
     await create(page); const dialog = editor(page);
     await dialog.getByRole('button', { name: 'Back to email', exact: true }).click();
@@ -131,7 +132,7 @@ test('browser Back can keep the task recovery copy while returning to the mounte
 test('keeps the email readable on a source read failure and retries without an automatic write', async ({ page }) => {
   const fixture = await boot(page);
   try {
-    fixture.failSources(true); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
+    fixture.failSources(true); await openMailActions(page); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
     await expect(email(page).getByRole('alert')).toContainText('Task Sources could not be loaded');
     await expect(editor(page)).toHaveCount(0); expect(fixture.writes).toEqual([]);
     fixture.failSources(false); await create(page); expect(fixture.writes).toEqual([]);
@@ -141,7 +142,7 @@ test('keeps the email readable on a source read failure and retries without an a
 test('explains when no task destination can be written without leaving the email', async ({ page }) => {
   const fixture = await boot(page, fixture => fixture.noWritable());
   try {
-    await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
+    await openMailActions(page); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
     await expect(email(page).getByRole('alert')).toContainText('No writable task Source');
     await expect(editor(page)).toHaveCount(0); expect(fixture.writes).toEqual([]);
   } finally { fixture.dispose(); }
@@ -150,13 +151,13 @@ test('explains when no task destination can be written without leaving the email
 test('drops a late task preparation after selecting another email or leaving Mail', async ({ page }) => {
   const fixture = await boot(page);
   try {
-    fixture.holdSources(); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
+    fixture.holdSources(); await openMailActions(page); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
     await expect.poll(fixture.waiting).toBe(true);
     await page.locator('.data-mail-conversation-toggle[data-mail-record="mail-2"]').click();
     await expect(email(page)).toContainText('second email needs'); fixture.release();
-    await expect(email(page).getByRole('button', { name: 'Create task', exact: true })).toBeVisible();
+    await openMailActions(page); await expect(email(page).getByRole('button', { name: 'Create task', exact: true })).toBeVisible();
     await expect(editor(page)).toHaveCount(0);
-    fixture.holdSources(); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
+    fixture.holdSources(); await openMailActions(page); await email(page).getByRole('button', { name: 'Create task', exact: true }).click();
     await expect.poll(fixture.waiting).toBe(true);
     await page.evaluate(() => { location.hash = '#data/task'; });
     await expect(page.getByRole('button', { name: '+ New Task', exact: true })).toBeVisible(); fixture.release();

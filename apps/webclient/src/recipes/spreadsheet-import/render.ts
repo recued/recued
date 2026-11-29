@@ -39,6 +39,7 @@ export const SHEET_IMPORT_DELIMITER_ATTR = 'data-recued-sheet-import-delimiter';
 export const SHEET_IMPORT_REMEMBER_ATTR = 'data-recued-sheet-import-remember';
 export const SHEET_IMPORT_STEP_ATTR = 'data-recued-sheet-import-step';
 export const SHEET_IMPORT_RESULT_ATTR = 'data-recued-sheet-import-result';
+export const SHEET_IMPORT_PREVIEW_ID = 'sheet-import-preview';
 export const SHEET_IMPORT_EXISTING_ATTR = 'data-recued-sheet-import-existing';
 /** The owner's choice for lines they already have with different details. */
 export const SHEET_IMPORT_CONFLICTS_ATTR = 'data-recued-sheet-import-conflicts';
@@ -325,7 +326,8 @@ const renderCheckBody = (state: SheetImportState, ctx: SheetImportRenderContext)
   }
   return `${settingsWhenNoColumns}
     <p class="sheet-import-lead">Here is what importing this file would do. <strong>Nothing has been recorded yet.</strong></p>
-    <div class="sheet-import-result" ${SHEET_IMPORT_RESULT_ATTR}>${ctx.renderResult(result)}</div>`;
+    <div class="sheet-import-result" ${SHEET_IMPORT_RESULT_ATTR}
+      id="${SHEET_IMPORT_PREVIEW_ID}" role="region" aria-label="Import preview" tabindex="0">${ctx.renderResult(result)}</div>`;
 };
 
 /** Whether the Check button may run right now. */
@@ -363,8 +365,8 @@ const renderFooter = (state: SheetImportState, ctx: SheetImportRenderContext): s
   const checked = state.checkResult !== null;
   return `${button(hasColumns(ctx) ? 'back' : 'change-file', hasColumns(ctx) ? 'Change the columns' : 'Choose another file', { disabled: busy })}${
     hasColumns(ctx) ? button('change-file', 'Choose another file', { disabled: busy }) : ''}<span class="sheet-import-spacer"></span>${
-    checked && canImport(state)
-      ? button('import', 'Import', { primary: true, busy: state.busy === 'import' })
+    state.busy === 'import' || canImport(state)
+      ? button('import', busy ? 'Importing…' : 'Import', { primary: true, disabled: busy, busy })
       : button('check', checked ? 'Check again' : 'Check the file', {
         primary: true, disabled: !canCheck(state, ctx), busy: state.busy === 'check' })}`;
 };
@@ -380,7 +382,8 @@ export const renderSheetImport = (state: SheetImportState, ctx: SheetImportRende
     : `<p class="sheet-import-warn" role="status">${e(state.notice)}</p>`;
   return `
     <div ${SHEET_IMPORT_ATTR}="${e(ctx.recipeId)}">
-      <section class="sheet-import-panel" role="dialog" aria-modal="true" aria-labelledby="sheet-import-title" tabindex="-1">
+      <section class="sheet-import-panel${state.step === 'check' ? ' sheet-import-panel--check' : ''}"
+        role="dialog" aria-modal="true" aria-labelledby="sheet-import-title" tabindex="-1">
         <header class="sheet-import-header">
           <div class="sheet-import-heading">
             <h2 class="sheet-import-title" id="sheet-import-title">${e(ctx.title)}</h2>
@@ -394,6 +397,8 @@ export const renderSheetImport = (state: SheetImportState, ctx: SheetImportRende
       </section>
     </div>`;
 };
+
+const SHEET_IMPORT_REVIEW = '.sheet-import-panel--check > .sheet-import-body:has(> .sheet-import-result + .sheet-import-conflicts)';
 
 /** Self-contained: the flow does not depend on the run modal's or a route's
  *  stylesheet being present. `.var-*` rules re-scope the shared widgets. */
@@ -522,7 +527,9 @@ export const SHEET_IMPORT_STYLES = `
 }
 .sheet-import-button[aria-disabled="true"] { cursor: not-allowed; opacity: .55; }
 .sheet-import-button--primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
-.sheet-import-button:focus-visible, .sheet-import-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sheet-import-button:focus-visible, .sheet-import-select:focus-visible, .sheet-import-result:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
 .sheet-import-panel .var-row { display: grid; gap: 6px; min-width: 0; }
 .sheet-import-panel .var-row-inline { display: block; }
 .sheet-import-panel .var-row > label { font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--muted); }
@@ -540,6 +547,36 @@ export const SHEET_IMPORT_STYLES = `
   padding: 0 10px; background: var(--surface); color: var(--fg); font: inherit; font-size: 13px;
 }
 .sheet-import-panel .ref-picker-input { box-sizing: border-box; width: 100%; min-width: 0; min-height: var(--wc-control-h, 44px); padding: 0 40px 0 10px; border-radius: var(--wc-radius, 9px); font-size: 13px; }
+@media (min-width: 1280px) and (min-height: 560px) and (hover: hover) and (pointer: fine) {
+  .sheet-import-panel--check {
+    width: min(1160px, 100%);
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+    overflow: hidden;
+  }
+  .sheet-import-panel--check > .sheet-import-body {
+    align-content: start;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scroll-padding: 4px;
+    padding: 4px 8px 4px 4px;
+  }
+  ${SHEET_IMPORT_REVIEW} {
+    grid-template-columns: minmax(0, 1fr) 266px;
+  }
+  ${SHEET_IMPORT_REVIEW} > * {
+    grid-column: 1 / -1;
+  }
+  ${SHEET_IMPORT_REVIEW} > .sheet-import-result {
+    grid-column: 1;
+  }
+  ${SHEET_IMPORT_REVIEW} > .sheet-import-conflicts {
+    grid-column: 2;
+    align-self: start;
+    position: sticky;
+    top: 4px;
+  }
+}
 @container sheet-import (max-width: 34rem) {
   .sheet-import-map, .sheet-import-delimiter { grid-template-columns: minmax(0, 1fr); }
   .sheet-import-delimiter > .sheet-import-meta { grid-column: 1; }

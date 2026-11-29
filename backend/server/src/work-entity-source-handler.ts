@@ -30,6 +30,7 @@ import {
 
 export interface WorkEntitySourceRpcDeps {
   resolver: WorkEntityResolver;
+  taskRepeatAvailable?: boolean;
 }
 
 /** Convert a typed substrate error into the rpc surface's
@@ -62,8 +63,9 @@ const mapSourceError = (method: string, err: unknown): never => {
 
 export const handleWorkEntitySourceList = async (
   deps: WorkEntitySourceRpcDeps,
-): Promise<{ sources: ReadonlyArray<SourceRegistration> }> => ({
+): Promise<{ sources: ReadonlyArray<SourceRegistration>; task_repeat_available?: true }> => ({
   sources: deps.resolver.listSources(),
+  ...(deps.taskRepeatAvailable ? { task_repeat_available: true } : {}),
 });
 
 type WorkEntitySourceMethods = 'work_entity.source.list';

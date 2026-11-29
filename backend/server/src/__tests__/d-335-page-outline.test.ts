@@ -14,6 +14,7 @@ import {
   PAGE_FIND_SECTIONS,
   PAGE_OUTLINE_LINE_CHARS,
   PAGE_OUTLINE_PART_CHARS,
+  PAGE_COVER_NOTE_START,
   PAGE_COVER_NOTE_TAIL,
   PAGE_TEXT_PART_CHARS,
   parseInspectHtml,
@@ -25,6 +26,20 @@ const URL_ = 'https://en.example.org/wiki/Ada';
 const lines = (html: string, url = URL_) => outlinePage(html, { url }).text.split('\n');
 
 describe('D-335 slice O — the Bridge\'s HTML, parsed', () => {
+  it('distinguishes a decoded image label from a captured fallback', () => {
+    const page = outlinePage('<div><img alt="Seal SC-578"><img alt="Seal SC-823" data-recued-image-fallback></div>');
+    expect(page.text).toBe('[image: Seal SC-578][image fallback: Seal SC-823]');
+  });
+
+  it('uses a captured native button caption in the outline and in name lookup', () => {
+    const page = outlinePage('<input ref="e1" type="reset" data-recued-button-caption="Zurücksetzen">'
+      + '<input ref="e2" type="reset" value="Discard checklist">'
+      + '<input ref="e3" type="reset" value="">');
+    expect(page.text).toContain('Zurücksetzen');
+    expect(findControl(page.controls, 'Zurücksetzen', 'button')).toMatchObject({ ref: 'e1' });
+    expect(findControl(page.controls, 'Discard checklist', 'button')).toMatchObject({ ref: 'e2' });
+  });
+
   it('excludes structural placeholders from outlines, text, controls and field evidence', () => {
     const visible = '<p>Visible</p><input ref="e2" name="public" value="Ada">';
     const placeholders = '<p data-recued-structural-only><p>Hidden</p></p>'
@@ -91,9 +106,22 @@ describe('D-335 slice O — one line per block, what can be acted on as [label](
     const html = '<main><select ref="e1" multiple aria-label="Tags"><option value="a" selected>Alpha</option>'
       + '<optgroup label="Other"><option value="b" selected>Beta</option><option value="c">Gamma</option></optgroup></select></main>';
     const out = outlinePage(html);
-    expect(out.text).toBe('[select multiple: Tags = ["Alpha","Other / Beta"]: Alpha | Other (Beta | Gamma)](e1)');
+    expect(out.text).toBe('[select multiple: Tags = ["Alpha","Other / Beta"]: Alpha | Other (Beta | Gamma)](e1)'
+      + ' [typeahead: press letter keys]');
     expect(out.controls).toMatchObject([{ ref: 'e1', kind: 'list', names: ['Tags'] }]);
     expect(findControl(out.controls, 'Tags')).toMatchObject({ ref: 'e1' });
+  });
+
+  it('keeps a textarea value literal in its outline and the full line for a cut outline', () => {
+    const value = 'Dock-4  until release\n\tCheck  seal';
+    const html = `<main><p>Draft  note <textarea ref="e1" aria-label="Handoff note">${value}</textarea> stays  here.</p></main>`;
+    const exact = `Draft note [textarea: Handoff note = ${JSON.stringify(value)}](e1) stays here.`;
+    const result = outlinePage(html);
+    expect(result.text).toBe(exact);
+    expect(result.lines[0]?.text).toBe(exact);
+    expect(result.lines[0]?.plain).toBe('Draft note stays here.');
+    const cut = outlinePage(html, { lineChars: 24 });
+    expect([...cut.blocks.values()]).toContain(exact);
   });
 
   it('a long list is cut with its line, and its block names every option', () => {
@@ -338,16 +366,70 @@ describe('D-335 slice Q — the page as text, contents that name lines, a headin
     expect(store.part(page, first.to + 1, 'text')!.text.startsWith(`Paragraph ${String(first.to + 1)}:`)).toBe(true);
   });
 
-  it('a link to a heading on the page names the line its section starts at, for from', () => {
-    const outline = outlinePage('<body><ul><li><a ref="e1" href="#Work">Work</a></li><li><a ref="e2" href="#Legacy">Legacy</a></li></ul>'
+  it('shows heading jumps as section references and keeps the next page as a link', () => {
+    const outline = outlinePage('<body><ul><li><a ref="e1" href="#Work">Work</a></li><li><a ref="e2" href="/wiki/Ada#Legacy">Legacy</a></li></ul>'
       + '<h2 id="Work"><a ref="e3" href="#Work">Work</a></h2><p>Notes.</p>'
-      + '<h2><span id="Legacy">Legacy</span></h2><p>Day.</p><p>See <a ref="e4" href="#cite-1">[1]</a>.</p></body>', { url: URL_ });
-    expect(outline.text.split('\n')).toEqual(['- [link: Work](e1 #Work, line 3)', '- [link: Legacy](e2 #Legacy, line 5)',
+      + '<h2><span id="Legacy">Legacy</span></h2><p>Day.</p><p>See <a ref="e4" href="#cite-1">[1]</a>.</p>'
+      + '<p><a ref="e5" href="?page=2#Work">Next page</a></p></body>', { url: URL_ });
+    expect(outline.text.split('\n')).toEqual(['- Work [section, read(find: "#Work")]', '- Legacy [section, read(find: "#Legacy")]',
       // A heading's link to itself, and a link to anything but a heading, name no line.
-      '## [link: Work](e3 #Work)', 'Notes.', '## Legacy', 'Day.', 'See [link: [1]](e4 #cite-1).']);
-    // Counted among the page's kept lines: a read of one part adds after them.
-    expect(outlinePage('<body><a ref="e1" href="#Work">Work</a><h2 id="Work">Work</h2></body>', { url: URL_, firstLine: 41 }).text)
-      .toBe('[link: Work](e1 #Work, line 42)\n## Work');
+      '## [link: Work](e3 #Work)', 'Notes.', '## Legacy', 'Day.', 'See [link: [1]](e4 #cite-1).', '[link: Next page](e5)']);
+    expect(outline.controls.find(control => control.ref === 'e1')).toMatchObject({ href: URL_ + '#Work' });
+    const part = outlinePage('<body><a ref="e1" href="#Work">Work</a><h2 id="Work">Work</h2></body>', { url: URL_, firstLine: 41 });
+    expect(part.text).toBe('Work [section, read(find: "#Work")]\n## Work');
+    expect(part.headings.get('Work')).toBe(42);
+  });
+
+  it('resolves the same section reference in the outline and the retained full line', () => {
+    const label = 'Read the dispatch instructions for collecting the archived order';
+    const outline = outlinePage('<p><a ref="e1" href="#dispatch">' + label + '</a></p>'
+      + '<h2 id="dispatch">Dispatch</h2><p>Take the signed envelope.</p>', { url: URL_, lineChars: 20 });
+    expect(outline.shown[0]).toContain('[section, read(find: "#dispatch")]');
+    expect(outline.shown[0]).toContain('…(b1)');
+    expect(outline.blocks.get('b1')).toBe(label + ' [section, read(find: "#dispatch")]');
+    expect(outline.lines[0]!.plain).toBe(label);
+  });
+
+  it('gives line ranges only for whole sections in this excerpt', () => {
+    const store = createPageReadStore();
+    const literal = 'Example [section, read(find: "#Basics")].';
+    const html = `<h1>Guide</h1><p>${literal} <a ref="e1" href="#Basics">Basics</a> <a ref="e2" href="#Details">Details</a></p>`
+      + '<h2 id="Basics">Basics</h2><p>First step.</p><h3>Supplies</h3><p>Checklist.</p>'
+      + '<h2 id="Details">Details</h2><ul><li>First item.</li><li>Last item.</li></ul>'
+      + '<p><a ref="e3" href="#Basics">Back to basics</a>.</p>';
+    const capture = store.outline(page, read(html));
+    const throughFirstItem = capture.shown.slice(0, 8).join('\n').length + 1;
+    const opening = store.part(page, 1, 'outline', throughFirstItem)!;
+    expect(opening).toMatchObject({ to: 8, more: true });
+    expect(opening.text).toContain(`${literal} Basics [section, lines 3-6] Details [section, read(find: "#Details")]`);
+    expect(opening.textWithSectionLinks).toContain(`${literal} Basics [section, lines 3-6] [Details](read:#Details)`);
+    expect(opening.text).toContain('- First item.');
+    expect(opening.text).not.toContain('- Last item.');
+    expect(store.part(page, 1, 'outline')!.text).toContain('Details [section, lines 7-10]');
+    expect(store.part(page, 1, 'outline')!.textWithSectionLinks).toBeUndefined();
+    expect(store.part(page, 7, 'outline')!.text).toContain('Back to basics [section, read(find: "#Basics")]');
+
+    store.outline(page, read(html, true, true));
+    const cut = store.part(page, 1, 'outline')!;
+    expect(cut.text).toContain('Basics [section, lines 3-6] Details [section, read(find: "#Details")]');
+  });
+
+  it('keeps same-page controls actionable and addresses observed fragment destinations', () => {
+    const store = createPageReadStore();
+    const capture = store.outline(page, read('<nav><a ref="e1" href="#Guide" role="tab">Open guide</a> '
+      + '<a ref="e2" href="#Guide" data-recued-download>Download</a> <a ref="e3" href="#note%3A1">[1]</a> '
+      + '<a ref="e4" href="#missing">[2]</a></nav><h2 id="Guide">Guide</h2><p>Guide text.</p>'
+      + '<ol><li id="note:1">The cited note.</li><li id="missing" data-recued-id-unaddressable>Different document scope.</li></ol>'));
+    const opening = store.part(page, 1, 'outline', capture.shown[0]!.length + 1)!;
+    expect(opening.to).toBe(1);
+    expect(opening.text).toContain('[a role="tab": Open guide](e1) [section, read(find: "#Guide")]');
+    expect(opening.text).toContain('[link: Download](e2) [section, read(find: "#Guide")] [download]');
+    const selector = JSON.stringify('[id="note:1"]');
+    expect(opening.text).toContain(`[link: [1]](e3) [target, read(selector: ${selector})]`);
+    expect(opening.text).toContain('[link: [2]](e4 #missing)');
+    const full = store.part(page, 1, 'outline')!.text;
+    expect(full).toContain('[a role="tab": Open guide](e1) [section, lines 2-5]');
+    expect(full).toContain('[link: [1]](e3) [target, line 4]');
   });
 
   it('a heading found includes its whole section and nested headings, with refs and no duplicate matches', () => {
@@ -428,6 +510,24 @@ describe('D-335 slice Q — a page read again: the same lines keep their numbers
     expect(store.locate(page, '# Ada', 1)).toBe(2);
     expect(store.locate(page, 'gone', 1)).toBeUndefined();
   });
+
+  // 2026-11-28 — the outline notes where keyboard focus is, and a click focuses what it clicked, so a
+  // match that read the note answered every click "1 new line, 1 line gone": the clicked line twice.
+  it('keyboard focus moving is no change: the kept read notes where focus is now, and only a real change is told', () => {
+    const store = createPageReadStore({ now: () => 0 });
+    const html = (focused: 'e1' | 'e2' | undefined, before = '') => `<body>${before}`
+      + `<a ref="e1" href="/next"${focused === 'e1' ? ' data-recued-focused' : ''}>Next page</a> `
+      + `<button ref="e2" id="stay" type="button"${focused === 'e2' ? ' data-recued-focused' : ''}>Stay here</button></body>`;
+    store.outline(page, { url: URL_, title: 'Ada', html: html(undefined), truncated: false, whole: true });
+    expect(store.refresh(page, { url: URL_, title: 'Ada', html: html('e2'), truncated: false })).toEqual({ changed: false });
+    expect(store.part(page, 1, 'outline')?.text)
+      .toBe('[link: Next page](e1) [button type="button": Stay here](e2 #stay) [keyboard focus for press]');
+    const changed = store.refresh(page, { url: URL_, title: 'Ada', html: html('e1', '<p>New at the top.</p>'), truncated: false });
+    expect(changed.changed).toBe(true);
+    expect(store.changes(page, changed.previous!)).toMatchObject({ added: [{ number: 1, shown: 'New at the top.' }], gone: [] });
+    // A line read before is where it is now, wherever focus went.
+    expect(store.locate(page, changed.previous![0]!.text, 1)).toBe(2);
+  });
 });
 
 
@@ -458,21 +558,32 @@ describe('D-335 slice R — frames in the outline', () => {
 // D-335 slice U — a dialog that blocks the page: the outline's first line says it is open and where.
 describe('D-335 slice U — an open dialog', () => {
   const SHOP = '<body><h1>Shop</h1><p>Some text.</p><button ref="e1">Buy</button>'
-    + '<dialog modal><h2>Cookie choices</h2><p>We use cookies.</p><button ref="e2">Accept</button></dialog></body>';
+    + '<dialog id="cookies" modal><h2>Cookie choices</h2><p>We use cookies.</p><button ref="e2">Accept</button></dialog></body>';
+  const page = '7:SHOP';
+  const capture = (html: string) => {
+    const store = createPageReadStore();
+    const outline = store.outline(page, { url: URL_, title: 'Shop', html, whole: true, truncated: false });
+    return { store, outline };
+  };
 
-  it('a dialog shown as a modal one: the first line names it and its line, and every number after it holds', () => {
-    const outline = outlinePage(SHOP);
-    expect(outline.text.split('\n')).toEqual([
-      '(A dialog is open at line 5: “Cookie choices”. Answer it or close it first: what is behind it cannot be used until then.)',
+  it('a modal notice gives a range only when the entire dialog is in the excerpt', () => {
+    const { store, outline } = capture(SHOP);
+    expect(store.part(page, 1, 'outline')!.text.split('\n')).toEqual([
+      '(A dialog is open: “Cookie choices”. [dialog, lines 5-7] Answer it or close it first: what is behind it cannot be used until then.)',
       '# Shop', 'Some text.', '[button: Buy](e1)', '## Cookie choices', 'We use cookies.', '[button: Accept](e2)']);
+    const partial = store.part(page, 1, 'outline', outline.shown.slice(0, 6).join('\n').length + 1)!;
+    expect(partial).toMatchObject({ to: 6, more: true });
+    expect(partial.text).toContain('[dialog, read(selector: "#cookies")]');
+    expect(partial.text).not.toContain('Accept](e2)');
     // The page's text has it too, and it counts as main content.
     expect(outline.lines[0]).toMatchObject({ main: true, block: undefined });
   });
 
-  it('a box marked aria-modal, by its label; none marked, no line', () => {
-    expect(outlinePage('<body><div role="dialog" aria-modal="true" aria-label="Sign up"><p>Join us</p></div><p>After.</p></body>')
-      .text.split('\n')[0]).toBe('(A dialog is open at line 2: “Sign up”. Answer it or close it first: what is behind it cannot '
-        + 'be used until then.)');
+  it('an empty dialog cannot claim the next background line', () => {
+    const { store } = capture('<body><h1>Shop</h1><dialog modal aria-label="Loading"></dialog><p>Background notice.</p></body>');
+    expect(store.part(page, 1, 'outline')!.text.split('\n')).toEqual([
+      '(A dialog is open: “Loading”. Its location is unavailable in this view. Answer it or close it first: what is behind it cannot be used until then.)',
+      '# Shop', 'Background notice.']);
     expect(outlinePage('<body><dialog open><p>Not modal.</p></dialog><p>Page.</p></body>').text.split('\n')[0]).toBe('Not modal.');
   });
 
@@ -483,10 +594,14 @@ describe('D-335 slice U — an open dialog', () => {
   // hidden, which the Bridge marks `data-recued-cover`: the first line says so, and what is behind it is not chosen
   // by name, as behind a dialog.
   it('a cover the Bridge marks: the first line says something covers the page; what is behind it is blocked', () => {
-    const outline = outlinePage('<body><main><a ref="e1" href="/a">Story</a></main><div data-recued-cover><p>Advertisement</p>'
-      + '<p>You can close this ad in 5 seconds.</p><button ref="e2">Close</button></div></body>');
-    expect(outline.text.split('\n')).toEqual([`(Something covers this page at line 3: “Advertisement”. ${PAGE_COVER_NOTE_TAIL})`,
-      '[link: Story](e1)', 'Advertisement', 'You can close this ad in 5 seconds.', '[button: Close](e2)']);
+    const { store, outline } = capture('<body><main><a ref="e1" href="/a">Story</a></main><ins data-recued-cover><span>Advertisement</span>'
+      + ' <span>You can close this ad in 5 seconds.</span> <button ref="e2">Close</button></ins></body>');
+    expect(store.part(page, 1, 'outline')!.text.split('\n')).toEqual([
+      `${PAGE_COVER_NOTE_START}: “Advertisement You can close this ad in 5 seconds.”. [cover, line 3] ${PAGE_COVER_NOTE_TAIL})`,
+      '[link: Story](e1)', 'Advertisement You can close this ad in 5 seconds. [button: Close](e2)']);
+    const opening = store.part(page, 1, 'outline', outline.shown.slice(0, 2).join('\n').length + 1)!;
+    expect(opening.to).toBe(2);
+    expect(opening.text).toContain('[cover, read(from: 3)]');
     expect(outline.controls.find(control => control.ref === 'e1')?.blocked).toBe(true);
     expect(outline.controls.find(control => control.ref === 'e2')?.blocked).toBeUndefined();
     // A page's own attribute of that name never reaches the outline: the Bridge writes only the attributes it keeps.
