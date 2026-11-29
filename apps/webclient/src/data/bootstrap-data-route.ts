@@ -95,6 +95,7 @@ import { TASK_BLOCKERS_STYLES } from '@recued/ui-shared';
 import type { MailMessageRef, MailMessageSnapshot, CalendarEventRef, CalendarEventSnapshot } from '@recued/contracts';
 import type { PreparedRecordLink } from './record-link-insert.js';
 import { selectedContactContext, type SelectedContactContext } from '../contacts/contact-context.js';
+import { readRecordChatContinues, type RecordChatStatusCaller } from '../chat/record-chat-continues.js';
 import type { SelectedCalendarEventContext } from '../calendar/event-context.js';
 import { contactQuickValues, copyContactText, createContactVCard, downloadContactVCard,
   formatContactMailingAddress as formatMailingAddress, renderContactValueActions, renderContactAdditionalIdentifiers, CONTACT_QUICK_ACTION_STYLES,
@@ -735,7 +736,7 @@ const FORM_RESPONSE_READER_SCROLL_ATTR = 'data-form-response-reader-scroll';
 const DATA_ROUTE_CONTACT_FIELD_ATTR = 'data-recued-data-contact-field';
 const DATA_ROUTE_CONTACT_SEARCH_ATTR = 'data-recued-data-contact-search';
 const DATA_DESKTOP_WORKSPACE_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
-const MEMORY_READER_FOCUS_SCOPES = ['.memory-reader-index', '.memory-detail', '.data-lens-switch'];
+const MEMORY_READER_FOCUS_SCOPES = ['.memory-reader-index', '.memory-detail'];
 const CONTACT_PREVIEW_ATTR = 'data-recued-contact-preview';
 const CONTACT_PREVIEW_ID = 'recued-data-contact-preview';
 const CONTACT_PREVIEW_HEADING_ID = 'recued-data-contact-preview-title';
@@ -1202,6 +1203,8 @@ export interface BootstrapDataRouteOptions {
   /** Settings changes, including entering/leaving a detail or draft (null). */
   onViewChange?: (definition: SavedDataViewDefinition | null) => void;
   hideHeading?: boolean;
+  /** The saved-view header can host the Data navigation on desktop. */
+  desktopToolbar?: { lens: HTMLElement; rail: HTMLElement };
   root: HTMLElement;
   document?: Document;
   proactiveTodayCaller?: (input: { now: number; before: number }) => Promise<import('@recued/contracts').ProactiveToday>;
@@ -1431,6 +1434,8 @@ export interface BootstrapDataRouteOptions {
   onAskMailPassage?: (email: MailMessageRef, question: string, shortcut?: PreparedRecordLink['shortcut']) => void;
   /** D-408 — whether an email's thread has a Chat with history (`mail.work.thread_chat_status`). */
   mailThreadChatStatus?: (args: import('@recued/contracts').MailWorkThreadChatStatusRequest) => Promise<import('@recued/contracts').MailWorkThreadChatStatus>;
+  /** D-408 — whether a contact's, event's, project's, booking's or commitment's Chat has history (`record_chat.status`). */
+  recordChatStatus?: RecordChatStatusCaller;
   noteRecovery?: NoteRecoveryStore;
   workRecovery?: WorkRecoveryStores;
   calendarRecovery?: CalendarRecoveryStore;
@@ -1590,6 +1595,8 @@ interface ContactDetailState {
   identifiers?: ContactAdditionalIdentifiers;
   quick_actions?: ContactQuickActionState;
   can_chat?: boolean;
+  /** D-408 — this contact's Chat has history: "Chat about this" reads "Continue in Chat". Read after the page settles. */
+  chat_continues?: boolean;
   more_open?: boolean;
   mail?: { opening: boolean; error?: string; notice?: string };
   email: string;
@@ -1915,6 +1922,7 @@ const DATA_ROUTE_STYLES = `
 [${DATA_ROUTE_HOST_ATTR}] .data-collection-header--list .work-entity-page-create-disabled { grid-column:1 / -1; }
 [${DATA_ROUTE_HOST_ATTR}][data-compact-list-layout="true"] .data-lens-switch { margin-bottom: 8px; }
 [${DATA_ROUTE_HOST_ATTR}] button.data-button.data-collection-rail-toggle { display:none; }
+[${DATA_ROUTE_HOST_ATTR}] .data-memory-toolbar { display:contents; }
 @media ${COLLECTION_RAIL_COLLAPSE_MEDIA} {
   [${DATA_ROUTE_HOST_ATTR}] .data-collection-toolbar {
     display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 16px;
@@ -2117,6 +2125,84 @@ const DATA_ROUTE_STYLES = `
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+[${DATA_ROUTE_HOST_ATTR}] .data-file-import-decision-summary { display:none; }
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} {
+  [${DATA_ROUTE_HOST_ATTR}] .data-crm-import-toolbar {
+    display:grid;
+    gap:var(--wc-space-sm,8px);
+    margin-block-end:var(--wc-space-md,16px);
+    padding:var(--wc-space-sm,8px) var(--wc-space-md,16px);
+    border:1px solid var(--border);
+    border-radius:var(--wc-radius,9px);
+    background:var(--surface);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] :is(.data-crm-import-source,.data-crm-import-tools) {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    align-items:center;
+    gap:var(--wc-space-sm,8px);
+    margin:0;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-crm-import-source > .data-contact-toolbar {
+    grid-column:2;
+    grid-row:1;
+    margin:0;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-crm-import-summary {
+    grid-column:1;
+    grid-row:1;
+    overflow-wrap:anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-crm-import-toolbar :is(.data-section-title,.data-row-subtle) {
+    margin:0;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-crm-import-tools > .data-input {
+    width:100%;
+    min-width:0;
+    max-width:28rem;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-crm-import-toolbar :is(.data-input,.data-button) {
+    min-height:var(--wc-control-h,40px);
+  }
+
+  [${DATA_ROUTE_HOST_ATTR}] .data-file-import-preview {
+    display: grid;
+    grid-template-columns: minmax(0,1fr) 16rem;
+    align-items: start;
+    gap: var(--wc-space-md,16px);
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-file-import-review { min-width:0; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-file-import-preview-summary { display:none; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-file-import-decision {
+    position: sticky;
+    top: var(--wc-space-md,16px);
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--wc-radius-lg,12px);
+    background: var(--surface-subtle);
+    overflow-wrap: anywhere;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-file-import-decision-summary { display:block; margin:0; }
+  [${DATA_ROUTE_HOST_ATTR}] .data-file-import-decision > .data-contact-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0,1fr);
+    gap: 8px;
+    margin: 0;
+  }
+  [${DATA_ROUTE_HOST_ATTR}] .data-file-import-decision .data-contact-toolbar > .data-button {
+    white-space: normal;
+  }
+}
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} and (min-height:360px) {
+  [${DATA_ROUTE_HOST_ATTR}] .data-crm-import-toolbar {
+    position:sticky;
+    inset-block-start:var(--wc-space-sm,8px);
+    z-index:2;
+  }
+}
 [${DATA_ROUTE_HOST_ATTR}] .data-file-import-occasion { flex: 1; min-inline-size: 0; margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
 [${DATA_ROUTE_HOST_ATTR}] .data-file-import-occasions { list-style: none; padding: 0; }
 [${DATA_ROUTE_HOST_ATTR}] .data-file-import-occasion legend { font-weight: 600; overflow-wrap: anywhere; }
@@ -2255,6 +2341,28 @@ const DATA_ROUTE_STYLES = `
   margin: 0 0 8px;
   font-size: 15px;
   font-weight: 650;
+}
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} {
+  @supports (grid-template-rows: subgrid) {
+    [${DATA_ROUTE_CONTACT_SCAN_ATTR}]:has(> .merge-review-dialog--desktop-pair) {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      column-gap: 12px;
+    }
+    [${DATA_ROUTE_CONTACT_SCAN_ATTR}]:has(> .merge-review-dialog--desktop-pair) > * {
+      grid-column: 1 / -1;
+      min-width: 0;
+    }
+    [${DATA_ROUTE_CONTACT_SCAN_ATTR}]:has(> .merge-review-dialog--desktop-pair) > .data-contact-toolbar:first-child {
+      grid-area: 1 / 2;
+      justify-content: flex-end;
+    }
+    [${DATA_ROUTE_CONTACT_SCAN_ATTR}]:has(> .merge-review-dialog--desktop-pair) > .data-section-title {
+      grid-area: 1 / 1;
+      margin: 0;
+    }
+  }
 }
 [${DATA_ROUTE_HOST_ATTR}] .data-contact-list,
 [${DATA_ROUTE_HOST_ATTR}] .data-form-response-list,
@@ -2891,6 +2999,76 @@ const DATA_ROUTE_STYLES = `
 [${DATA_ROUTE_HOST_ATTR}] .data-form-grid {
   display: grid;
   gap: 10px;
+}
+[${DATA_ROUTE_CONTACT_DIALOG_ATTR}] :is(.data-contact-email-field, .data-contact-suggestion-settings) {
+  display: contents;
+}
+@media ${DATA_DESKTOP_WORKSPACE_MEDIA} {
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] > .data-dialog-panel {
+    width: min(50rem, 100%);
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-form-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: 12px var(--wc-space-md,16px);
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] :is(.data-contact-email-field, .data-contact-suggestion-settings) {
+    display: block;
+    min-width: 0;
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] :is(.data-field, .data-contact-relationship-field) {
+    min-width: 0;
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-contact-relationship-field {
+    display: grid;
+    gap: 4px;
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] :is(.data-contact-relationship-field > span, .data-contact-suggestion-settings legend) {
+    color: var(--muted);
+    font-size: var(--wc-font-small,12px);
+    font-weight: 650;
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-form-grid :is(.data-input, select) {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: var(--wc-control-h,40px);
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-contact-relationship-field > select {
+    padding-inline: 11px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--wc-radius,9px);
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-contact-email-field > [data-contact-email-hint] {
+    margin: 4px 0 0;
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-contact-suggestion-settings {
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--wc-radius,9px);
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-contact-suggestion-settings > fieldset {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-contact-suggestion-settings legend {
+    padding: 0;
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-contact-suggestion-settings label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 24px;
+    margin-inline-end: 12px;
+  }
+  [${DATA_ROUTE_CONTACT_DIALOG_ATTR}] .data-contact-suggestion-settings p {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: var(--wc-font-small,12px);
+    line-height: 1.4;
+  }
 }
 [${DATA_ROUTE_HOST_ATTR}] .data-field {
   display: grid;
@@ -3790,24 +3968,26 @@ const renderContactDialog = (
                 : ''}>Close</button>
           </header>
           <div class="data-dialog-body" data-dialog-scroll-key="contact:${e(dialog.mode)}:${e(dialog.original?.contact_id ?? dialog.original?.email ?? 'new')}"><div class="data-form-grid">
-            ${renderContactField(
-              'email',
-              'Email',
-              dialog.values.email,
-              (dialog.mode === 'edit' && dialog.email_addable !== true && dialog.email_changeable !== true) || dialog.submitting,
-              // D-336 slices I and R — a contact with no address can be given one, and one with
-              // an address can change it, keeping the old one as its second address.
-              `${error('email')}${dialog.email_addable === true
-                ? '<p class="data-row-subtle" data-contact-email-hint>No email address yet.</p>'
-                : dialog.email_changeable === true
-                  ? '<p class="data-row-subtle" data-contact-email-hint>If you change it, the old address stays with this contact as a second one.</p>'
-                  : ''}`,
-              nameAlone ? CONTACT_NAME_ALONE_HINT_ID : undefined,
-            )}
-            ${nameAlone
-              // D-336 (2026-11-17) — beside the field, not in its label: the field stays named "Email".
-              ? `<p class="data-row-subtle" id="${CONTACT_NAME_ALONE_HINT_ID}" data-contact-email-hint>${e(CONTACT_NAME_ALONE_HINT)}</p>`
-              : ''}
+            <div class="data-contact-email-field">
+              ${renderContactField(
+                'email',
+                'Email',
+                dialog.values.email,
+                (dialog.mode === 'edit' && dialog.email_addable !== true && dialog.email_changeable !== true) || dialog.submitting,
+                // D-336 slices I and R — a contact with no address can be given one, and one with
+                // an address can change it, keeping the old one as its second address.
+                `${error('email')}${dialog.email_addable === true
+                  ? '<p class="data-row-subtle" data-contact-email-hint>No email address yet.</p>'
+                  : dialog.email_changeable === true
+                    ? '<p class="data-row-subtle" data-contact-email-hint>If you change it, the old address stays with this contact as a second one.</p>'
+                    : ''}`,
+                nameAlone ? CONTACT_NAME_ALONE_HINT_ID : undefined,
+              )}
+              ${nameAlone
+                // Keep the optional hint associated with the input as its description.
+                ? `<p class="data-row-subtle" id="${CONTACT_NAME_ALONE_HINT_ID}" data-contact-email-hint>${e(CONTACT_NAME_ALONE_HINT)}</p>`
+                : ''}
+            </div>
             ${renderContactField(
               'name',
               'Name',
@@ -3831,15 +4011,17 @@ const renderContactDialog = (
             )}
             ${renderContactField('birthday', 'Birthday (YYYY-MM-DD or --MM-DD)', dialog.values.birthday, dialog.submitting, error('birthday'))}
             ${renderContactField('anniversary', 'Anniversary (YYYY-MM-DD or --MM-DD)', dialog.values.anniversary, dialog.submitting, error('anniversary'))}
-            <label>Relationship
+            <label class="data-contact-relationship-field"><span>Relationship</span>
               <select ${DATA_ROUTE_CONTACT_FIELD_ATTR}="relationship" aria-label="Relationship" ${dialog.submitting ? 'disabled' : ''}>
                 ${[['', 'Unspecified'], ['family', 'Family'], ['friend', 'Friend'], ['colleague', 'Colleague'], ['client', 'Client']].map(([value, title]) => `<option value="${e(value!)}" ${dialog.values.relationship === value ? 'selected' : ''}>${e(title!)}</option>`).join('')}
               </select>
             </label>
-            <fieldset><legend>Exclude from automatic suggestions</legend>
-              ${[['hidden', 'Hidden'], ['deceased', 'Deceased'], ['former_partner', 'Former partner']].map(([mark, title]) => `<label><input type="checkbox" ${DATA_ROUTE_CONTACT_FIELD_ATTR}="privacy_marks" data-contact-privacy-mark="${mark}" value="${mark}" ${dialog.values.privacy_marks.split(',').map(value => value.trim()).includes(mark!) ? 'checked' : ''} ${dialog.submitting ? 'disabled' : ''}>${title}</label>`).join('')}
-            </fieldset>
-            <p>Hidden, deceased and former-partner contacts are excluded from automatic birthday, occasion and memory suggestions. These marks are set by you.</p>
+            <div class="data-contact-suggestion-settings">
+              <fieldset aria-describedby="data-contact-suggestion-help"><legend>Exclude from automatic suggestions</legend>
+                ${[['hidden', 'Hidden'], ['deceased', 'Deceased'], ['former_partner', 'Former partner']].map(([mark, title]) => `<label><input type="checkbox" ${DATA_ROUTE_CONTACT_FIELD_ATTR}="privacy_marks" data-contact-privacy-mark="${mark}" value="${mark}" ${dialog.values.privacy_marks.split(',').map(value => value.trim()).includes(mark!) ? 'checked' : ''} ${dialog.submitting ? 'disabled' : ''}>${title}</label>`).join('')}
+              </fieldset>
+              <p id="data-contact-suggestion-help">Hidden, deceased and former-partner contacts are excluded from automatic birthday, occasion and memory suggestions. These marks are set by you.</p>
+            </div>
           </div>
           ${submitError}
           ${renderContactMergeOffer(dialog)}</div>
@@ -4392,7 +4574,7 @@ const renderContactDetailView = (
           ${DATA_ROUTE_ACTION_ATTR}="contact-email" ${DATA_ROUTE_CONTACT_EMAIL_ATTR}="${e(state.email)}"${state.mail.opening
             ? ' aria-disabled="true" aria-busy="true"' : ''}>${state.mail.opening ? 'Opening…' : 'Draft email'}</button>` : ''}
         ${!loading && state.work && context ? (['task', 'note'] as const).map(kind => `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="contact-create-${kind}" data-contact-quick-focus="create-${kind}"${state.work!.busy ? ' aria-disabled="true"' : ''}${state.work!.busy === kind ? ' aria-busy="true"' : ''}>${state.work!.busy === kind ? 'Opening…' : kind === 'task' ? 'Create task' : 'Add note'}</button>`).join('') : ''}
-        ${!loading && context && state.can_chat ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="chat-about-contact" data-contact-quick-focus="chat">Chat about this</button>` : ''}
+        ${!loading && context && state.can_chat ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="chat-about-contact" data-contact-quick-focus="chat">${state.chat_continues ? 'Continue in Chat' : 'Chat about this'}</button>` : ''}
         ${!loading && contact ? `<button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="view-contact-activity" data-contact-quick-focus="activity">View activity</button>` : ''}
         ${!loading && contact && contact.merged_into === undefined ? `<details class="data-contact-more" data-contact-more${state.more_open ? ' open' : ''}><summary class="data-button" data-contact-quick-focus="more">More</summary><button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="download-contact-vcard" data-contact-quick-focus="download">Download contact (.vcf)</button></details>` : ''}
       </div>
@@ -4693,26 +4875,28 @@ const renderFileImportPanel = (state: ContactImportState): string => {
   const plan = f?.plan ?? null;
   const applying = f?.busy === true && plan !== null;
   const selectedDates = Object.values(f?.occasions ?? {}).filter(date => date.selected).length;
-
-  return `
-  <section class="data-file-import">
+  const summary = plan === null ? '' : e(
+    `${f!.name} · ${plan.format.toUpperCase()} · ${plan.adds} new · ${
+      plan.changes.length
+    } change${plan.changes.length === 1 ? '' : 's'} · ${plan.unchanged} already up to date`,
+  );
+  const picker = `
     <h3 class="data-section-title">From a file</h3>
     <p class="data-row-subtle">A vCard (.vcf) or CSV export. Whatever it says becomes
       <em>your</em> value for that field — the same as typing it in. Review changes before applying them.</p>
     <input type="file" class="data-input" accept=".vcf,.csv,text/vcard,text/csv"
       ${DATA_ROUTE_ACTION_ATTR}="contact-import-file-pick"
-      aria-label="Choose a vCard or CSV file" ${applying ? 'disabled' : ''} />
+      aria-label="Choose a vCard or CSV file" ${applying ? 'disabled' : ''} />`;
 
+  return `
+  <section class="data-file-import">
     ${plan === null
-      ? f?.busy === true
-        ? `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>Reading ${e(f.name)}…</p>`
-        : ''
+      ? `${picker}${f?.busy === true ? `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>Reading ${e(f.name)}…</p>` : ''}`
       : `
-      <p class="data-row-subtle">${e(
-        `${f!.name} · ${plan.format.toUpperCase()} · ${plan.adds} new · ${
-          plan.changes.length
-        } change${plan.changes.length === 1 ? '' : 's'} · ${plan.unchanged} already up to date`,
-      )}</p>
+      <div class="data-file-import-preview">
+        <div class="data-file-import-review">
+          ${picker}
+          <p class="data-row-subtle data-file-import-preview-summary">${summary}</p>
 
       ${(plan.additional_emails ?? 0) + (plan.additional_phones ?? 0) > 0
         ? `<p class="data-row-subtle">Also keeps ${e([plan.additional_emails ? `${plan.additional_emails} additional email address${plan.additional_emails === 1 ? '' : 'es'}` : '', plan.additional_phones ? `${plan.additional_phones} additional phone number${plan.additional_phones === 1 ? '' : 's'}` : ''].filter(Boolean).join(' and '))}. Existing primary emails stay the same.</p>` : ''}
@@ -4787,8 +4971,11 @@ const renderFileImportPanel = (state: ContactImportState): string => {
             </div>`}
           </fieldset></li>`;
         }).join('')}</ul>` : ''}
+        </div>
 
-      <div class="data-contact-toolbar">
+        <aside class="data-file-import-decision" aria-label="Import decision">
+          <p class="data-row-subtle data-file-import-decision-summary">${summary}</p>
+          <div class="data-contact-toolbar">
         <button type="button" class="data-button data-button--primary"
           ${DATA_ROUTE_ACTION_ATTR}="contact-import-file-apply"
           ${applying
@@ -4811,6 +4998,8 @@ const renderFileImportPanel = (state: ContactImportState): string => {
         <button type="button" class="data-button"
           ${DATA_ROUTE_ACTION_ATTR}="contact-import-file-clear"
           ${applying ? 'aria-disabled="true"' : ''}>Cancel</button>
+          </div>
+        </aside>
       </div>`}
 
     ${f?.result == null
@@ -4859,50 +5048,54 @@ const renderContactImportView = (
 
   return `
   <section ${DATA_ROUTE_CONTACT_IMPORT_ATTR}>
-    <div class="data-contact-toolbar">${back}</div>
-    <h2 class="data-section-title">Add from ${e(label)}</h2>
-    <p class="data-row-subtle">${e(
-      // The honest framing. These people are in your CRM; they are not in your
-      // contacts, and Recued did not put them there because it has no evidence you
-      // know them. You do.
-      `${state.mirrored} record${state.mirrored === 1 ? '' : 's'} in this CRM · ${state.total} ${
-        state.total === 1 ? 'person' : 'people'
-      } you have never written to`,
-    )}</p>
+    <header class="data-crm-import-toolbar">
+      <div class="data-crm-import-source">
+        <div class="data-contact-toolbar">${back}</div>
+        <div class="data-crm-import-summary">
+          <h2 class="data-section-title">Add from ${e(label)}</h2>
+          <p class="data-row-subtle">${e(
+            // The counts explain whose records the list shows and why they are here.
+            `${state.mirrored} record${state.mirrored === 1 ? '' : 's'} in this CRM · ${state.total} ${
+              state.total === 1 ? 'person' : 'people'
+            } you have never written to`,
+          )}</p>
+        </div>
+      </div>
 
-    <div class="data-contact-toolbar">
-      <input type="search" class="data-input"
-        ${DATA_ROUTE_ACTION_ATTR}="contact-import-search"
-        value="${e(state.query)}"
-        placeholder="Search by name, email or company"
-        aria-label="Search this CRM" ${state.promoting ? 'disabled' : ''} />
-      <button type="button" class="data-button data-button--primary"
-        ${DATA_ROUTE_ACTION_ATTR}="contact-import-promote"
-        ${state.promoting
-          ? 'aria-disabled="true" aria-busy="true"'
-          : chosen === 0 || state.loading
-            ? 'disabled'
-            : ''}>
-        ${state.promoting ? 'Adding…' : `Add ${chosen === 0 ? '' : chosen} to my contacts`}
-      </button>
-    </div>
+      <div class="data-contact-toolbar data-crm-import-tools">
+        <input type="search" class="data-input"
+          ${DATA_ROUTE_ACTION_ATTR}="contact-import-search"
+          value="${e(state.query)}"
+          placeholder="Search by name, email or company"
+          aria-label="Search this CRM" ${state.promoting ? 'disabled' : ''} />
+        <button type="button" class="data-button data-button--primary"
+          ${DATA_ROUTE_ACTION_ATTR}="contact-import-promote"
+          ${state.promoting
+            ? 'aria-disabled="true" aria-busy="true"'
+            : chosen === 0 || state.loading
+              ? 'disabled'
+              : ''}>
+          ${state.promoting ? 'Adding…' : `Add ${chosen === 0 ? '' : chosen} to my contacts`}
+        </button>
+      </div>
 
-    ${state.result === null
-      ? ''
-      : `<p class="data-row-subtle" role="status" tabindex="-1"
-          ${DATA_ROUTE_CONTACT_IMPORT_RESULT_ATTR}>${e(
-          [
-            `${state.result.created} added`,
-            state.result.already_known > 0
-              ? `${state.result.already_known} already in your contacts`
-              : '',
-            state.result.failures.length > 0
-              ? `${state.result.failures.length} could not be added`
-              : '',
-          ]
-            .filter((x) => x.length > 0)
-            .join(' · '),
-        )}</p>`}
+      ${state.result === null
+        ? ''
+        : `<p class="data-row-subtle" role="status" tabindex="-1"
+            ${DATA_ROUTE_CONTACT_IMPORT_RESULT_ATTR}>${e(
+            [
+              `${state.result.created} added`,
+              state.result.already_known > 0
+                ? `${state.result.already_known} already in your contacts`
+                : '',
+              state.result.failures.length > 0
+                ? `${state.result.failures.length} could not be added`
+                : '',
+            ]
+              .filter((x) => x.length > 0)
+              .join(' · '),
+          )}</p>`}
+    </header>
 
     ${state.loading
       ? `<p ${DATA_ROUTE_UNAVAILABLE_ATTR}>Loading…</p>`
@@ -5147,6 +5340,7 @@ const renderContactScanView = (
       ${state.loading || scanInProgress ? '' : renderMergeReviewDialog({
         ...state.dialog,
         surface: 'notification',
+        desktop_pair_layout: true,
         // ⛔ NOT declared: this host has not wired the DESTRUCTIVE vendor-side
         // merge (`upstream_merge.*` + its arm/fire preview, D-138 P5). Omitting
         // the flag is what keeps "Also merge upstream" off the page — rendering
@@ -6356,6 +6550,27 @@ export const bootstrapDataRoute = (
   const contactPreviewBreakpoint = doc.defaultView?.matchMedia?.(DATA_DESKTOP_WORKSPACE_MEDIA);
   const workListReaderBreakpoint = doc.defaultView?.matchMedia?.(DATA_DESKTOP_WORKSPACE_MEDIA);
   const projectWorkspaceBreakpoint = doc.defaultView?.matchMedia?.(DATA_DESKTOP_WORKSPACE_MEDIA);
+  const desktopToolbar = opts.desktopToolbar;
+  const desktopToolbarBreakpoint = desktopToolbar ? workListReaderBreakpoint : undefined;
+  const usesDesktopToolbar = (): boolean => desktopToolbarBreakpoint?.matches === true
+    && (activeLens === 'memory' || activeTab !== 'search');
+  let renderedToolbarLens = '';
+  let renderedToolbarRail = '';
+  const syncDesktopToolbar = (lens: string, rail: string): void => {
+    if (!desktopToolbar) return;
+    if (lens !== renderedToolbarLens) {
+      desktopToolbar.lens.innerHTML = lens;
+      renderedToolbarLens = lens;
+    }
+    if (rail !== renderedToolbarRail) {
+      desktopToolbar.rail.innerHTML = rail;
+      renderedToolbarRail = rail;
+    }
+  };
+  const lensButton = (lens: 'data' | 'memory'): HTMLElement | null => {
+    const selector = `[${DATA_ROUTE_ACTION_ATTR}="${MEMORY_LENS_SELECT_ACTION}"][${MEMORY_LENS_VALUE_ATTR}="${lens}"]`;
+    return desktopToolbar?.lens.querySelector<HTMLElement>(selector) ?? routeRoot.querySelector?.<HTMLElement>(selector) ?? null;
+  };
   const useProjectRecipientDialog = () => projectWorkspaceBreakpoint?.matches === true
     && typeof doc.defaultView?.HTMLDialogElement?.prototype.showModal === 'function';
   let projectRecipientDialog: HTMLDialogElement | undefined;
@@ -6622,7 +6837,7 @@ export const bootstrapDataRoute = (
   const calendarEventSurface = createCalendarEventSurface({
     callers: opts.calendarEventCallers ?? {}, actionAttr: DATA_ROUTE_ACTION_ATTR, recovery: opts.calendarEditRecovery,
     ...(opts.now ? { now: opts.now } : {}),
-    document: doc, onAsk: opts.onAskCalendarEvent,
+    document: doc, onAsk: opts.onAskCalendarEvent, chatStatus: opts.recordChatStatus,
     copyBlocked: () => sourceRecordCopy.busy(),
     ...(opts.mailMessageCallers?.get && opts.collectionGetCaller ? {
       onOpenEmail: (source: TaskNoteSource, ref: CalendarEventRef, snapshot: CalendarEventSnapshot, current: () => boolean) =>
@@ -6916,7 +7131,7 @@ export const bootstrapDataRoute = (
   let commitmentReader = createCommitmentReaderContinuity();
   let commitmentContactLabels: Record<string, string> = {};
   const commitmentChat = createCommitmentChat({ get: opts.workEntityGetCaller,
-    href: () => doc.defaultView?.location?.href ?? doc.URL ?? '', open: opts.onAskCommitment,
+    href: () => doc.defaultView?.location?.href ?? doc.URL ?? '', open: opts.onAskCommitment, status: opts.recordChatStatus,
     beforeLeave: () => mailMessageSurface.beforeLeave(), changed: () => { if (!disposed) render(); },
   });
   const commitmentFollowUp = createCommitmentFollowUp({ get: opts.workEntityGetCaller, contact: opts.contactGetCaller,
@@ -7232,7 +7447,7 @@ export const bootstrapDataRoute = (
     changed: () => { if (!disposed) render(); }, focus: focusBooking,
   });
   const bookingChat = createWorkRecordChat({ get: opts.workEntityGetCaller, href: () => doc.defaultView?.location?.href ?? doc.URL ?? '',
-    open: opts.onAskBooking, beforeLeave: () => mailMessageSurface.beforeLeave(), changed: () => { if (!disposed) render(); } });
+    open: opts.onAskBooking, status: opts.recordChatStatus, beforeLeave: () => mailMessageSurface.beforeLeave(), changed: () => { if (!disposed) render(); } });
   let bookingManageLinkBusy = false;
   let bookingManageLinkNotice: { kind: 'ok' | 'error'; text: string } | null = null;
   const resetBookingManageLinkState = (): void => {
@@ -9252,6 +9467,9 @@ export const bootstrapDataRoute = (
     const mailIndexScroll = activeLens === 'data' && activeTab === 'mail' && renderedActiveTab === 'mail'
       ? mailMessageSurface.captureScroll(routeRoot) : null;
     const projectRead = activeTab === 'project' && projectWork !== null && !projectEditing;
+    const projectAbout = projectRead ? routeRoot.querySelector?.<HTMLDetailsElement>('[data-project-attention-about]') : null;
+    const projectAttentionAboutOpen = projectAbout?.open === true
+      && projectAbout.closest('[data-project-overview]')?.getAttribute('data-project-overview') === projectWork?.project.id;
     const projectRecipientHadFocus = projectRecipientDialog?.contains(doc.activeElement) === true;
     const projectFocus = projectRead ? pendingProjectRestore?.key
       ?? doc.activeElement?.closest?.('[data-project-focus]')?.getAttribute('data-project-focus') : undefined;
@@ -9433,6 +9651,10 @@ export const bootstrapDataRoute = (
     const activeContactMergeAction = activeElement?.getAttribute?.(
       SHARED_ACTION_ATTR,
     );
+    const focusedContactMergeChoice = activeContactMergeAction === 'contact-merge-set-survivor'
+      && activeElement?.closest?.('.merge-review-dialog--desktop-pair')
+      ? activeElement.getAttribute('data-email')
+      : null;
     const focusedContactMergeOwner:
       | 'contact-merge-confirm'
       | 'contact-merge-reject'
@@ -9456,14 +9678,16 @@ export const bootstrapDataRoute = (
           DATA_ROUTE_CONTACT_IMPORT_RESULT_ATTR,
         ) === true
       );
-    const focusedContactImportPromoteOwner =
-      activeLens === 'data'
-      && activeTab === 'contact'
-      && contactImport?.source_id != null
+    const focusedCrmControl = activeLens === 'data' && activeTab === 'contact' && contactImport?.source_id != null
+      ? activeElement : null;
+    const focusedCrmAction = focusedCrmControl?.getAttribute?.(DATA_ROUTE_ACTION_ATTR);
+    const crmSearch = focusedCrmAction === 'contact-import-search' ? focusedCrmControl as HTMLInputElement : null;
+    const focusedCrmCandidate = focusedCrmAction === 'contact-import-toggle'
+      ? focusedCrmControl?.getAttribute(DATA_ROUTE_IMPORT_TARGET_ATTR) : null;
+    const focusedContactImportPromoteOwner = focusedCrmControl != null
       && (
-        activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR)
-          === 'contact-import-promote'
-        || activeElement?.hasAttribute?.(
+        focusedCrmAction === 'contact-import-promote'
+        || focusedCrmControl.hasAttribute?.(
           DATA_ROUTE_CONTACT_IMPORT_RESULT_ATTR,
         ) === true
       );
@@ -9859,6 +10083,8 @@ export const bootstrapDataRoute = (
     const focusedTabRaw = activeElement?.getAttribute?.(DATA_ROUTE_TAB_ATTR);
     const focusedCollectionPicker = activeElement?.hasAttribute?.(DATA_ROUTE_COLLECTION_PICKER_ATTR) === true;
     const focusedCollectionRailToggle = isCollectionRailToggle(activeElement);
+    const focusedLens = activeElement?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) === MEMORY_LENS_SELECT_ACTION
+      ? activeElement.getAttribute(MEMORY_LENS_VALUE_ATTR) : null;
     const focusedTab = focusedTabRaw !== null
       && focusedTabRaw !== undefined
       && isDataTab(focusedTabRaw)
@@ -10107,7 +10333,7 @@ export const bootstrapDataRoute = (
               : taskBlockerReturn && workEntityState.dialog?.entity_id === taskBlockerReturn.dependency ? 'Back to tasks'
               : workEntityState.dialog?.entity_id && opts.taskBlockerNavigation?.owns(workEntityState.dialog.entity_id) ? 'Back to Today'
               : activeCalendarWork() ? 'Back to event' : activeMailWork() ? 'Back to email' : activeDuplicate() ? `Back to original ${workEntityState.kind}` : projectChildReturn?.linking ? `Back to ${projectChildReturn.kind === 'task' ? 'tasks' : projectChildReturn.kind === 'note' ? 'notes' : 'commitments'}` : projectChildReturn ? 'Back to project' : exactSearchReturn ? 'Back to search' : workSearchReturn ? 'Back to search' : undefined,
-            projectOverviewProps(),
+            projectOverviewProps(projectAttentionAboutOpen),
             activeTab === 'task' && workListOpen && taskViewFilters.completion !== 'paused_repeats' && taskBulk.enabled()
               ? { selection: taskBulk.selection(), html: taskBulk.render() }
               : activeTab === 'note' && workListOpen && noteBulk.enabled() ? { kind: 'note', selection: noteBulk.selection(), html: noteBulk.render() } : undefined,
@@ -10357,8 +10583,16 @@ export const bootstrapDataRoute = (
           );
     const collectionNavigationLocked = savingFormResponse || formResponseDiscard !== null
       || hasRecordsInFlightWork() || contactRecovery.busy() || fileBatch.busy();
+    const railToggle = activeLens === 'data' ? `<button type="button" class="data-button data-collection-rail-toggle"
+      ${DATA_ROUTE_ACTION_ATTR}="${COLLECTION_RAIL_TOGGLE_ACTION}" aria-expanded="${!collectionsCollapsed}"
+      aria-controls="${DATA_ROUTE_TABLIST_ID}">${collectionRailToggleLabel()}</button>` : '';
+    const toolbarInHeader = usesDesktopToolbar();
     const lensSwitcher = renderLensSwitcher(activeLens, DATA_ROUTE_ACTION_ATTR,
       memoryExporting || memoryFilteringOrigin !== null || hasRecordsInFlightWork() || contactRecovery.busy() || fileBatch.busy());
+    const inlineToolbar = toolbarInHeader ? '' : lensSwitcher + railToggle;
+    const collectionToolbar = activeLens === 'data'
+      ? `<div class="data-collection-toolbar" data-inline-data-toolbar>${inlineToolbar}</div>`
+      : desktopToolbar ? `<div class="data-memory-toolbar" data-inline-data-toolbar>${inlineToolbar}</div>` : lensSwitcher;
     const markup = `
       ${opts.hideHeading ? '' : `<header class="data-header">
         <h1 class="data-title" ${DATA_ROUTE_HEADING_ATTR}>Data</h1>
@@ -10378,11 +10612,7 @@ export const bootstrapDataRoute = (
         ? `<p><button type="button" class="data-button" ${DATA_ROUTE_ACTION_ATTR}="return-recent-source-search">Back to search</button></p>` : ''}
       ${activeTab !== 'booking' && !projectChildReturn && workSearchReturn && workEntityState.dialog === null
         ? `<p><button type="button" ${DATA_ROUTE_ACTION_ATTR}="return-work-search">Back to search</button></p>` : ''}
-      ${activeLens === 'data' ? `<div class="data-collection-toolbar">
-        ${lensSwitcher}
-        <button type="button" class="data-button data-collection-rail-toggle" ${DATA_ROUTE_ACTION_ATTR}="${COLLECTION_RAIL_TOGGLE_ACTION}"
-          aria-expanded="${!collectionsCollapsed}" aria-controls="${DATA_ROUTE_TABLIST_ID}">${collectionRailToggleLabel()}</button>
-      </div>` : lensSwitcher}
+      ${collectionToolbar}
       <div class="data-collection-workspace${activeLens === 'data' ? ' data-collection-workspace--split' : ''}">
       ${activeLens === 'memory' ? '' : renderTabs(activeTab, collectionNavigationLocked, collectionRailBreakpoint?.matches === true)}
       <div class="data-collection-content">
@@ -10411,7 +10641,7 @@ export const bootstrapDataRoute = (
     const picker = routeRoot.querySelector<HTMLSelectElement>(`[${DATA_ROUTE_COLLECTION_PICKER_ATTR}]`);
     const reminderHost = workReminder.preservedHost() ?? mailReminders.preservedHost();
     const previewSlot = savedFilePreviewPane?.preservedSlot();
-    const preserved = reminderHost?.isConnected ? reminderHost : previewSlot?.isConnected ? previewSlot : picker;
+    const preserved = reminderHost?.isConnected ? reminderHost : previewSlot?.isConnected ? previewSlot : crmSearch ?? picker;
     const previousCollectionRail = routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_TABLIST_ATTR}]`);
     if (previousCollectionRail && !usesCollectionPicker()) collectionRailScrollTop = previousCollectionRail.scrollTop;
     readerPassage.captureFocus();
@@ -10423,14 +10653,20 @@ export const bootstrapDataRoute = (
       nextRoot.innerHTML = markup;
       const nextControl = nextRoot.querySelector(preserved === reminderHost
         ? `[${reminderHost?.hasAttribute(MAIL_REMINDER_CREATE_HOST) ? MAIL_REMINDER_CREATE_HOST : RECORD_REMINDER_HOST}]`
-        : preserved === previewSlot ? SAVED_FILE_PREVIEW_SLOT_SELECTOR : `[${DATA_ROUTE_COLLECTION_PICKER_ATTR}]`);
+        : preserved === previewSlot ? SAVED_FILE_PREVIEW_SLOT_SELECTOR
+        : preserved === crmSearch ? `[${DATA_ROUTE_ACTION_ATTR}="contact-import-search"]`
+        : `[${DATA_ROUTE_COLLECTION_PICKER_ATTR}]`);
       if (nextControl && reconcileNativeField(routeRoot, nextRoot, preserved, nextControl)) {
+        if (preserved === crmSearch && crmSearch.value !== (nextControl as HTMLInputElement).value) {
+          crmSearch.value = (nextControl as HTMLInputElement).value;
+        }
         if (preserved === picker && picker) {
           if (picker.value !== activeTab) picker.value = activeTab;
           picker.disabled = (nextControl as HTMLSelectElement).disabled;
         }
       } else routeRoot.innerHTML = markup;
     } else routeRoot.innerHTML = markup;
+    syncDesktopToolbar(toolbarInHeader ? lensSwitcher : '', toolbarInHeader ? railToggle : '');
     if (desktopProjectLink) {
       const header = routeRoot.querySelector<HTMLElement>('.work-entity-project-link-header');
       if (header) header.parentElement?.style.setProperty('--project-link-header-height', `${header.offsetHeight}px`);
@@ -10654,6 +10890,11 @@ export const bootstrapDataRoute = (
       replacement?.focus?.({ preventScroll: true });
       replacement?.scrollIntoView?.({ block: 'nearest' });
     }
+    if (focusedCrmCandidate != null) {
+      Array.from(routeRoot.querySelectorAll<HTMLElement>(`[${DATA_ROUTE_IMPORT_TARGET_ATTR}]`))
+        .find(candidate => candidate.getAttribute(DATA_ROUTE_IMPORT_TARGET_ATTR) === focusedCrmCandidate)
+        ?.focus({ preventScroll: true });
+    }
     if (
       focusedContactImportPromoteOwner
       && activeLens === 'data'
@@ -10678,6 +10919,13 @@ export const bootstrapDataRoute = (
     if (contactScan !== null && focusedContactMergeOwner !== null) {
       focusContactMergeOwner(focusedContactMergeOwner);
     }
+    if (focusedContactMergeChoice !== null) {
+      const choices = routeRoot.querySelectorAll<HTMLElement>(
+        '.merge-review-dialog--desktop-pair [data-action="contact-merge-set-survivor"]',
+      );
+      Array.from(choices).find(choice => choice.getAttribute('data-email') === focusedContactMergeChoice)
+        ?.focus({ preventScroll: true });
+    }
     if (
       pendingCollectionTabFocus !== null
       && activeLens === 'data'
@@ -10690,10 +10938,13 @@ export const bootstrapDataRoute = (
       const replacement = collectionNavigationTarget(focusedTab ?? activeTab);
       replacement?.focus?.({ preventScroll: true });
     } else if (focusedCollectionRailToggle && activeLens === 'data') {
+      const toggleHost = toolbarInHeader ? desktopToolbar?.rail : routeRoot;
       const replacement = collectionCollapseBreakpoint?.matches
-        ? routeRoot.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${COLLECTION_RAIL_TOGGLE_ACTION}"]`)
+        ? toggleHost?.querySelector<HTMLElement>(`[${DATA_ROUTE_ACTION_ATTR}="${COLLECTION_RAIL_TOGGLE_ACTION}"]`)
         : collectionNavigationTarget(activeTab);
       replacement?.focus?.({ preventScroll: true });
+    } else if (focusedLens === 'data' || focusedLens === 'memory') {
+      lensButton(focusedLens)?.focus?.({ preventScroll: true });
     }
     if (commitmentFocused && activeTab === 'commitment' && workEntityDialogEntity?.id === commitmentFocused.id) {
       const reader = routeRoot.querySelector<HTMLElement>('.work-entity-commitment-reader');
@@ -15231,11 +15482,7 @@ export const bootstrapDataRoute = (
     const add = queryable.querySelector?.(
       `[${DATA_ROUTE_ACTION_ATTR}="${MEMORY_ADD_ACTION}"]`,
     ) ?? null;
-    const lens = queryable.querySelector?.(
-      `[${DATA_ROUTE_ACTION_ATTR}="${MEMORY_LENS_SELECT_ACTION}"]`
-      + `[${MEMORY_LENS_VALUE_ATTR}="memory"]`,
-    ) ?? null;
-    const target = edit ?? add ?? lens;
+    const target = edit ?? add ?? lensButton('memory');
     target?.focus?.({ preventScroll: true });
     target?.scrollIntoView?.({ block: 'nearest' });
   };
@@ -15595,11 +15842,7 @@ export const bootstrapDataRoute = (
       `[${DATA_ROUTE_ACTION_ATTR}="${MEMORY_FILTER_ACTION}"]`
       + `[${MEMORY_FILTER_VALUE_ATTR}="${memoryOriginFilter}"]`,
     ) ?? null;
-    const lens = queryable.querySelector?.(
-      `[${DATA_ROUTE_ACTION_ATTR}="${MEMORY_LENS_SELECT_ACTION}"]`
-      + `[${MEMORY_LENS_VALUE_ATTR}="memory"]`,
-    ) ?? null;
-    const target = add ?? filter ?? lens;
+    const target = add ?? filter ?? lensButton('memory');
     target?.focus?.({ preventScroll: true });
     target?.scrollIntoView?.({ block: 'nearest' });
   };
@@ -17449,12 +17692,14 @@ export const bootstrapDataRoute = (
     opts.workEntityUpsertCaller && opts.workEntityGetCaller
       ? resolveCreateDialogSourceId(kind, null, enabledSourcesForKind(sources, kind)) : null;
 
-  const projectOverviewProps = (): ProjectOverviewProps | undefined => {
+  const projectOverviewProps = (attentionAboutOpen: boolean): ProjectOverviewProps | undefined => {
     if (activeTab !== 'project' || !projectWork || workEntityState.dialog?.mode !== 'edit'
       || workEntityState.dialog.entity_id !== projectWork.project.id) return undefined;
     return { project: projectWork.project, sections: projectWork.sections, editing: projectEditing, attention: projectWork.attention?.view(), communication: projectWork.communication?.view(),
       desktop_workspace: projectWorkspaceBreakpoint?.matches === true,
+      attention_about_open: attentionAboutOpen,
       desktop_recipient_dialog: useProjectRecipientDialog(),
+      work_section: projectWork.workSection,
       source_label: sources.find(source => source.id === projectWork!.project.source_id)?.source_label ?? 'Source unavailable',
       stale: projectWork.project.sync_state === 'stale_unreachable'
         || projectWork.freshness !== undefined && !['fresh', 'local'].includes(projectWork.freshness.state),
@@ -17618,6 +17863,7 @@ export const bootstrapDataRoute = (
     workEntityDialogOriginal = { ...workEntityState.dialog!.values };
     workEntityDialogReturnFocus = { mode: 'edit', kind: 'project', id: overview.project.id };
     projectEditing = false;
+    if (!origin.attention && (origin.kind === 'task' || origin.kind === 'note')) overview.setWorkSection(origin.kind);
     pendingProjectRestore = { key: origin.focus ?? (origin.linking ? `link-${origin.kind}` : origin.id ? `${origin.kind}:${origin.id}` : `new-${origin.kind}`), scrollTop: origin.scrollTop };
     if (alreadyNavigated) dataHistory.adopt(dataAddress(origin.hash, overview.project.id)); else syncDataHash();
     render(); captureWorkEntityDialogBaseline();
@@ -18278,7 +18524,7 @@ export const bootstrapDataRoute = (
           focused: key => doc.activeElement?.getAttribute('data-project-focus') === key,
           selectFallback: selectProjectAttentionCopy,
         } : undefined, {
-          get: opts.workEntityGetCaller, contact: opts.contactGetCaller, openChat: opts.onAskProject,
+          get: opts.workEntityGetCaller, contact: opts.contactGetCaller, openChat: opts.onAskProject, chatStatus: opts.recordChatStatus,
           openMail: request => mailMessageSurface.openCreate(request), desktopRecipientDialog: useProjectRecipientDialog,
           active: () => !disposed && activeLens === 'data' && activeTab === 'project' && !projectEditing
             && projectWork?.project.id === entity.id && workEntityState.dialog?.entity_id === entity.id,
@@ -20692,6 +20938,18 @@ export const bootstrapDataRoute = (
         if (classifyRpcError(error).code === 'unknown_method') delete current.relationships; else current.relationships_failed = true;
         if (activeTab === 'contact') render(); } });
     }
+    // D-408 — "Continue in Chat" once this contact's Chat has history, read after the page settles like the
+    // history. Asking never links a Chat; anything but a yes keeps "Chat about this".
+    const chatContext = contactDetail.can_chat && contactDetail.contact && contactDetail.contact.merged_into === undefined
+      ? selectedContactContext(contactDetail.contact) : null;
+    if (opts.recordChatStatus && chatContext) {
+      const current = contactDetail;
+      void readRecordChatContinues(opts.recordChatStatus, { kind: 'contact', id: chatContext.id }).then(yes => {
+        if (!yes || disposed || contactDetail !== current) return;
+        current.chat_continues = true;
+        if (activeTab === 'contact') render();
+      });
+    }
   };
   const copyContactValue = async (key: string): Promise<void> => {
     const current = contactDetail;
@@ -21715,7 +21973,8 @@ export const bootstrapDataRoute = (
       || contactScan.dialog.saving
     ) return;
     const trimmed = email.trim();
-    if (trimmed.length === 0) return;
+    const item = currentMergeItem();
+    if (item === null || currentSurvivor(item) === trimmed || !item.cards.some(card => card.email === trimmed)) return;
     contactScan = {
       ...contactScan,
       dialog: {
@@ -23680,6 +23939,16 @@ export const bootstrapDataRoute = (
       return;
     }
     if (action === 'confirm-project-work-link') { pendingLoadPromise = confirmProjectWorkLink(); return; }
+    if (action === 'project-work-switch') {
+      const kind = target.getAttribute('data-project-kind');
+      if (activeLens === 'data' && activeTab === 'project' && projectWork && !projectEditing && projectWorkspaceBreakpoint?.matches
+        && !pendingWorkEntityDialogOpen && !hasDataInFlightWork() && !projectWork.communication?.busy() && (kind === 'task' || kind === 'note')) {
+        target.focus({ preventScroll: true });
+        projectWork.setWorkSection(kind);
+        render();
+      }
+      return;
+    }
     if (action === 'project-work-search-clear') {
       if (activeTab === 'project' && projectWork && !projectEditing && !projectWork.taskActions.busy()) {
         projectWork.setDraftQuery('');
@@ -24797,6 +25066,8 @@ export const bootstrapDataRoute = (
   };
 
   routeRoot.addEventListener('click', onClick);
+  desktopToolbar?.lens.addEventListener('click', onClick);
+  desktopToolbar?.rail.addEventListener('click', onClick);
   const onNoteRelatedToggle = (event: Event) => {
     const section = event.target as HTMLDetailsElement;
     if (section?.getAttribute?.('data-note-section') === 'related' && section.open && activeTab === 'note' && noteMode === 'read') void noteRelated.load();
@@ -24874,6 +25145,19 @@ export const bootstrapDataRoute = (
   routeRoot.addEventListener('change', onChange);
   routeRoot.addEventListener('keydown', onKeyDown);
 
+  const onCrmCandidateFocus = (event: FocusEvent): void => {
+    const candidate = event.target as HTMLElement | null;
+    if (candidate?.getAttribute?.(DATA_ROUTE_ACTION_ATTR) !== 'contact-import-toggle') return;
+    const toolbar = candidate.closest(`[${DATA_ROUTE_CONTACT_IMPORT_ATTR}]`)
+      ?.querySelector<HTMLElement>('.data-crm-import-toolbar');
+    if (toolbar && doc.defaultView?.getComputedStyle(toolbar).position === 'sticky'
+      && candidate.getBoundingClientRect().top < toolbar.getBoundingClientRect().bottom) {
+      // Sequential focus can land on a checkbox the sticky toolbar covers.
+      candidate.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }
+  };
+  routeRoot.addEventListener('focusin', onCrmCandidateFocus);
+
   const isCollectionNavigation = (target: EventTarget | null): boolean => {
     const element = target as HTMLElement | null;
     return element?.hasAttribute?.(DATA_ROUTE_TAB_ATTR) === true
@@ -24901,6 +25185,34 @@ export const bootstrapDataRoute = (
     if (focused !== null && focused !== doc.body && !isCollectionNavigation(focused)) return;
     if (isCollectionRailToggle(focused) && collectionCollapseBreakpoint?.matches) return;
     collectionNavigationTarget(activeTab)?.focus({ preventScroll: true });
+  };
+  const onDesktopToolbarBreakpointChange = (): void => {
+    if (disposed || !desktopToolbar) return;
+    const inHeader = renderedToolbarLens !== '';
+    const toHeader = usesDesktopToolbar();
+    if (inHeader === toHeader) return;
+    const inline = routeRoot.querySelector<HTMLElement>('[data-inline-data-toolbar]');
+    if (!inline) return;
+    const lens = (inHeader ? desktopToolbar.lens : inline).querySelector('.data-lens-switch');
+    const rail = (inHeader ? desktopToolbar.rail : inline).querySelector<HTMLElement>('.data-collection-rail-toggle');
+    if (!lens) return;
+    const focused = doc.activeElement as HTMLElement | null;
+    const lensFocused = lens.contains(focused);
+    // Move only the toolbar. The collection owns its own responsive focus and scroll changes.
+    if (toHeader) {
+      desktopToolbar.lens.append(lens);
+      if (rail) desktopToolbar.rail.append(rail);
+    } else {
+      inline.append(lens);
+      if (rail) inline.append(rail);
+    }
+    renderedToolbarLens = desktopToolbar.lens.innerHTML;
+    renderedToolbarRail = desktopToolbar.rail.innerHTML;
+    if (lensFocused) focused?.focus({ preventScroll: true });
+    else if (rail && focused === rail) {
+      const replacement = collectionCollapseBreakpoint?.matches ? rail : collectionNavigationTarget(activeTab);
+      replacement?.focus({ preventScroll: true });
+    }
   };
   const onCollectionRailBreakpointChange = (): void => {
     if (disposed) return;
@@ -24989,8 +25301,16 @@ export const bootstrapDataRoute = (
       return;
     }
     if (activeTab !== 'project' || !projectWork || projectEditing) return;
-    const hadProjectFocus = projectRecipientDialog?.contains(doc.activeElement)
-      || doc.activeElement?.closest?.('.project-overview [data-project-focus]') != null;
+    const focusedControl = doc.activeElement?.closest?.('.project-overview [data-project-focus]');
+    const focusedKind = focusedControl?.closest?.('[data-project-section]')?.getAttribute('data-project-section');
+    if (projectWorkspaceBreakpoint?.matches && (focusedKind === 'task' || focusedKind === 'note')) {
+      projectWork.setWorkSection(focusedKind);
+    } else if (!projectWorkspaceBreakpoint?.matches && focusedControl?.getAttribute('data-action') === 'project-work-switch') {
+      pendingProjectRestore = { key: `${projectWork.workSection}-heading`, scrollTop: workSearchScrollHost()?.scrollTop ?? 0 };
+    } else if (!projectWorkspaceBreakpoint?.matches && focusedControl?.getAttribute('data-project-focus') === 'attention-about') {
+      pendingProjectRestore = { key: 'attention-summary', scrollTop: workSearchScrollHost()?.scrollTop ?? 0 };
+    }
+    const hadProjectFocus = projectRecipientDialog?.contains(doc.activeElement) || focusedControl != null;
     render();
     if (hadProjectFocus) doc.activeElement?.closest?.('.project-overview [data-project-focus]')?.scrollIntoView?.({ block: 'nearest' });
   };
@@ -25002,6 +25322,7 @@ export const bootstrapDataRoute = (
   collectionPickerBreakpoint?.addEventListener?.('change', onCollectionBreakpointChange);
   collectionCollapseBreakpoint?.addEventListener?.('change', onCollectionBreakpointChange);
   collectionRailBreakpoint?.addEventListener?.('change', onCollectionRailBreakpointChange);
+  desktopToolbarBreakpoint?.addEventListener?.('change', onDesktopToolbarBreakpointChange);
   recordsDesktopBreakpoint?.addEventListener?.('change', onRecordsDesktopBreakpointChange);
   mailReadingPaneBreakpoint?.addEventListener?.('change', onMailReadingPaneBreakpointChange);
   calendarMonthBreakpoint?.addEventListener?.('change', onCalendarMonthBreakpointChange);
@@ -25592,6 +25913,9 @@ export const bootstrapDataRoute = (
       fileVersionUploadAbort?.abort();
       disposeUploadWidget();
       routeRoot.removeEventListener('click', onClick);
+      desktopToolbar?.lens.removeEventListener('click', onClick);
+      desktopToolbar?.rail.removeEventListener('click', onClick);
+      syncDesktopToolbar('', '');
       routeRoot.removeEventListener('toggle', onNoteRelatedToggle, true);
       routeRoot.removeEventListener('input', onInput);
       routeRoot.removeEventListener('input', onReadingActivity);
@@ -25613,6 +25937,7 @@ export const bootstrapDataRoute = (
       routeRoot.removeEventListener('change', onChange);
       routeRoot.removeEventListener('submit', onRecordsViewSubmit);
       routeRoot.removeEventListener('keydown', onKeyDown);
+      routeRoot.removeEventListener('focusin', onCrmCandidateFocus);
       routeRoot.removeEventListener('submit', calendarCreateSurface.handleSubmit);
       routeRoot.removeEventListener('compositionstart', calendarCreateSurface.handleComposition);
       routeRoot.removeEventListener('compositionend', calendarCreateSurface.handleComposition);
@@ -25623,6 +25948,7 @@ export const bootstrapDataRoute = (
       collectionPickerBreakpoint?.removeEventListener?.('change', onCollectionBreakpointChange);
       collectionCollapseBreakpoint?.removeEventListener?.('change', onCollectionBreakpointChange);
       collectionRailBreakpoint?.removeEventListener?.('change', onCollectionRailBreakpointChange);
+      desktopToolbarBreakpoint?.removeEventListener?.('change', onDesktopToolbarBreakpointChange);
       recordsDesktopBreakpoint?.removeEventListener?.('change', onRecordsDesktopBreakpointChange);
       mailReadingPaneBreakpoint?.removeEventListener?.('change', onMailReadingPaneBreakpointChange);
       calendarMonthBreakpoint?.removeEventListener?.('change', onCalendarMonthBreakpointChange);

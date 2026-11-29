@@ -78,6 +78,7 @@ import {
   connectionRowKey,
 } from './state.js';
 import { shouldPatchConnectionAuth } from './payload.js';
+import { importedMcpOrigin } from './mcp-setup.js';
 import {
   renderEngagementHealthPanel,
   ENGAGEMENT_HEALTH_PANEL_STYLES,
@@ -1981,6 +1982,17 @@ export const connectionFormValidationIssue = (
       'Display name is required.',
     );
   }
+  if (schema.kind === 'mcp' && schema.subtype === 'sse') {
+    const trustOrigin = importedMcpOrigin(values);
+    if (trustOrigin) {
+      let endpointOrigin: string | undefined;
+      try { endpointOrigin = new URL(values['config.endpoint'] ?? '').origin; } catch { /* incomplete URL */ }
+      if (endpointOrigin !== trustOrigin) {
+        return formValidationIssue('config.endpoint', 'Endpoint URL',
+          'Use the HTTPS address from the setup file or import a file for this endpoint.');
+      }
+    }
+  }
   const authPatchIntent = mode === 'edit'
     ? shouldPatchConnectionAuth(schema, values)
     : true;
@@ -3515,6 +3527,25 @@ const renderConnectionOnboarding = (
   `;
 };
 
+const renderMcpSetupFile = (dialog: ConnectionsDialogState): string => {
+  const origin = importedMcpOrigin(dialog.values);
+  const locked = dialog.saving || dialog.externalChange !== null;
+  return `
+    <div class="connections-field-row">
+      <label for="connections-mcp-setup-file">Import MCP setup file</label>
+      <input id="connections-mcp-setup-file" class="rx-input" type="file"
+        accept=".json,application/json" data-mcp-setup-file aria-describedby="connections-mcp-setup-hint"
+        ${locked ? 'disabled' : ''}>
+      <p id="connections-mcp-setup-hint" class="rx-field-hint">${origin
+        ? `Trust the imported certificate authority for <code>${e(origin)}</code>.`
+        : 'Choose the setup file from OfficeRoutines to fill the address, token, and certificate trust.'}</p>
+      ${origin ? button({
+        label: 'Use system certificate trust', size: 'sm', action: 'connections-clear-mcp-trust', disabled: locked,
+      }) : ''}
+    </div>
+  `;
+};
+
 const renderForm = (
   dialog: ConnectionsDialogState,
   dynamicOptions: Record<string, readonly string[]> | undefined,
@@ -3777,6 +3808,7 @@ const renderForm = (
       ${renderCredentialCorrection(dialog, schema)}
       ${dialog.authenticationSwitch ? renderSwitchSteps() : `${editingApi ? '' : validation}
       <div class="connections-form-fields">
+        ${kind === 'mcp' && dialog.subtype === 'sse' ? renderMcpSetupFile(dialog) : ''}
         ${groupedFields}
       </div>
       ${renderSavedOAuthApps(dialog)}

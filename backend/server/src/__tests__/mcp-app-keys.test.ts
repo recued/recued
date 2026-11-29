@@ -1,10 +1,14 @@
-/** The contract key `recued --mcp` runs under when the app that starts it
- *  cannot pass one (`mcp-app-keys.ts`).
+/** The contract keys Recued keeps for apps that start `recued --mcp` and cannot
+ *  pass one (`mcp-app-keys.ts`), and the apps it has seen start.
  *
  *  ⛔ The case this exists for: an app that loads Recued as a plugin starts the
  *  server with an environment of its own — Codex passes PLUGIN_DATA and a few
  *  basics, never RECUED_MCP_TOKEN — so the only key such an app can have is one
- *  the owner saved with `recued mcp-key set`, for it or for every app. */
+ *  the owner saved with `recued mcp-key set`, for it or for every app.
+ *
+ *  The server's local door applies these rows, with the checks the server makes
+ *  on a key (`d-411-local-mcp-door.test.ts`, slice 2). Until D-411 slice 5 the
+ *  standalone copy applied them itself (`resolveStdioMcpKey`, deleted). */
 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +22,6 @@ import {
   mcpAppNameProblem,
   mcpAppOfStart,
   normalizeMcpAppName,
-  resolveStdioMcpKey,
 } from '../mcp-app-keys.js';
 import { createChatInboundTokenStore, ensureChatInboundTokenSchema } from '../storage/chat-inbound-token-store.js';
 
@@ -35,12 +38,18 @@ const realm = () => {
     now: 1,
     bearer_plaintext: bearer,
   }).record;
-  const start = (env: NodeJS.ProcessEnv, args: string[] = ['--mcp'], now = 100) =>
-    resolveStdioMcpKey({ args, env, now, tokens, appKeys });
+  /** What the door records for a start: the app the pipe names (`mcpAppOfStart`). */
+  const start = (env: NodeJS.ProcessEnv, args: string[] = ['--mcp'], now = 100): string | null => {
+    const { app } = mcpAppOfStart(args, env);
+    if (app !== null) appKeys.noteStarted(app, now);
+    return app;
+  };
   return { db, tokens, appKeys, issue, start };
 };
 
-describe('which key an app runs under', () => {
+describe('which saved key an app gets', () => {
+  const appOf = (env: NodeJS.ProcessEnv, args: string[] = ['--mcp']) => mcpAppOfStart(args, env).app;
+
   it('⛔ an app with its own key gets it, and an app without one gets the key for every app', () => {
     const r = realm();
     const codex = r.issue('Codex', 'recued_codex_key');
@@ -48,73 +57,36 @@ describe('which key an app runs under', () => {
     r.appKeys.save(CODEX, codex.token_id, 10);
     r.appKeys.save(EVERY_APP, personal.token_id, 10);
 
-    expect(r.start({ PLUGIN_DATA: CODEX })).toEqual({ record: expect.objectContaining({ label: 'Codex' }), notice: null });
-    expect(r.start({ PLUGIN_DATA: CURSOR }).record?.label).toBe('Personal');
+    expect(r.appKeys.keyFor(appOf({ PLUGIN_DATA: CODEX }))).toEqual({ token_id: codex.token_id, for: 'app' });
+    expect(r.appKeys.keyFor(appOf({ PLUGIN_DATA: CURSOR }))).toEqual({ token_id: personal.token_id, for: 'every_app' });
     // An app that names itself nowhere still gets the key for every app.
-    expect(r.start({}).record?.label).toBe('Personal');
+    expect(r.appKeys.keyFor(appOf({}))).toEqual({ token_id: personal.token_id, for: 'every_app' });
   });
 
-  it('⛔ with no key anywhere it gets nothing, and is told how to save one', () => {
+  it('⛔ with no key anywhere there is none', () => {
     const r = realm();
-    const { record, notice } = r.start({ PLUGIN_DATA: CODEX });
-    expect(record).toBeNull();
-    expect(notice).toContain('no contract key is saved for this app');
-    expect(notice).toContain(CODEX);
-    expect(notice).toContain('recued mcp-key set');
-    expect(notice).toContain('RECUED_MCP_TOKEN');
-    expect(r.start({}).notice).toContain('no contract key was given');
+    expect(r.appKeys.keyFor(appOf({ PLUGIN_DATA: CODEX }))).toBeNull();
+    expect(r.appKeys.keyFor(null)).toBeNull();
   });
 
-  it('a key the start was given wins over a saved one', () => {
-    const r = realm();
-    r.issue('Given', 'recued_given_key');
-    const saved = r.issue('Saved', 'recued_saved_key');
-    r.appKeys.save(CODEX, saved.token_id, 10);
-    expect(r.start({ PLUGIN_DATA: CODEX, RECUED_MCP_TOKEN: 'recued_given_key' }).record?.label).toBe('Given');
-    expect(r.start({ PLUGIN_DATA: CODEX }, ['--mcp', '--token', 'recued_given_key']).record?.label).toBe('Given');
-  });
-
-  it('⛔ a wrong key the start was given is refused, not swapped for a saved one', () => {
-    const r = realm();
-    const saved = r.issue('Saved', 'recued_saved_key');
-    r.appKeys.save(EVERY_APP, saved.token_id, 10);
-    const { record, notice } = r.start({ RECUED_MCP_TOKEN: 'recued_typo' });
-    expect(record).toBeNull();
-    expect(notice).toContain('was not recognised');
-  });
-
-  it('⛔ a revoked saved key says so, and the key for every app does not stand in for it', () => {
+  it("⛔ an app's own key stands even revoked: the key for every app does not stand in for it", () => {
     const r = realm();
     const codex = r.issue('Codex', 'recued_codex_key');
     const personal = r.issue('Personal', 'recued_personal_key');
     r.appKeys.save(CODEX, codex.token_id, 10);
     r.appKeys.save(EVERY_APP, personal.token_id, 10);
     r.tokens.revokeToken({ token_id: codex.token_id, now: 50 });
-
-    const { record, notice } = r.start({ PLUGIN_DATA: CODEX });
-    // Returned so the server's own per-call check refuses it, never Personal.
-    expect(record?.label).toBe('Codex');
-    expect(notice).toContain('the contract key saved for this app was revoked');
-  });
-
-  it('a saved key that is gone from the server says so', () => {
-    const r = realm();
-    const codex = r.issue('Codex', 'recued_codex_key');
-    r.appKeys.save(EVERY_APP, codex.token_id, 10);
-    r.tokens.deleteToken(codex.token_id);
-    const { record, notice } = r.start({ PLUGIN_DATA: CODEX });
-    expect(record).toBeNull();
-    expect(notice).toContain('the contract key saved for every app is no longer on this server');
+    // The door then refuses it (`saved_key_unusable`), never Personal.
+    expect(r.appKeys.keyFor(CODEX)).toEqual({ token_id: codex.token_id, for: 'app' });
   });
 
   it('a placeholder the app did not fill in names no app, and says it was ignored', () => {
+    expect(mcpAppOfStart(['--mcp', '--app', '${PLUGIN_DATA}'], {})).toEqual({
+      app: null, problem: '--app is a placeholder the app did not fill in',
+    });
     const r = realm();
-    const personal = r.issue('Personal', 'recued_personal_key');
-    r.appKeys.save(EVERY_APP, personal.token_id, 10);
-    const { record, notice } = r.start({}, ['--mcp', '--app', '${PLUGIN_DATA}']);
-    expect(record?.label).toBe('Personal');
-    expect(notice).toBe('[recued mcp] ignored --app is a placeholder the app did not fill in.');
-    expect(r.appKeys.list().map((row) => row.app)).toEqual([EVERY_APP]);
+    r.start({}, ['--mcp', '--app', '${PLUGIN_DATA}']);
+    expect(r.appKeys.list()).toEqual([]);
   });
 });
 
@@ -146,16 +118,6 @@ describe('the apps Recued has seen', () => {
     expect(r.appKeys.keyFor(CODEX)).toEqual({ token_id: codex.token_id, for: 'every_app' });
     expect(r.appKeys.remove(EVERY_APP)).toBe(true);
     expect(r.appKeys.keyFor(CODEX)).toBeNull();
-  });
-
-  it('a start still gets its key when the database refuses the note', () => {
-    const r = realm();
-    const personal = r.issue('Personal', 'recued_personal_key');
-    r.appKeys.save(EVERY_APP, personal.token_id, 10);
-    const refusing = { ...r.appKeys, noteStarted: () => { throw new Error('SQLITE_BUSY'); } };
-    expect(resolveStdioMcpKey({
-      args: ['--mcp'], env: { PLUGIN_DATA: CODEX }, now: 1, tokens: r.tokens, appKeys: refusing,
-    }).record?.label).toBe('Personal');
   });
 });
 

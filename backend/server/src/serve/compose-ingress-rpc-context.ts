@@ -6,6 +6,7 @@ import { createFormDefinitionReader } from '../form-contract-gate.js';
 import { parseIntakeFormConfig } from '../ports/reception/transformations/intake-form.js';
 import {
   composeMcpHttpTransport,
+  type LocalMcpDoorDeps,
 } from '../composition/bin/wire-mcp-http-transport.js';
 import {
   createLlmGatewaySharedChatCompletionProvider,
@@ -167,6 +168,9 @@ export interface IngressRpcContext
   readonly receptionRpcDeps: ReceptionSubstrateBundle['receptionRpcDeps'] | undefined;
   readonly receptionPortDeps: ReceptionSubstrateBundle['receptionPortDeps'] | undefined;
   readonly mcpHttpDeps: ServerConfig['mcpHttpDeps'];
+  /** D-411 slice 2 — the same door for the local socket, which also serves a key
+   *  saved for an app. Never mounted on a network listener. */
+  readonly localMcpDeps?: LocalMcpDoorDeps;
   readonly llmGatewayDeps: ServerConfig['llmGatewayDeps'];
 }
 
@@ -535,6 +539,7 @@ export const composeIngressRpcContext = async (
     receptionRpcDeps: receptionBundle?.receptionRpcDeps,
     receptionPortDeps: receptionBundle?.receptionPortDeps,
     mcpHttpDeps: mcpHttpBundle?.mcpHttpDeps,
+    localMcpDeps: mcpHttpBundle?.localMcpDeps,
     llmGatewayDeps,
   };
 };

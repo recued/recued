@@ -93,8 +93,6 @@ export const createDrainableAuditLog = (
       underlying.listByDish(dishId, limit, axis),
     latestByDishes: (dishIds) => underlying.latestByDishes(dishIds),
     get: (runId) => underlying.get(runId),
-    clearOlderThan: (cutoffMs) => underlying.clearOlderThan(cutoffMs),
-    clearByRecipe: (recipeId) => underlying.clearByRecipe(recipeId),
     exportAll: () => underlying.exportAll(),
     size: () => underlying.size(),
     clearAll: () => underlying.clearAll(),
@@ -102,10 +100,6 @@ export const createDrainableAuditLog = (
       track(() => underlying.logActivity(entry, options)),
     listActivities: (limit) => underlying.listActivities(limit),
     exportActivities: () => underlying.exportActivities(),
-    clearOldestActivities: (limit) => underlying.clearOldestActivities(limit),
-    clearOldestEntries: (limit) => underlying.clearOldestEntries(limit),
-    countReserveEntries: () => underlying.countReserveEntries(),
-    countReserveActivities: () => underlying.countReserveActivities(),
     lastSuccessfulBridgeDispatch: (bridgeId, targetPattern) =>
       underlying.lastSuccessfulBridgeDispatch(bridgeId, targetPattern),
   };

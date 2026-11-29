@@ -7,6 +7,7 @@
 
 export * from './template.js';
 export * from './date-time.js';
+export { MCP_SETUP_FILE_LIMIT, parseOfficeRoutinesMcpSetup } from './connections/mcp-setup.js';
 export { renderAuthenticationReconnect } from './connections/authentication-reconnect.js';
 export { renderAuthenticationManagement, type AuthenticationManagementAction } from './connections/manage-authentication.js';
 export { authenticationIncidentHistoryHref } from './connections/incident-history.js';

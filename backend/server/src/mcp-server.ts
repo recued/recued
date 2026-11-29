@@ -30,7 +30,6 @@ import { withMcpToolProgress, type McpProgressSink } from './mcp-tool-progress.j
  *  vault is pair-synced; validation is implicit in runRecipe/saveRecipe.
  */
 
-import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
 import { handleExecute, type ExecuteHandlerDeps } from './execute-handler.js';
 import {
@@ -94,8 +93,6 @@ import {
 import {
   MCP_RECIPE_CALLBACK_CAPABILITY,
   MCP_RECIPE_CALLBACK_NOTIFICATION_METHOD,
-  createMcpRecipeCallbackWatcher,
-  type McpRecipeCallbackNotificationParams,
   type McpRecipeCallbackPointer,
 } from './mcp-recipe-callback.js';
 import type { AuditEntry, VaultStore } from '@recued/storage';
@@ -207,12 +204,6 @@ interface JsonRpcResponse {
   id: string | number | null;
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
-}
-
-interface JsonRpcNotification {
-  jsonrpc: '2.0';
-  method: string;
-  params: unknown;
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -4834,9 +4825,9 @@ const deriveMcpTokenId = (token: string): string =>
  *  a stable `mcp_token_id` derived from the bearer rather than the
  *  stdio synthetic.
  *
- *  The base `deps` are shared across requests (same shape that
- *  `startMCPServer` consumes for stdio); only `mcpTokenId` is
- *  overridden per-call. Token absence falls back to the stdio
+ *  The base `deps` are shared across requests (both doors: the network
+ *  one and the local one `recued --mcp` pipes to, D-411); only
+ *  `mcpTokenId` is overridden per-call. Token absence falls back to the stdio
  *  synthetic so a misconfigured handler still type-checks instead
  *  of poisoning the registry guard. */
 export const createMcpHttpDispatch = (
@@ -4850,233 +4841,5 @@ export const createMcpHttpDispatch = (
       ? { ...deps, mcpTokenId: deriveMcpTokenId(token) }
       : deps;
     return dispatch(envelope, { ...perCallDeps, sendProgress });
-  };
-};
-
-// ────────────────────────────────────────────────────────────────
-// Stdio transport
-// ────────────────────────────────────────────────────────────────
-
-/** Start the MCP server reading JSON-RPC from stdin, writing to stdout.
- *  Returns a cleanup function. */
-export const startMCPServer = (deps: McpDeps): { close: () => void } => {
-  const rl = createInterface({ input: process.stdin, terminal: false });
-  const stdioDeps: McpDeps = {
-    ...deps,
-    mcpActionNotifications: true,
-    mcpRecipeCallbackNotifications: true,
-    sendProgress: (notification) => send(notification),
-  };
-
-  const send = (message: JsonRpcResponse | JsonRpcNotification): void => {
-    process.stdout.write(JSON.stringify(message) + '\n');
-  };
-
-  const sendRecipeCallback = (
-    params: McpRecipeCallbackNotificationParams,
-  ): Promise<void> => new Promise((resolve, reject) => {
-    process.stdout.write(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: MCP_RECIPE_CALLBACK_NOTIFICATION_METHOD,
-        params,
-      }) + '\n',
-      (error) => {
-        if (error) reject(error);
-        else resolve();
-      },
-    );
-  });
-
-  // Recipe callbacks are durable coalescing pointers in the shared store. The
-  // watcher exists only for a contract-bearing stdio token with a fresh
-  // authorization resolver; stateless HTTP never advertises or starts it.
-  const recipeCallbackWatcher =
-    stdioDeps.sharedStore
-    && stdioDeps.mcpTokenId
-    && stdioDeps.mcpRecipeCallbackAuthorize
-      ? createMcpRecipeCallbackWatcher({
-          store: stdioDeps.sharedStore,
-          token_id: stdioDeps.mcpTokenId,
-          authorize: stdioDeps.mcpRecipeCallbackAuthorize,
-          send: sendRecipeCallback,
-        })
-      : undefined;
-  let recipeCallbackPollPromise: Promise<void> | undefined;
-  const pollRecipeCallbacks = async (): Promise<void> => {
-    if (!recipeCallbackWatcher) return;
-    if (recipeCallbackPollPromise) return recipeCallbackPollPromise;
-    recipeCallbackPollPromise = recipeCallbackWatcher.poll()
-      .catch((error) => {
-        console.error(
-          '[mcp] recipe-callback notification poll failed: '
-            + (error instanceof Error ? error.message : String(error)),
-        );
-      })
-      .finally(() => {
-        recipeCallbackPollPromise = undefined;
-      });
-    return recipeCallbackPollPromise;
-  };
-  const recipeCallbackPollTimer = recipeCallbackWatcher
-    ? setInterval(() => { void pollRecipeCallbacks(); }, 1_000)
-    : undefined;
-  recipeCallbackPollTimer?.unref();
-  if (recipeCallbackWatcher) void pollRecipeCallbacks();
-
-  // The standalone stdio profile and the main server are separate processes
-  // sharing WAL-backed SQLite. Subscribe catches same-process transitions;
-  // polling catches the main server settling an approval in another process.
-  // Revisions dedupe the two paths, and first observation of a newly-created
-  // waiting action is silent because the tools/call response already carried it.
-  const actionPrincipal = mcpActionPrincipalId(stdioDeps);
-  const actionWatcherStartedAt = Date.now();
-  const seenActionRevisions = new Map<string, number>();
-  const pendingActionNotifications = new Map<string, McpActionRecord>();
-  let actionNotificationsReady = false;
-  const sendActionStatus = (record: McpActionRecord): void => {
-    send({
-      jsonrpc: '2.0',
-      method: MCP_ACTION_NOTIFICATION_METHOD,
-      params: {
-        ...projectMcpActionPublicState(record, { includeResult: false }),
-        query_tool: MCP_ACTION_STATUS_TOOL_NAME,
-      },
-    });
-  };
-  const emitActionStatus = (record: McpActionRecord): void => {
-    if (record.principal_id !== actionPrincipal) return;
-    const seen = seenActionRevisions.get(record.action_ref) ?? 0;
-    if (record.revision <= seen) return;
-    seenActionRevisions.set(record.action_ref, record.revision);
-    if (!actionNotificationsReady) {
-      pendingActionNotifications.set(record.action_ref, record);
-      return;
-    }
-    sendActionStatus(record);
-  };
-  const unsubscribeAction = stdioDeps.mcpActionStore?.subscribe((event) => {
-    const { record } = event;
-    if (record.principal_id !== actionPrincipal) return;
-    if (event.kind === 'created') {
-      seenActionRevisions.set(record.action_ref, record.revision);
-      return;
-    }
-    emitActionStatus(record);
-  });
-  let actionPollInFlight = false;
-  let initialActionScanComplete = false;
-  const pollActions = async (): Promise<void> => {
-    if (!stdioDeps.mcpActionStore || actionPollInFlight) return;
-    actionPollInFlight = true;
-    try {
-      if (!initialActionScanComplete) {
-        // One startup scan adopts continuations from a prior MCP process. New
-        // calls in this process are tracked by the store subscription below;
-        // subsequent polls use keyed reads instead of scanning the full table.
-        for (const observed of await stdioDeps.mcpActionStore.listOwned(actionPrincipal)) {
-          const record = await reconcileMcpAction(stdioDeps, observed);
-          const seen = seenActionRevisions.get(record.action_ref);
-          if (seen === undefined) {
-            if (
-              record.revision > 1
-              && record.updated_at >= actionWatcherStartedAt
-            ) {
-              emitActionStatus(record);
-            } else {
-              seenActionRevisions.set(record.action_ref, record.revision);
-            }
-            continue;
-          }
-          emitActionStatus(record);
-        }
-        initialActionScanComplete = true;
-        return;
-      }
-      for (const actionRef of [...seenActionRevisions.keys()]) {
-        const observed = await stdioDeps.mcpActionStore.getOwned(
-          actionRef,
-          actionPrincipal,
-        );
-        if (observed === null) {
-          seenActionRevisions.delete(actionRef);
-          pendingActionNotifications.delete(actionRef);
-          continue;
-        }
-        const record = await reconcileMcpAction(stdioDeps, observed);
-        emitActionStatus(record);
-      }
-    } catch (error) {
-      console.error(
-        '[mcp] async-action notification poll failed: '
-          + (error instanceof Error ? error.message : String(error)),
-      );
-    } finally {
-      actionPollInFlight = false;
-    }
-  };
-  const actionPollTimer = stdioDeps.mcpActionStore
-    ? setInterval(() => { void pollActions(); }, 1_000)
-    : undefined;
-  actionPollTimer?.unref();
-
-  rl.on('line', async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-
-    let msg: unknown;
-    try {
-      msg = JSON.parse(trimmed);
-    } catch {
-      send({
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32700, message: 'Parse error' },
-      });
-      return;
-    }
-
-    const response = await dispatch(msg, stdioDeps);
-    if (response) send(response);
-    if (
-      typeof msg === 'object'
-      && msg !== null
-      && !Array.isArray(msg)
-      && (msg as { method?: unknown }).method === 'notifications/initialized'
-    ) {
-      actionNotificationsReady = true;
-      for (const record of pendingActionNotifications.values()) {
-        sendActionStatus(record);
-      }
-      pendingActionNotifications.clear();
-      recipeCallbackWatcher?.setReady();
-      if (recipeCallbackWatcher) void pollRecipeCallbacks();
-    }
-  });
-
-  let closePromise: Promise<void> | undefined;
-  const drainAndClose = (): Promise<void> => {
-    if (closePromise) return closePromise;
-    if (actionPollTimer !== undefined) clearInterval(actionPollTimer);
-    if (recipeCallbackPollTimer !== undefined) clearInterval(recipeCallbackPollTimer);
-    unsubscribeAction?.();
-    closePromise = Promise.allSettled([
-      ...(recipeCallbackPollPromise ? [recipeCallbackPollPromise] : []),
-      ...(stdioDeps.mcpShutdownDrain
-        ? [Promise.resolve().then(() => stdioDeps.mcpShutdownDrain?.())]
-        : []),
-    ]).then(() => undefined);
-    return closePromise;
-  };
-
-  rl.on('close', () => {
-    void drainAndClose().finally(() => process.exit(0));
-  });
-
-  return {
-    close: () => {
-      void drainAndClose();
-      rl.close();
-    },
   };
 };

@@ -16,7 +16,8 @@ export interface BookingDetailProps {
   readonly history?: BookingHistorySummary;
   readonly actions?: BookingReaderActionsView;
   readonly copy?: WorkReaderCopyView;
-  readonly chat?: { available: boolean; busy?: boolean; error?: string };
+  /** D-408 — `continues`: the booking's Chat has history, so the button reads "Continue in Chat". */
+  readonly chat?: { available: boolean; busy?: boolean; error?: string; continues?: boolean };
   readonly close_label?: string;
   readonly inline?: boolean;
   readonly can_mint_manage_link?: boolean;
@@ -76,7 +77,7 @@ export const renderBookingDetail = (props: BookingDetailProps): string => {
     data-entity-id="${e(booking.id)}" data-kind="booking" data-booking-focus="edit">Edit / reschedule</button>`;
   const draft = actions?.can_email ? `<button type="button" class="data-button" data-action="booking-draft-email" data-booking-focus="mail"${blocked}>${actions.busy === 'mail' ? 'Checking booking…' : 'Draft email'}</button>` : '';
   const tools = `${props.copy ? `<button type="button" class="data-button" data-action="work-copy-details" data-booking-focus="copy-details"${props.copy.disabled ? ' aria-disabled="true"' : ''}>Copy summary</button>${props.copy.can_link ? `<button type="button" class="data-button" data-action="work-copy-link" data-booking-focus="copy-link"${props.copy.disabled ? ' aria-disabled="true"' : ''}>Copy link</button>` : ''}` : ''}
-    ${props.chat?.available ? `<button type="button" class="data-button" data-action="chat-about-booking" data-booking-focus="chat"${props.chat.busy || actions?.busy ? ' disabled' : ''}>${props.chat.busy ? 'Checking booking…' : 'Chat about this'}</button>` : ''}`;
+    ${props.chat?.available ? `<button type="button" class="data-button" data-action="chat-about-booking" data-booking-focus="chat"${props.chat.busy || actions?.busy ? ' disabled' : ''}>${props.chat.busy ? 'Checking booking…' : props.chat.continues ? 'Continue in Chat' : 'Chat about this'}</button>` : ''}`;
   const copyNotice = props.copy?.notice ? `<p role="status" data-work-copy-notice>${e(props.copy.notice.text)}</p>` : '';
   const notices = `${renderReaderCopyFallback(props.copy, 'booking')}
     ${props.chat?.error ? `<p role="alert" data-booking-chat-error>${e(props.chat.error)}</p>` : ''}`;

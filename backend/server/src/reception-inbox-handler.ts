@@ -179,10 +179,12 @@ export const withLiveAttachmentScanStatus = (
 export type IsReceptionOriginAnchor = (anchor: AuditEntry) => boolean;
 
 /** The subview store (D10) — reject / expire move an item here (status
- *  `dismissed` / `expired`), NOT delete; `auto_cleanup_days` purges
- *  subview rows + their sealed visitor PII after X days. Injected (the
- *  concrete per-pair SQLite store lands at the integration step) so this
- *  lane stays in-fence. */
+ *  `dismissed` / `expired`), NOT delete. Clearing old items, and what the
+ *  visitor sent with them, is the cleanup's (`reception-inbox-cleanup.ts`,
+ *  off until the owner sets `reception.inbox.auto_cleanup_days`), through
+ *  `listClearable` / `countForRecord` / `remove`. Injected (the concrete
+ *  per-pair SQLite store lands at the integration step) so this lane stays
+ *  in-fence. */
 export interface ReceptionInboxSubviewStore {
   /** Durable metadata for completing accepted notify-only rejection history. */
   readonly rejectionJournal?: InboxRejectionJournal;
@@ -230,9 +232,6 @@ export interface ReceptionInboxSubviewStore {
     /** 2026-11-28 — when the owner kept it ("Keep this request"); absent when not kept. */
     kept_at?: number;
   }>;
-  /** D10 — purge subview rows older than `cutoff_ms` (+ their sealed
-   *  PII). Returns the count purged. A kept row is never purged. */
-  purgeOlderThan(cutoff_ms: number): number;
   /** 2026-11-28 (the owner: "Build all four, with cleanup off by default") — keep one item past the
    *  cleanup, as evidence, or stop keeping it. Keeping a kept item keeps its first date. Null when no item
    *  has this hold. Absent on a store before it: `reception.inbox.keep` then answers `not_configured`. */
@@ -1896,24 +1895,6 @@ const rejectReceptionInbox = async (
   deps.broadcast({ kind: 'reception_inbox', op: 'rejected', hold_id: held.checkpoint.checkpoint_id });
 
   return { hold_id: held.checkpoint.checkpoint_id, status: 'dismissed' };
-};
-
-// ────────────────────────────────────────────────────────────────
-// D10 — auto_cleanup_days purge
-// ────────────────────────────────────────────────────────────────
-
-/** D10 — purge subview items (+ their sealed visitor PII) older than
- *  `auto_cleanup_days`. `decline → delete` is just `auto_cleanup_days =
- *  0` (a 0-day cutoff is `now`, purging everything dismissed before this
- *  instant). Returns the count purged. Intended to run on the
- *  housekeeping cadence; exposed here so the integration step wires it. */
-export const purgeReceptionInboxSubview = (
-  deps: ReceptionInboxDeps,
-  auto_cleanup_days: number,
-): number => {
-  const days = Math.max(0, auto_cleanup_days);
-  const cutoff = deps.now() - days * 24 * 60 * 60 * 1000;
-  return deps.subviewStore.purgeOlderThan(cutoff);
 };
 
 // ────────────────────────────────────────────────────────────────

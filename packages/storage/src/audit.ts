@@ -1651,44 +1651,13 @@ export interface AuditLogStore {
   ): Promise<Map<string, AuditEntry>>;
   /** Fetch one entry by run_id, or null if missing. */
   get(run_id: string): Promise<AuditEntry | null>;
-  /** ⛔⛔ SWEEP NOTE (call-path census, 2026-09-18) — THE SIX METHODS MARKED
-   *  `NO CALLER` BELOW ARE DEAD, AND THEY ARE WELL TESTED, WHICH IS WHY THEY
-   *  READ AS ALIVE. `clearOlderThan`, `clearByRecipe`, `clearOldestEntries`,
-   *  `clearOldestActivities`, `countReserveEntries` and
-   *  `countReserveActivities` are each declared here, implemented below, and
-   *  forwarded verbatim by `audit/signing.ts` + `audit/drainable.ts` — and
-   *  called by nothing. They also carry 14 test call sites between them, so
-   *  the suite stays green and the surface looks load-bearing.
-   *
-   *  🔑 WHY: internal design notes:736` commissioned them "for the pruner".
-   *  The pruner then shipped as `backend/server/src/audit-retention.ts`, which
-   *  goes straight to SQL (`DELETE FROM audit_entries WHERE …`) and never
-   *  touches this interface. The eviction cascade's `audit` surface calls
-   *  `auditRetention.run()`; `server.runPressureReclaim` reaches the same
-   *  place. Nothing routes back here.
-   *
-   *  ⚠ The cost is not the dead branches — it is that every one of the ~15
-   *  hand-written `AuditLogStore` doubles across `backend/server/src/__tests__`
-   *  must keep stubbing all six, and that a reader costing a change to this
-   *  interface prices in call sites that do not exist. Removing them is a
-   *  separate, wider change (interface + impl + 2 wrappers + every double);
-   *  it is recorded rather than done here.
-   *
-   *  Delete entries older than the cutoff (epoch ms). Returns count deleted.
-   *  Reserve-class entries are skipped. ⛔ NO CALLER. */
-  clearOlderThan(cutoff_ms: number): Promise<number>;
-  /** Delete all entries for a given recipe_id. Reserve entries are deleted
-   *  too — this is explicit user intent.
-   *
-   *  ⛔ NO CALLER, and this doc previously said "Used when the user uninstalls
-   *  a recipe and wants to purge its audit trail". IT IS NOT: neither
-   *  `recipe-delete-handler.ts` (`recipe.delete`) nor `pack-uninstall-handler.ts`
-   *  touches the audit log. That is defensible on its own terms — `data.audit`
-   *  is the RUN-PROVENANCE trail (D-231), and dropping provenance because the
-   *  recipe was removed is how you lose the record of what it did — but a
-   *  sentence describing a wiring that does not exist is how the wiring gets
-   *  added on the strength of the sentence. */
-  clearByRecipe(recipe_id: string): Promise<number>;
+  // ⛔ No delete by age, by recipe or oldest-first lives here. Six such methods (`clearOlderThan`,
+  // `clearByRecipe`, `clearOldestEntries`, `clearOldestActivities`, `countReserveEntries`,
+  // `countReserveActivities`) were deleted 2026-11-29 (D-403), never once called: Phase B made them for
+  // its pruner, which shipped as `backend/server/src/audit-retention.ts` and deletes in SQL; the eviction
+  // cascade's `audit` surface and `server.runPressureReclaim` reach it there. ⚠ Removing a recipe or a
+  // pack does not touch this log either, on purpose: `data.audit` is the run-provenance trail (D-231), and
+  // deleting a recipe's runs with the recipe loses the record of what it did.
   /** Export the entire log as a JSON-serializable array. Callers should
    *  stream this to a download; for very large logs, prefer paginated
    *  listRecent calls to avoid loading everything into memory. */
@@ -1705,21 +1674,6 @@ export interface AuditLogStore {
   listActivities(limit?: number): Promise<ActivityEntry[]>;
   /** Export all activities. */
   exportActivities(): Promise<ActivityEntry[]>;
-  /** Delete the oldest non-reserve activity entries (Phase B retention
-   *  pruner, size-based pass). Reserve rows are never returned. */
-  /** ⛔ NO CALLER — see the census note above `clearOlderThan`. */
-  clearOldestActivities(limit: number): Promise<number>;
-  /** Delete the oldest non-reserve audit entries (Phase B retention
-   *  pruner, size-based pass). Reserve rows are never returned. */
-  /** ⛔ NO CALLER — see the census note above `clearOlderThan`. */
-  clearOldestEntries(limit: number): Promise<number>;
-  /** Count reserve-class entries + activities. Used by the pruner to
-   *  enforce the reserve floor (never drop non-reserve below the
-   *  remaining reserve count). */
-  /** ⛔ NO CALLER — see the census note above `clearOlderThan`. */
-  countReserveEntries(): Promise<number>;
-  /** ⛔ NO CALLER — see the census note above `clearOlderThan`. */
-  countReserveActivities(): Promise<number>;
   /** D-169 P0 Slice 4 § A.8 — thin read over `bridge_dispatch_succeeded`
    *  activity rows. Returns the `timestamp` of the most recent matching
    *  row, or null when no match. Used by the multi-bridge dispatcher's
@@ -2129,36 +2083,6 @@ export const createAuditLogStore = (
       return backing.get(run_id);
     },
 
-    async clearOlderThan(cutoff_ms) {
-      const all = await backing.list();
-      let deleted = 0;
-      let freed = 0;
-      for (const entry of all) {
-        if (entry.started_at < cutoff_ms && entry.reserve !== true) {
-          freed += entrySize(entry);
-          await backing.delete(entry.run_id);
-          deleted++;
-        }
-      }
-      if (freed > 0) reportDelta(-freed);
-      return deleted;
-    },
-
-    async clearByRecipe(recipe_id) {
-      const all = await backing.list();
-      let deleted = 0;
-      let freed = 0;
-      for (const entry of all) {
-        if (entry.recipe_id === recipe_id) {
-          freed += entrySize(entry);
-          await backing.delete(entry.run_id);
-          deleted++;
-        }
-      }
-      if (freed > 0) reportDelta(-freed);
-      return deleted;
-    },
-
     async exportAll() {
       const all = await backing.list();
       all.sort(sortByStartedAtDesc);
@@ -2222,48 +2146,6 @@ export const createAuditLogStore = (
       const all = await activities.list();
       all.sort((a, b) => b.timestamp - a.timestamp);
       return all;
-    },
-
-    async clearOldestActivities(limit) {
-      if (limit <= 0) return 0;
-      const all = await activities.list();
-      const nonReserve = all
-        .filter((e) => e.reserve !== true)
-        .sort((a, b) => a.timestamp - b.timestamp);
-      const victims = nonReserve.slice(0, limit);
-      let freed = 0;
-      for (const v of victims) {
-        freed += entrySize(v);
-        await activities.delete(v.activity_id);
-      }
-      if (freed > 0) reportDelta(-freed);
-      return victims.length;
-    },
-
-    async clearOldestEntries(limit) {
-      if (limit <= 0) return 0;
-      const all = await backing.list();
-      const nonReserve = all
-        .filter((e) => e.reserve !== true)
-        .sort((a, b) => a.started_at - b.started_at);
-      const victims = nonReserve.slice(0, limit);
-      let freed = 0;
-      for (const v of victims) {
-        freed += entrySize(v);
-        await backing.delete(v.run_id);
-      }
-      if (freed > 0) reportDelta(-freed);
-      return victims.length;
-    },
-
-    async countReserveEntries() {
-      const all = await backing.list();
-      return all.filter((e) => e.reserve === true).length;
-    },
-
-    async countReserveActivities() {
-      const all = await activities.list();
-      return all.filter((e) => e.reserve === true).length;
     },
 
     async lastSuccessfulBridgeDispatch(bridge_client_token_id, target_pattern) {

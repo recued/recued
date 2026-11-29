@@ -490,7 +490,7 @@ describe('D-145 PB2 — createSigningRecuedPlanStore wrapper', () => {
     expect(got?.signer_fingerprint).toBe(server_identity.public_key_fingerprint);
   });
 
-  it('list / size / delete / clearOlderThan / clearAll pass through', async () => {
+  it('list / size / delete / clearAll pass through', async () => {
     const server_identity = generateEd25519Keypair('server_identity_key');
     const wrapped = createSigningRecuedPlanStore(makeBaseStore(), {
       getServerIdentity: () => server_identity,
@@ -500,7 +500,7 @@ describe('D-145 PB2 — createSigningRecuedPlanStore wrapper', () => {
     expect(await wrapped.size()).toBe(2);
     expect((await wrapped.list()).length).toBe(2);
     expect(await wrapped.delete('a')).toBe(true);
-    expect(await wrapped.clearOlderThan(300)).toBe(1);
+    expect(await wrapped.size()).toBe(1);
     await wrapped.clearAll();
     expect(await wrapped.size()).toBe(0);
   });

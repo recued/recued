@@ -4,23 +4,29 @@ import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { readExactRecordLink } from './exact-record-link.js';
 import type { DataWorkEntityGetCaller } from './bootstrap-data-route.js';
 import type { PreparedRecordLink } from './record-link-insert.js';
+import { createRecordChatContinuation, type RecordChatStatusCaller } from '../chat/record-chat-continues.js';
 
 /** The chat receives an ordinary selected-record reference. Its body is read
- * through the governed work reader when the owner asks their question. */
+ * through the governed work reader when the owner asks their question.
+ * D-408 — `view` says whether the record's Chat has history (`status`), so its
+ * "Chat about this" reads "Continue in Chat". */
 export const createWorkRecordChat = (deps: {
   get?: DataWorkEntityGetCaller; href(): string;
   open?: (record: PreparedRecordLink) => void;
+  status?: RecordChatStatusCaller;
   beforeLeave(): boolean; changed(): void;
 }) => {
   type Operation = { entity: Extract<WorkEntity, { _kind: 'commitment' | 'booking' | 'project' }>; current(): boolean; busy: boolean; error?: string };
   let operation: Operation | undefined;
   const owns = (op: Operation) => operation === op && op.current();
   const available = (entity: Extract<WorkEntity, { _kind: 'commitment' | 'booking' | 'project' }>) => !!deps.get && !!deps.open && entity.deleted_at == null && entity.sync_state !== 'tombstoned';
+  const continuation = createRecordChatContinuation({ status: deps.status, changed: () => deps.changed() });
   return {
-    reset() { operation = undefined; },
+    reset() { operation = undefined; continuation.reset(); },
     view(entity: Extract<WorkEntity, { _kind: 'commitment' | 'booking' | 'project' }>) {
       const op = operation?.entity === entity && owns(operation) ? operation : undefined;
-      return { available: available(entity), busy: op?.busy, error: op?.error };
+      const shown = available(entity);
+      return { available: shown, busy: op?.busy, error: op?.error, continues: shown && continuation.continues({ kind: entity._kind, id: entity.id }) };
     },
     async ask(entity: Extract<WorkEntity, { _kind: 'commitment' | 'booking' | 'project' }>, current: () => boolean): Promise<void> {
       if (!available(entity) || !current() || operation?.entity === entity && owns(operation) && operation.busy || !deps.beforeLeave()) return;

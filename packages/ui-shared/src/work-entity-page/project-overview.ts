@@ -22,8 +22,10 @@ export interface ProjectWorkSection {
 export interface ProjectOverviewProps {
   project: Project;
   attention?: ProjectAttentionView;
+  attention_about_open?: boolean;
   communication?: ProjectCommunicationView;
   desktop_recipient_dialog?: boolean;
+  work_section?: 'task' | 'note';
   sections: Readonly<Record<ProjectWorkKind, ProjectWorkSection>>;
   editing: boolean;
   source_label: string;
@@ -66,15 +68,22 @@ const section = (kind: ProjectWorkKind, state: ProjectWorkSection, canCreate: bo
   const commitmentStatus = props.commitment_status ?? 'open';
   const taskCompletion = props.task_completion ?? 'all';
   const query = props.search_query ?? '';
+  const desktopTasks = props.desktop_workspace && kind === 'task';
+  const showTaskFilters = kind === 'task' && !state.unsupported;
+  const taskFilters = showTaskFilters ? `<div class="project-task-filters" role="group" aria-label="Tasks to show">
+    ${(['open', 'completed', 'all'] as const).map(value => `<button type="button" data-action="project-task-scope" data-project-status="${value}" data-project-focus="task-${value}" aria-pressed="${taskCompletion === value}"${props.task_busy || value !== 'all' && !state.task_filters ? ' disabled' : ''}>${value === 'completed' ? 'Completed' : value === 'open' ? 'Open' : 'All'}</button>`).join('')}
+  </div>` : '';
+  const taskDates = showTaskFilters
+    ? '<p class="project-work-hint">Task dates use your local time. A deadline without a time becomes overdue after that day ends.</p>' : '';
   return `<section class="project-work-section" aria-labelledby="project-${kind}-heading" aria-busy="${state.loading}" data-project-section="${kind}">
     <header class="project-work-head"><h3 id="project-${kind}-heading" tabindex="-1" data-project-focus="${kind}-heading">${kind === 'commitment' ? 'Blocking commitments' : label}</h3>
       ${state.total !== undefined ? `<span class="project-work-count">${state.total}</span>` : ''}
+      ${desktopTasks ? taskFilters : ''}
       <div class="project-work-actions">${canCreate && !state.unsupported ? `<button type="button" data-action="project-work-new" data-project-kind="${kind}" data-project-focus="new-${kind}"${props.task_busy ? ' disabled' : ''}>New ${kind}</button>` : ''}
         ${props[`can_link_${kind}`] && !state.unsupported ? `<button type="button" data-action="project-work-link-existing" data-project-kind="${kind}" data-project-focus="link-${kind}"${props.task_busy ? ' disabled' : ''}>Link existing</button>` : ''}</div></header>
-    ${kind === 'task' && !state.unsupported ? `<div class="project-task-filters" role="group" aria-label="Tasks to show">
-      ${(['open', 'completed', 'all'] as const).map(value => `<button type="button" data-action="project-task-scope" data-project-status="${value}" data-project-focus="task-${value}" aria-pressed="${taskCompletion === value}"${props.task_busy || value !== 'all' && !state.task_filters ? ' disabled' : ''}>${value === 'completed' ? 'Completed' : value === 'open' ? 'Open' : 'All'}</button>`).join('')}</div>
-      ${state.task_filters === false ? '<p class="project-work-hint">Update your Recued server to filter project tasks.</p>' : ''}
-      <p class="project-work-hint">Task dates use your local time. A deadline without a time becomes overdue after that day ends.</p>` : ''}
+    ${desktopTasks ? '' : taskFilters}
+    ${showTaskFilters && state.task_filters === false ? '<p class="project-work-hint">Update your Recued server to filter project tasks.</p>' : ''}
+    ${desktopTasks ? '' : taskDates}
     ${kind === 'task' && props.task_feedback ? `<div class="project-task-feedback" data-state="${props.task_feedback.state}">
       <p role="status" tabindex="-1" data-project-focus="task-status"><strong>${e(props.task_feedback.title)}</strong> · ${e(props.task_feedback.message)}</p>
       ${props.task_feedback.state === 'failed' || props.task_feedback.state === 'unconfirmed' ? `<button type="button" data-action="project-task-${props.task_feedback.state === 'failed' ? 'retry' : 'check'}" data-project-focus="task-check">${props.task_feedback.state === 'failed' ? 'Retry task change' : 'Check task status'}</button>` : ''}</div>` : ''}
@@ -101,6 +110,7 @@ const section = (kind: ProjectWorkKind, state: ProjectWorkSection, canCreate: bo
       ${props.task_controls.get(item.id)!.reason ? `<span class="project-work-hint">${e(props.task_controls.get(item.id)!.reason!)}</span>` : ''}</div>` : ''}</li>`).join('')}</ul>
     ${state.error || state.more ? `<button type="button" data-action="${state.error ? 'project-work-retry' : 'project-work-more'}" data-project-kind="${kind}"
       data-project-focus="more-${kind}"${props.task_busy ? ' disabled' : ''}${state.loading ? ' aria-disabled="true" aria-busy="true"' : ''}>${state.loading ? 'Loading…' : state.error ? `Try ${label.toLowerCase()} again` : `More ${label.toLowerCase()}`}</button>` : ''}
+    ${desktopTasks ? taskDates : ''}
   </section>`;
 };
 export const renderProjectOverview = (props: ProjectOverviewProps): string => {
@@ -117,16 +127,27 @@ export const renderProjectOverview = (props: ProjectOverviewProps): string => {
     ${open !== undefined && sections.task.total !== undefined ? `<span>${props.search_query ? 'Matching tasks: ' : ''}${open} open · ${(sections.task.total_tasks ?? sections.task.total) - open} completed tasks</span>` : ''}</div>`;
   const countsNotice = sections.task.error && sections.task.total !== undefined ? '<p class="project-work-hint">Task counts are from the last successful read.</p>' : '';
   const communication = renderProjectCommunication(props.communication, props.task_busy, props.desktop_recipient_dialog);
-  const attention = renderProjectAttention(props.attention, props.task_busy, props.desktop_workspace);
+  const attention = renderProjectAttention(props.attention, props.task_busy, props.desktop_workspace, props.attention_about_open);
+  const workSection = props.work_section ?? 'task';
+  const workSwitcher = props.desktop_workspace ? `<div class="project-work-switcher" role="group" aria-label="Project work">
+    ${(['task', 'note'] as const).map(kind => {
+      const label = kind === 'task' ? 'Tasks' : 'Notes';
+      const state = sections[kind];
+      const matches = props.search_query && !state.loading && !state.error && !state.unsupported ? state.total : undefined;
+      return `<button type="button" data-action="project-work-switch" data-project-kind="${kind}" data-project-focus="work-${kind}"
+        aria-pressed="${workSection === kind}"${props.task_busy ? ' disabled' : ''}${matches === undefined ? '' : ` aria-label="${label}, ${matches} ${matches === 1 ? 'match' : 'matches'}"`}>${label}${matches === undefined ? '' : ` <span class="project-work-count">${matches}</span>`}</button>`;
+    }).join('')}
+  </div>` : '';
   const search = `<form class="project-work-search" role="search" aria-label="Search this project" data-project-search-form>
       <label>Search this project <input type="search" data-project-search-input data-project-focus="search" maxlength="200" value="${e(props.search_draft ?? props.search_query ?? '')}" placeholder="Task titles, note text or commitments" aria-describedby="project-search-status"${props.task_busy ? ' disabled' : ''}></label>
-      <div class="project-work-actions"><button type="submit" data-project-focus="search-submit"${props.task_busy ? ' disabled' : ''}>Search project</button>
-        ${props.search_query || props.search_draft ? `<button type="button" data-action="project-work-search-clear" data-project-focus="search-clear"${props.task_busy ? ' disabled' : ''}>Clear search</button>` : ''}</div>
-      <p class="project-work-hint" id="project-search-status" role="status">${props.search_query ? `Results for “${e(props.search_query)}” in this project’s saved tasks, notes and commitments.` : 'Search all linked tasks, notes and commitments saved on this server.'}</p>
+      <div class="project-work-actions"><button type="submit" data-project-focus="search-submit"${props.desktop_workspace ? ' aria-label="Search project"' : ''}${props.task_busy ? ' disabled' : ''}>${props.desktop_workspace ? 'Search' : 'Search project'}</button>
+        ${props.search_query || props.search_draft ? `<button type="button" data-action="project-work-search-clear" data-project-focus="search-clear"${props.desktop_workspace ? ' aria-label="Clear search"' : ''}${props.task_busy ? ' disabled' : ''}>${props.desktop_workspace ? 'Clear' : 'Clear search'}</button>` : ''}
+        ${workSwitcher}</div>
+      <p class="project-work-hint" id="project-search-status"${props.desktop_workspace && !props.search_query ? ' hidden' : ' role="status"'}>${props.search_query ? `Results for “${e(props.search_query)}” in this project’s saved tasks, notes and commitments.` : 'Search all linked tasks, notes and commitments saved on this server.'}</p>
       ${props.search_error ? `<p role="alert">${e(props.search_error)}</p>` : ''}
     </form>`;
-  const tasks = section('task', sections.task, props.can_create_task, props);
-  const notes = section('note', sections.note, props.can_create_note, props);
+  const tasks = !props.desktop_workspace || workSection === 'task' ? section('task', sections.task, props.can_create_task, props) : '';
+  const notes = !props.desktop_workspace || workSection === 'note' ? section('note', sections.note, props.can_create_note, props) : '';
   const commitments = section('commitment', sections.commitment, props.can_create_commitment === true, props);
   return `<article class="project-overview${props.desktop_workspace ? ' project-overview--desktop' : ''}" data-kind="project" data-project-id="${e(project.id)}" data-project-overview="${e(project.id)}">
     ${props.desktop_workspace ? `
@@ -139,10 +160,9 @@ export const renderProjectOverview = (props: ProjectOverviewProps): string => {
         ${edit || copy || communication ? `<div class="project-overview-actions">${edit}${copy}${communication}</div>` : ''}
       </header>
       <div class="project-workspace-columns">
-        <div class="project-workspace-main">${search}${tasks}</div>
+        <div class="project-workspace-main">${search}${tasks}${notes}</div>
         <aside class="project-workspace-status" aria-label="Project status">${attention}${commitments}</aside>
-      </div>
-      ${notes}` : `
+      </div>` : `
       <header class="project-overview-header">${back}${edit}${copy}</header>
       <div class="project-overview-summary">${status}${title}${description}${facts}${countsNotice}
         <p class="project-work-hint">Linked tasks, notes and blocking commitments saved on this server. Only explicit project links are included.</p>
@@ -179,7 +199,7 @@ ${PROJECT_ATTENTION_STYLES}
 .project-work-section[data-project-section="commitment"] .project-work-item { height:100%; }
 .project-work-actions { display:flex; flex-wrap:wrap; gap:.5rem; margin-left:auto; }
 .project-commitment-filters,.project-task-filters { display:flex; flex-wrap:wrap; gap:.5rem; }
-:is(.project-commitment-filters,.project-task-filters) [aria-pressed="true"] { border-color:var(--accent); background:var(--surface-sunk); font-weight:600; }
+:is(.project-commitment-filters,.project-task-filters,.project-work-switcher) [aria-pressed="true"] { border-color:var(--accent); background:var(--surface-sunk); font-weight:600; }
 .project-work-commitment-status { font-size:.8125rem; font-weight:600; }
 .project-work-commitment-status.is-overdue { color:var(--danger); }
 .project-link-context { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem 1rem; margin:0 0 1rem; padding:.75rem 1rem; border:1px solid var(--border); border-radius:.5rem; }
@@ -272,11 +292,15 @@ ${PROJECT_ATTENTION_STYLES}
   gap:var(--wc-space-lg,24px);
 }
 .project-workspace-main, .project-workspace-status { display:grid; align-content:start; gap:var(--wc-space-md,16px); min-width:0; }
+.project-workspace-main { gap:var(--wc-space-sm,8px); }
 .project-workspace-main > .project-work-search {
   grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:.375rem .5rem; padding:0; border:0;
 }
 .project-workspace-main .project-work-search label { min-width:0; }
 .project-workspace-main .project-work-search input { min-height:var(--wc-control-h,40px); }
+.project-work-switcher { display:flex; gap:.25rem; }
+.project-work-switcher button { white-space:nowrap; }
+.project-work-switcher .project-work-count { margin-inline-start:.25rem; }
 .project-workspace-main .project-work-search p { grid-column:1 / -1; margin:0; }
 .project-workspace-main .project-task-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; }
 .project-workspace-main .project-task-control { padding:0 .75rem 0 .25rem; }
@@ -287,8 +311,18 @@ ${PROJECT_ATTENTION_STYLES}
 }
 .project-workspace-status .project-work-actions { margin-inline-start:0; }
 .project-workspace-status .project-attention .project-work-head > .project-work-actions {
-  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr)); width:100%;
+  gap:.25rem; margin-inline-start:auto;
 }
-.project-workspace-status .project-attention .project-work-head > .project-work-actions button { padding-inline:8px; font-size:13px; }
-.project-workspace-status .project-attention-counts { display:grid; grid-template-columns:minmax(0,1fr); gap:.375rem; }
+.project-workspace-status .project-attention .project-work-head > .project-work-actions button { padding-inline:.5rem; font-size:.8125rem; }
+.project-workspace-status .project-attention-counts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.375rem; }
+.project-workspace-status .project-attention-counts > button {
+  display:grid; align-content:start; justify-items:center; min-width:0;
+  gap:.125rem; padding:.375rem .25rem; font-size:.8125rem; line-height:1.25; text-align:center; overflow-wrap:anywhere;
+}
+.project-workspace-status .project-attention-counts strong { font-size:1.125rem; font-variant-numeric:tabular-nums; line-height:1.15; }
+.project-workspace-status [data-project-attention-about] > summary { color:var(--fg); cursor:pointer; padding-block:.25rem; }
+.project-workspace-status [data-project-attention-about] > p { margin-block-start:.25rem; }
+.project-workspace-status [data-project-attention-coverage] { overflow-wrap:anywhere; }
+.project-workspace-status [data-project-attention-coverage] > ul { margin:0; padding-inline-start:1.25rem; }
+.project-workspace-status [data-project-attention-coverage] > p { margin:.25rem 0 0; }
 `;

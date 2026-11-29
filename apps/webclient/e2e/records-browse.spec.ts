@@ -148,6 +148,7 @@ test('Desktop Saved views switches by keyboard and restores the previous filtere
 });
 
 test('Records updates old bookmarks, reviews competing filters and saves copies', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
   await bootSaved(page);
   await expect(rows(page).first()).toContainText('Open 0');
   expect((await requests(page)).at(-1)).not.toHaveProperty('filters');
@@ -167,11 +168,17 @@ test('Records updates old bookmarks, reviews competing filters and saves copies'
     sessionStorage.setItem(key, JSON.stringify(views));
   }, KEY);
   await toolbar(page).getByRole('button', { name: 'Update view', exact: true }).click();
-  await expect(toolbar(page)).toContainText('Closed <other>');
-  await expect(toolbar(page)).toContainText('Sort: amount ascending');
-  await expect(toolbar(page)).toContainText('Sort: amount descending');
+  const review = toolbar(page).getByRole('button', { name: 'Review changes', exact: true });
+  await expect(review).toBeEnabled();
   await expect(page.getByLabel('Filter 1 value', { exact: true })).toHaveValue('Open');
-  await toolbar(page).getByRole('button', { name: 'Replace saved settings', exact: true }).click();
+  await review.click();
+  const dialog = page.getByRole('dialog', { name: 'Review saved view changes', exact: true });
+  const current = dialog.getByRole('region', { name: 'Currently saved', exact: true });
+  const changes = dialog.getByRole('region', { name: 'Your changes', exact: true });
+  await expect(current).toContainText('Closed <other>');
+  await expect(current).toContainText('Sort: amount ascending');
+  await expect(changes).toContainText('Sort: amount descending');
+  await dialog.getByRole('button', { name: 'Replace saved settings', exact: true }).click();
   await expect(toolbar(page).locator('[data-view-notice]')).toContainText('Updated');
   await expect(page).toHaveURL(new RegExp(`#views/${ID}$`));
   expect((await stored(page))[0]).toMatchObject({ revision: 4, definition: { filters: { title: { value: 'Open' } }, sort: '-amount' } });

@@ -136,9 +136,10 @@ describe('primitive grandfather watermark', () => {
    *  before this boot's owner reconcile writes them. Reordered, a server's first gate
    *  boot would read its own reconcile, skip the grandfather, and strip the always-on
    *  tools from every door that predates the gate — the failure D-228 slice 5 exists
-   *  to prevent. Both boot surfaces. */
-  it('both boots run the grandfather BEFORE the owner reconcile', () => {
-    for (const file of ['../serve/compose-app-context.ts', '../cli-context/mcp.ts']) {
+   *  to prevent. The serve boot: the standalone `recued --mcp` boot was the other
+   *  until D-411 slice 5 deleted it. */
+  it('the boot runs the grandfather BEFORE the owner reconcile', () => {
+    for (const file of ['../serve/compose-app-context.ts']) {
       const src = readFileSync(new URL(file, import.meta.url), 'utf8');
       const grandfather = src.indexOf('grandfatherPrimitiveGrants(');
       const owner = src.indexOf('reconcileOwnerGrants(');

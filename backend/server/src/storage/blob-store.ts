@@ -25,8 +25,8 @@
  */
 
 import { createHash, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { existsSync, mkdirSync, unlinkSync, createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, open, readFile, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { existsSync, mkdirSync, statSync, unlinkSync, createReadStream, createWriteStream } from 'node:fs';
 import type { Readable } from 'node:stream';
 import { join, dirname } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -98,7 +98,7 @@ export interface BlobStore {
    *  the concrete factories always implement it; a consumer that only has `sizeOf`
    *  falls back to it (correct for keyless, where the two coincide). */
   plaintextSizeOf?(hash: string): Promise<number | null>;
-  sweepOrphans(keepSet: Set<string>): Promise<number>;
+  sweepOrphans(keepSet: Set<string>, opts?: SweepOrphansOptions): Promise<number>;
   /** Recheck live references at deletion, under the caller's storage lock.
    * remove is synchronous so a new lease cannot race between the check and unlink. */
   addOrphanDeleteGuard?(guard: (hash: string, remove: () => boolean) => boolean): void;
@@ -110,6 +110,23 @@ export interface BlobStore {
    *  OPTIONAL like the capabilities above — the production encrypted factory
    *  always sets it; an in-memory fake that omits it reads as keyless. */
   readonly encrypted?: boolean;
+}
+
+/** D-403, 2026-11-28 — what a sweep leaves alone besides its keep-set.
+ *
+ *  ⛔ A WRITER STORES THE BYTES FIRST AND ITS ROW AFTER, and between the two nothing holds them: a
+ *  keep-set read then, and every orphan guard's live re-check, miss the hash. For most writers the gap is
+ *  microtasks (the row is written in the continuation of `put`), but a Reception drop stores the file, then
+ *  removes its temp, reads the rest of the visitor's upload and seals their details before its row lands,
+ *  so a space-pressure sweep in those seconds deleted the visitor's file and the row pointed at nothing.
+ *  The inventory of every writer into a swept root (2026-11-28) found no table the keep-set readers miss;
+ *  this is the one way bytes the cleanup cannot see were still taken. */
+export interface SweepOrphansOptions {
+  /** Keep any blob written less than this long ago, ms: by its file's modification time, which a write
+   *  that finds the blob already stored refreshes. Default 0: the keep-set alone decides. */
+  graceMs?: number;
+  /** The clock the grace is read against. Default `Date.now`. */
+  now?: () => number;
 }
 
 export interface BlobStoreOptions {
@@ -173,6 +190,20 @@ const AEAD_TAG_LEN = 16;
 const STALE_TEMP_PREFIX = '.tmp-';
 const STALE_TEMP_MS = 60 * 60 * 1000; // 1h
 
+/** A write that finds its blob already stored marks it just written (its modification time), so a
+ *  sweep's grace (`SweepOrphansOptions`) covers it as it covers a new blob until the writer's row lands.
+ *  False only when the blob is gone (a sweep took it in between): the writer then stores it again. Any
+ *  other failure keeps the stored blob as it was, without the fresh time. */
+const markWritten = async (path: string): Promise<boolean> => {
+  try {
+    const at = new Date();
+    await utimes(path, at, at);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+};
+
 /** CAS objects are owner-only, and so are the directories holding them.
  *
  *  A production root is keyed, so an object is ciphertext and the mode guards
@@ -225,8 +256,9 @@ export const createBlobStore = (root: string, options: BlobStoreOptions = {}): B
     async put(data) {
       const hash = sha256Hex(data);
       const path = pathFor(root, hash);
-      // Dedup: if the file already exists, don't rewrite — hash is authoritative.
-      if (existsSync(path)) return hash;
+      // Dedup: if the file already exists, don't rewrite — hash is authoritative. It is marked written
+      // now, so a sweep's grace keeps it until this writer's row lands.
+      if (existsSync(path) && await markWritten(path)) return hash;
 
       const dir = dirname(path);
       await mkdir(dir, { recursive: true, mode: OBJECT_DIR_MODE });
@@ -273,8 +305,9 @@ export const createBlobStore = (root: string, options: BlobStoreOptions = {}): B
       const hash = await sha256File(srcPath);
       const path = pathFor(root, hash);
       // `replace` (restore) FORCES a re-publish even when the blob exists, to
-      // overwrite a possibly-torn object; default dedup-skips a present blob.
-      if (!opts.replace && existsSync(path)) return hash;
+      // overwrite a possibly-torn object; default dedup-skips a present blob,
+      // marked written now as `put` marks one.
+      if (!opts.replace && existsSync(path) && await markWritten(path)) return hash;
 
       const dir = dirname(path);
       await mkdir(dir, { recursive: true, mode: OBJECT_DIR_MODE });
@@ -477,10 +510,18 @@ export const createBlobStore = (root: string, options: BlobStoreOptions = {}): B
       return size - IV_LEN - AEAD_TAG_LEN;
     },
 
-    async sweepOrphans(keepSet) {
+    async sweepOrphans(keepSet, opts = {}) {
       const { readdir } = await import('node:fs/promises');
       const objectsDir = join(root, 'objects');
       if (!existsSync(objectsDir)) return 0;
+      const graceMs = opts.graceMs ?? 0;
+      const clock = opts.now ?? Date.now;
+      /** Written within the grace, read synchronously just before the delete. A blob that cannot be
+       *  read is kept: a sweep that is unsure deletes nothing. */
+      const recent = (path: string): boolean => {
+        if (graceMs <= 0) return false;
+        try { return clock() - statSync(path).mtimeMs < graceMs; } catch { return true; }
+      };
 
       let deleted = 0;
       const prefixes = await readdir(objectsDir);
@@ -530,6 +571,7 @@ export const createBlobStore = (root: string, options: BlobStoreOptions = {}): B
           const rest = file.slice(0, -'.bin'.length);
           const hash = prefix + rest;
           if (keepSet.has(hash)) continue;
+          if (recent(join(prefixDir, file))) continue;
           if (orphanGuards.length) {
             const remove = (index: number): boolean => {
               const guard = orphanGuards[index];

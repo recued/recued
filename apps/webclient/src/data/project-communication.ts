@@ -8,6 +8,7 @@ import { humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { readContactReference } from './contact-reference-picker.js';
 import { requireFollowUpContact } from './contact-follow-up.js';
 import { createWorkRecordChat } from './commitment-chat.js';
+import type { RecordChatStatusCaller } from '../chat/record-chat-continues.js';
 import { projectAttentionIdentity, projectStatusUpdate } from './project-attention.js';
 
 export const projectStatusEmailBrief = (summary: WorkEntityProjectAttentionRpcResponse, contact: ContactRecord): string => {
@@ -27,6 +28,8 @@ export const createProjectCommunication = (deps: {
   openMail: ReturnType<typeof createMailMessageSurface>['openCreate'];
   desktopRecipientDialog?(): boolean;
   openChat?: (record: PreparedRecordLink) => void;
+  /** D-408 — whether the project's Chat has history: "Chat about project" then reads "Continue in Chat". */
+  chatStatus?: RecordChatStatusCaller;
   href(): string; changed(): void; focus(key: string): void; focused(key: string): boolean;
 }) => {
   type Choice = { key: string; contact?: ContactRecord; email?: string; label: string; reason?: string; merged?: boolean };
@@ -37,7 +40,7 @@ export const createProjectCommunication = (deps: {
   let chatProject = deps.project();
   const current = () => !disposed && deps.active() && projectAttentionIdentity(deps.project()) === owner;
   const paint = () => { if (current()) deps.changed(); };
-  const chat = createWorkRecordChat({ get: deps.get, href: deps.href, open: deps.openChat, beforeLeave: deps.beforeLeave, changed: paint });
+  const chat = createWorkRecordChat({ get: deps.get, href: deps.href, open: deps.openChat, status: deps.chatStatus, beforeLeave: deps.beforeLeave, changed: paint });
   const busy = () => phase === 'loading' || phase === 'opening' || chat.view(chatProject).busy === true;
   const allowed = () => current() && !busy() && !deps.blocked();
   const requireProject = (project: Project) => {

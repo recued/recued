@@ -41,7 +41,13 @@ export const initializePreapprovalLifecycle = (db: Database.Database): void => {
   CREATE TABLE IF NOT EXISTS preapproval_trigger_candidates (
     future_ref TEXT PRIMARY KEY, trigger_id TEXT NOT NULL, event_key TEXT NOT NULL,
     ingress_sequence INTEGER NOT NULL, payload_hash TEXT NOT NULL, event_ciphertext TEXT NOT NULL
-  )`);
+  );
+  -- D-403, 2026-11-28 — the ledgers' cleanup reads by age (preapproval-occurrence-retention.ts): a
+  -- schedule's fires and a trigger's events no approval holds, and the events triggers saw.
+  CREATE INDEX IF NOT EXISTS preapproval_occurrences_unbound_age
+    ON preapproval_occurrences(target_kind, consumed_at) WHERE future_ref IS NULL;
+  CREATE INDEX IF NOT EXISTS preapproval_trigger_ingress_received
+    ON preapproval_trigger_ingress(received_at)`);
 };
 
 export const registerPreapprovalInvalidator = (db: Database.Database, invalidate: Invalidate): void => {

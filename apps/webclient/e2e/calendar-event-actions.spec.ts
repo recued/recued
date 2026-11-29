@@ -3,7 +3,7 @@ import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { openChatHistory } from './helpers/chat-history.js';
 import { installCalendarEventFixture, type CalendarEventFixtureMode } from './helpers/calendar-event-fixture.js';
 import { installCalendarRecoveryFixture } from './helpers/calendar-recovery-fixture.js';
-import { serializeSourceRecordAddress } from '../src/shell/route.js';
+import { serializeChatSessionAddress, serializeSourceRecordAddress } from '../src/shell/route.js';
 
 installFullAppHooks();
 test.use({ timezoneId: 'Asia/Tokyo' });
@@ -374,4 +374,45 @@ test.describe('duplicate calendar event', () => {
     expect(created[0]).toEqual(expect.objectContaining({ start_at: Date.parse('2026-11-01T08:30:00Z'), end_at: Date.parse('2026-11-01T09:30:15.123Z') }));
     expect(await page.evaluate(() => window.__calendarEvent.writes)).toEqual([]);
   });
+});
+
+// D-408 slice 3 — the harness answers record Chats as an older server; this test answers them as a current one,
+// whose Chat for this event already has a conversation.
+test('an event whose Chat has history says "Continue in Chat" and opens that Chat without the question', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-10-28T12:00:00Z'));
+  await installCalendarEventFixture(page, 'connected');
+  await page.goto(`${HARNESS_URL}?journey=verification&recipes=installed&connection=source-answer`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  await page.evaluate(() => {
+    const host = window as unknown as Record<string, unknown>;
+    const base = host.__connectionsFixture as (method: string, args: unknown) => Promise<unknown>;
+    const asked: unknown[] = [], opened: unknown[] = [];
+    const session = { id: 'event-chat', title: 'Customer planning', created_at: 1, last_active_at: 2, archived: false,
+      picker_state: { current: 'self' }, model_routing: { current: 'byok', provider: 'openai', model_id: 'fixture' } };
+    host.__recordChats = { asked, opened };
+    host.__connectionsFixture = async (method: string, raw: unknown) => {
+      const args = raw as Record<string, unknown> | undefined;
+      if (method === 'record_chat.status') { asked.push(structuredClone(args)); return { result: { state: 'linked', chat_session_id: 'event-chat', has_messages: true } }; }
+      if (method === 'record_chat.open') { opened.push(structuredClone(args)); return { result: { chat_session_id: 'event-chat', has_messages: true } }; }
+      if (method === 'chat.session.create' && args?.creation_id === 'event-chat') return { result: { session_id: 'event-chat' } };
+      if (method === 'chat.session.get' && args?.session_id === 'event-chat') return { result: { ...session, plans: [], messages: [{
+        id: 'user-0', session_id: 'event-chat', role: 'user', content: 'Which questions should I ask?', ts: 3, target_server: 'self',
+        picker_at_send: { display_name: 'Self' }, model_used: { provider: 'openai', model_id: 'fixture' } }] } };
+      return base(method, raw);
+    };
+    window.__app.setHash('#data/calendar');
+  });
+  await page.locator('[data-collection-record]').first().click();
+  await expect(detail(page).getByRole('heading', { name: 'Customer planning', exact: true })).toBeVisible();
+  const chat = detail(page).getByRole('button', { name: 'Continue in Chat', exact: true });
+  await expect(chat).toBeVisible();
+  const record = { kind: 'calendar_event', slug: 'work', record_id: 'cal:work:event-1', incarnation: 'local-calendar-1' };
+  const recordChats = () => page.evaluate(() => (window as unknown as { __recordChats: { asked: unknown[]; opened: unknown[] } }).__recordChats);
+  expect((await recordChats()).asked).toEqual([{ record }]);
+  await chat.click();
+  await expect.poll(async () => (await recordChats()).opened).toEqual([{ record }]);
+  await expect.poll(() => page.evaluate(() => location.hash)).toBe(serializeChatSessionAddress({ sessionId: 'event-chat' }));
+  await expect(page.getByText('Which questions should I ask?', { exact: true })).toBeVisible();
+  await expect(input(page)).toHaveValue('');
+  expect(await page.evaluate(() => window.__calendarEvent.chatSends)).toEqual([]);
 });

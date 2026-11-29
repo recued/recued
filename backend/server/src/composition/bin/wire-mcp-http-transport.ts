@@ -26,6 +26,7 @@
  *  `RECUED_MCP_HTTP_TOKEN` values, and off-shape probes return 401 at
  *  the port handler. */
 
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   isMcpInboundTokenToolAuthorized,
   isMcpInboundTokenActive,
@@ -46,6 +47,12 @@ import type {
   McpSubscriptionsPort,
 } from '../../ports/mcp/handler.js';
 import { createMcpSubscriptions } from '../../mcp-subscriptions.js';
+import { createMcpDoorNotices, readMcpDoorNoticeCursor, type McpDoorNoticePrincipal } from '../../mcp-door-notices.js';
+import {
+  createLiveMcpTokenToolAuthorizer,
+  type McpRecipeCallbackPointer,
+} from '../../mcp-recipe-callback.js';
+import { MCP_TOOLS_LIST_CHANGED_METHOD, readMcpRequestProtocolVersion } from '@recued/ingredients/mcp-protocol.js';
 import type { FormDefinitionReader } from '../../form-contract-gate.js';
 import { createMcpHttpDispatch, type McpDeps } from '../../mcp-server.js';
 import type { LoadCollectionRecord } from '../../mcp/timeline.js';
@@ -82,7 +89,9 @@ export interface ComposeMcpHttpTransportDeps {
   readonly clientTokens: Pick<ClientTokenStore, 'verify' | 'touch'> | undefined;
   /** D-171 external-door token store. Absent ⇒ door bearers are
    *  rejected (canonical CLI bearers only — pre-D-171 behavior). */
-  readonly inboundTokenStore: Pick<ChatInboundTokenStore, 'verifyBearer'> | undefined;
+  readonly inboundTokenStore:
+    | (Pick<ChatInboundTokenStore, 'verifyBearer'> & Partial<Pick<ChatInboundTokenStore, 'getTokenById'>>)
+    | undefined;
   /** D-196 seller-customer admission. Present on production DB-backed boots;
    *  absent on legacy / dbless harnesses, where ordinary inbound-token semantics
    *  remain unchanged while an authoritatively classified customer instance
@@ -124,19 +133,42 @@ export interface ComposeMcpHttpTransportDeps {
  *  banner exactly once. Caller invokes it after the rest of the boot
  *  sequence so the line appears alongside the other "listening on" /
  *  "scheduler started" lines. */
+export interface McpDoorDeps {
+  readonly verifier: McpBearerVerifier;
+  readonly dispatch: McpDispatch;
+  readonly resolveConcurrencyLimit: McpConcurrencyLimitResolver;
+  /** MCP 2026-07-28 `subscriptions/listen`. Built over the SAME `dispatch`
+   *  below, so a catalog fingerprint travels the identical authority path a
+   *  client's own `tools/list` does — bearer resolution, bound-contract
+   *  liveness, seller admission and the per-token grants checklist included. */
+  readonly subscriptions: McpSubscriptionsPort;
+}
+
+/** D-411 slice 2 — the local MCP door's deps: the same door as `mcpHttpDeps`,
+ *  whose resolver ALSO takes a saved key's principal (`SAVED_KEY_PRINCIPAL_PREFIX`). */
+export interface LocalMcpDoorDeps extends McpDoorDeps {
+  /** The principal the local door passes for a key it found saved for an app. */
+  readonly principalForSavedKey: (token_id: string) => string;
+  /** True for anything shaped as a principal, so the local door can refuse one
+   *  a client sent itself. */
+  readonly isSavedKeyPrincipal: (bearer: string) => boolean;
+}
+
 export interface McpHttpTransportBundle {
-  readonly mcpHttpDeps: {
-    readonly verifier: McpBearerVerifier;
-    readonly dispatch: McpDispatch;
-    readonly resolveConcurrencyLimit: McpConcurrencyLimitResolver;
-    /** MCP 2026-07-28 `subscriptions/listen`. Built over the SAME `dispatch`
-     *  below, so a catalog fingerprint travels the identical authority path a
-     *  client's own `tools/list` does — bearer resolution, bound-contract
-     *  liveness, seller admission and the per-token grants checklist included. */
-    readonly subscriptions: McpSubscriptionsPort;
-  };
+  readonly mcpHttpDeps: McpDoorDeps;
+  /** D-411 slice 2 — for the local door only (`local-mcp-door.ts`). */
+  readonly localMcpDeps: LocalMcpDoorDeps;
   readonly logBootBanner: () => void;
 }
+
+/** ⛔ D-411 slice 2 — how the local MCP door names a key the owner SAVED for an
+ *  app (D-334). Only a saved key's id is stored, so there is no bearer to
+ *  present: the local door checks which key is saved for the app and passes
+ *  `<prefix><this process's nonce>:<token_id>`, which only `localMcpDeps`
+ *  resolves, by id, and only with the nonce `composeMcpHttpTransport` drew at
+ *  boot. The network door's resolver never reads this form, and the local door
+ *  refuses one a client sends. */
+export const SAVED_KEY_PRINCIPAL_PREFIX = 'recued-saved-key:';
 
 /** Extract the JSON-RPC `id` from a request envelope for a server-defined error
  *  response — the envelope's `id` when it is a request-shaped object carrying a
@@ -264,6 +296,31 @@ export const composeMcpHttpTransport = (
   const verifier: McpBearerVerifier = async (tok: string): Promise<boolean> =>
     (await resolveBearer(tok)) !== null;
 
+  // ── D-411 slice 2: a saved key's principal, for the local door alone ──────
+  const savedKeyNonce = randomBytes(18).toString('base64url');
+  const isSavedKeyPrincipal = (bearer: string): boolean =>
+    typeof bearer === 'string' && bearer.startsWith(SAVED_KEY_PRINCIPAL_PREFIX);
+  /** The saved key a principal names, when the nonce is this process's and the
+   *  key exists and is not revoked (what `verifyBearer` checks, less the
+   *  possession proof the local door's saved-key check stands in for). */
+  const resolveSavedKey = (
+    bearer: string,
+  ): { kind: 'inbound'; mcp_token_id: string; record: McpInboundTokenRecord } | null => {
+    const store = deps.inboundTokenStore;
+    if (!isSavedKeyPrincipal(bearer) || store?.getTokenById === undefined) return null;
+    const rest = bearer.slice(SAVED_KEY_PRINCIPAL_PREFIX.length);
+    const colon = rest.indexOf(':');
+    if (colon <= 0) return null;
+    const presented = Buffer.from(rest.slice(0, colon), 'utf8');
+    const expected = Buffer.from(savedKeyNonce, 'utf8');
+    if (presented.length !== expected.length || !timingSafeEqual(presented, expected)) return null;
+    const record = store.getTokenById(rest.slice(colon + 1));
+    if (record === null || record.revoked_at !== null) return null;
+    return { kind: 'inbound', mcp_token_id: record.token_id, record };
+  };
+  const resolveLocal = async (bearer: string): Promise<ResolvedBearer | null> =>
+    isSavedKeyPrincipal(bearer) ? resolveSavedKey(bearer) : resolveBearer(bearer);
+
   /** Carry the D-137 per-token 3 / 5 / 10 concurrency tier to HTTP
    *  admission. Canonical owner CLI tokens have no authored tier and retain
    *  the handler's fixed ceiling. The handler invokes this only after bearer
@@ -280,6 +337,11 @@ export const composeMcpHttpTransport = (
     })?.concurrency_tier;
   };
 
+  const resolveLocalConcurrencyLimit: McpConcurrencyLimitResolver = (bearer) =>
+    isSavedKeyPrincipal(bearer)
+      ? resolveSavedKey(bearer)?.record.concurrency_tier
+      : resolveConcurrencyLimit(bearer);
+
   // Vault-lock gate predicate. Absent (dbless / harness — no vault) ⇒ open.
   const isVaultUnlocked = deps.isVaultUnlocked ?? (() => true);
 
@@ -287,7 +349,75 @@ export const composeMcpHttpTransport = (
   // `mcp_token_id` AND so we install a per-tool grant gate for
   // store-backed tokens. See Codex P1/P2 fold rationale in the file
   // header.
-  const dispatch: McpDispatch = async (envelope, token, sendProgress) => {
+  /** D-411 slice 3 — the live check a recipe callback for this key must pass, the
+   *  copy's: the pointer is this key's under its contract, and the key may still
+   *  call the pointer's query tool on a live contract open to the mcp door. */
+  const callbackAuthorizerFor = (
+    record: McpInboundTokenRecord,
+  ): ((pointer: McpRecipeCallbackPointer) => boolean) | undefined => {
+    const store = deps.inboundTokenStore;
+    const contractId = record.contract_id;
+    if (store?.getTokenById === undefined || contractId === undefined || contractId === null) return undefined;
+    const getTokenById = store.getTokenById.bind(store);
+    const authorizeTool = createLiveMcpTokenToolAuthorizer({
+      inboundTokenStore: { getTokenById },
+      token_id: record.token_id,
+      initial_contract_id: contractId,
+      isContractLive: (id) => deps.executeDeps.contractOverlay?.isContractLive(id) === true,
+      permitsMcpDoor: (id) => deps.executeDeps.contractOverlay?.permitsDoorType?.(id, 'mcp') ?? true,
+    });
+    return (pointer) => pointer.target_token_id === record.token_id
+      && pointer.target_contract_id === contractId
+      && authorizeTool(pointer.query_tool);
+  };
+
+  /** D-411 slice 3 — who a bearer is for the door's notices, by this door's
+   *  resolver: an owner CLI key, or an active door key (with its callback check). */
+  const noticePrincipalOf = (
+    resolve: (bearer: string) => Promise<ResolvedBearer | null>,
+  ) => async (token: string): Promise<McpDoorNoticePrincipal | null> => {
+    const resolved = await resolve(token);
+    if (resolved === null) return null;
+    if (resolved.kind === 'cli') return { principal_id: resolved.mcp_token_id };
+    if (!isMcpInboundTokenActive(resolved.record, Date.now())) return null;
+    const authorizeCallback = callbackAuthorizerFor(resolved.record);
+    return { principal_id: resolved.mcp_token_id, ...(authorizeCallback ? { authorizeCallback } : {}) };
+  };
+
+  /** One door's push port: the catalog's tool-list notices (both eras), and on a
+   *  2025-era stream also Recued's two notices (`mcp-door-notices.ts`). */
+  const doorSubscriptions = (
+    dispatchFn: McpDispatch,
+    resolve: (bearer: string) => Promise<ResolvedBearer | null>,
+  ): McpSubscriptionsPort => {
+    const catalog = createMcpSubscriptions({ dispatch: dispatchFn });
+    const notices = createMcpDoorNotices({
+      ...(deps.executeDeps.mcpActionStore ? { actionStore: deps.executeDeps.mcpActionStore } : {}),
+      ...(deps.executeDeps.sharedStore ? { callbackStore: deps.executeDeps.sharedStore } : {}),
+      principalOf: noticePrincipalOf(resolve),
+    });
+    return {
+      open: (input) => catalog.open(input),
+      openLegacy: (input) => {
+        const tools = catalog.openLegacy(input);
+        const recued = notices.openLegacy(input);
+        // ⛔ D-411 — a stream that RESUMES (`Last-Event-ID` this door wrote) may
+        // have missed a tool-list notice while it was away (a grant, or the
+        // update a restart brought), and that notice is not kept anywhere. So it
+        // is told the list may have changed, and lists again: one extra
+        // `tools/list` against a list it would otherwise never refresh.
+        if (readMcpDoorNoticeCursor(input.lastEventId) !== null) {
+          input.send({ jsonrpc: '2.0', method: MCP_TOOLS_LIST_CHANGED_METHOD });
+        }
+        return { close: () => { tools.close(); recued.close(); }, cursor: recued.cursor };
+      },
+    };
+  };
+
+  // D-411 slice 2 — one dispatch, built over each door's resolver.
+  const dispatchOver = (
+    resolve: (bearer: string) => Promise<ResolvedBearer | null>,
+  ): McpDispatch => async (envelope, token, sendProgress) => {
     // Vault-lock gate (checked FIRST, before any token work). A sealed (LOCKED)
     // server refuses tool EXECUTION so no MCP-driven side effect (outbound http
     // / ai) fires while locked — the parity fix for the one no-human execution
@@ -305,7 +435,7 @@ export const composeMcpHttpTransport = (
         },
       };
     }
-    const resolved = token ? await resolveBearer(token) : null;
+    const resolved = token ? await resolve(token) : null;
     // P2 fold — refuse when the verifier accepted the bearer but
     // resolution misses now. Returns the standard `JsonRpcResponse`
     // envelope shape so the port handler ships it back as a proper
@@ -421,6 +551,13 @@ export const composeMcpHttpTransport = (
         };
       }
     }
+    // D-411 slice 3 — a 2025-era call is told of the notices its stream carries
+    // (`notificationMethod`, `action_notification_method`, the recipe-callback
+    // capability); a 2026-07-28 one is not, since its feed cannot carry them.
+    const envelopeParams = envelope !== null && typeof envelope === 'object' && !Array.isArray(envelope)
+      ? (envelope as { params?: unknown }).params
+      : undefined;
+    const handshakeEra = readMcpRequestProtocolVersion(envelopeParams) === undefined;
     const perCallDeps: McpDeps = (() => {
       if (!resolved) return baseMcpDeps;
       if (resolved.kind === 'cli') {
@@ -439,6 +576,7 @@ export const composeMcpHttpTransport = (
           ...baseMcpDeps,
           mcpTokenId: resolved.mcp_token_id,
           ownerAdmitAll: true,
+          ...(handshakeEra ? { mcpActionNotifications: true } : {}),
         };
       }
       // D-171 external-door dispatch. The record was re-resolved for
@@ -501,6 +639,17 @@ export const composeMcpHttpTransport = (
             ? record.peer_handle
             : `inbound_${record.token_id}`,
         inboundTokenAuthorize,
+        ...(handshakeEra
+          ? (() => {
+              const authorizeCallback = callbackAuthorizerFor(record);
+              return {
+                mcpActionNotifications: true,
+                ...(authorizeCallback
+                  ? { mcpRecipeCallbackNotifications: true, mcpRecipeCallbackAuthorize: authorizeCallback }
+                  : {}),
+              };
+            })()
+          : {}),
         ...(boundContractActive === true && admittedSellerCustomer
           ? { customerContractGrants: true as const }
           : {}),
@@ -546,6 +695,9 @@ export const composeMcpHttpTransport = (
       : dispatchCall(envelope, undefined, sendProgress);
   };
 
+  const dispatch = dispatchOver(resolveBearer);
+  const localDispatch = dispatchOver(resolveLocal);
+
   const logBootBanner = (): void => {
     const families = [
       ...(deps.clientTokens ? ['canonical client_tokens (client_kind=cli)'] : []),
@@ -559,7 +711,16 @@ export const composeMcpHttpTransport = (
       verifier,
       dispatch,
       resolveConcurrencyLimit,
-      subscriptions: createMcpSubscriptions({ dispatch }),
+      subscriptions: doorSubscriptions(dispatch, resolveBearer),
+    },
+    localMcpDeps: {
+      verifier: async (tok: string): Promise<boolean> => (await resolveLocal(tok)) !== null,
+      dispatch: localDispatch,
+      resolveConcurrencyLimit: resolveLocalConcurrencyLimit,
+      subscriptions: doorSubscriptions(localDispatch, resolveLocal),
+      principalForSavedKey: (token_id: string): string =>
+        `${SAVED_KEY_PRINCIPAL_PREFIX}${savedKeyNonce}:${token_id}`,
+      isSavedKeyPrincipal,
     },
     logBootBanner,
   };

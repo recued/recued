@@ -27,6 +27,8 @@ import type { GatedActionStore } from '../gated-action-store.js';
 import type { WebhookDeliveryStore } from '../storage/webhook-delivery-store.js';
 import type { EngagementStore } from '../storage/engagement-store.js';
 import type { RecuedPlanStore } from '@recued/storage';
+import type { RecordsReceiptRetention } from '../records/delivery-receipt-retention.js';
+import type { PreapprovalOccurrenceRetention } from '../storage/preapproval-occurrence-retention.js';
 
 export interface StartRetentionPrunersOptions {
   readonly backgroundServices: BackgroundServiceRegistry;
@@ -82,6 +84,10 @@ export interface StartRetentionPrunersOptions {
   readonly recuedPlanStore?: Pick<RecuedPlanStore, 'list' | 'delete'> | undefined;
   /** D-173 D10 — the cleanup of turned-away Reception requests, off until the owner sets its days. */
   readonly receptionInboxCleanup?: (() => Promise<unknown>) | undefined;
+  /** D-403 — the Records outbox's delivery receipts after 30 days; never an event row. Absent ⇒ no pass. */
+  readonly recordsReceipts?: Pick<RecordsReceiptRetention, 'pruneBatch'> | undefined;
+  /** D-403 — the schedules' and triggers' occurrence ledgers. Absent ⇒ no pass. */
+  readonly occurrenceLedgers?: Pick<PreapprovalOccurrenceRetention, 'pruneBatch'> | undefined;
 }
 
 export const startRetentionPruners = (

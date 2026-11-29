@@ -448,7 +448,6 @@ describe('D-210 Phase C — inbox approve/reject on an ask-less hold', () => {
       subviewStore: {
         rejectionJournal: createInboxRejectionJournal(createInMemoryCollection()),
         record: () => {},
-        purgeOlderThan: () => 0,
         list: () => [],
       } as unknown as ReceptionInboxDeps['subviewStore'],
       broadcast: () => {},

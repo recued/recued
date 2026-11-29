@@ -21,8 +21,12 @@ export type StorageKindGroup = (typeof STORAGE_KIND_GROUPS)[number];
  *  - `once`: kept so nothing happens twice (a mail sent once, a declined commitment not proposed again):
  *    deleting one lets the thing it guards happen again. Never purged;
  *  - `visitor_record`: what visitors sent through a public form or booking page. A booking is one, and each
- *    is the sealed record an approved answer is checked against. Never purged. */
-export type StorageKindHold = 'yours' | 'with_source' | 'resyncs' | 'only_copy' | 'from_folder' | 'not_yet' | 'once' | 'visitor_record';
+ *    is the sealed record an approved answer is checked against. Never purged;
+ *  - `history`: what changed in each record, one entry per change (the Records outbox). The change review reads
+ *    it, and payments, credits and refunds are checked against it, so it is never purged; only its delivery
+ *    receipts go, 30 days after each change finished delivering (the owner, 2026-11-28: "Receipts only"). */
+export type StorageKindHold =
+  | 'yours' | 'with_source' | 'resyncs' | 'only_copy' | 'from_folder' | 'not_yet' | 'once' | 'visitor_record' | 'history';
 
 /** One kind of stored data. */
 export interface StorageKindRow {

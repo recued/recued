@@ -23,6 +23,8 @@ import { startDdnsUpdatePoller } from './start-ddns-update-poller.js';
 import { startHostnameReconciliationRunner } from './start-hostname-reconciliation-runner.js';
 import { startRetentionPruners } from './start-retention-pruners.js';
 import { composeReceptionInboxCleanup } from '../reception-inbox-cleanup.js';
+import { createRecordsReceiptRetention } from '../records/delivery-receipt-retention.js';
+import { createPreapprovalOccurrenceRetention } from '../storage/preapproval-occurrence-retention.js';
 import type { GatedActionStore } from '../gated-action-store.js';
 
 export type PostHousekeepingTailStorageContext = Pick<
@@ -179,6 +181,16 @@ export const startPostHousekeepingTail = (
             runtimeConfig: options.runtimeConfig,
             ...(storage.auditLog !== undefined ? { auditLog: storage.auditLog } : {}),
           }),
+        }
+      : {}),
+    // D-403 (2026-11-28) — two ledgers nothing trimmed. The Records outbox keeps every event (each record's
+    // change history, which the invoice book checks against) and loses only delivery receipts after 30
+    // days ("Receipts only"); the occurrence ledgers lose what nothing reads and a trigger's events after
+    // 90 ("Unread + 90-day window"). Each pass finds its tables or does nothing.
+    ...(storage.db
+      ? {
+          recordsReceipts: createRecordsReceiptRetention(storage.db),
+          occurrenceLedgers: createPreapprovalOccurrenceRetention(storage.db),
         }
       : {}),
     // D-219 — bound the capture-only argument buffer. Absent (db-less /

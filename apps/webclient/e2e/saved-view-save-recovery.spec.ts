@@ -98,8 +98,17 @@ const begin = async (page: Page, copy = false) => {
   await tools(page).getByRole('button', { name: 'Save view', exact: true }).click();
 };
 
-test('confirms an applied save after its reply is lost without issuing another create', async ({ page }) => {
-  await boot(page); await begin(page);
+test('keeps an in-flight desktop save open and confirms a lost reply without another create', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await boot(page);
+  await page.evaluate(() => { window.__saveRecovery.holdWrite = true; });
+  await begin(page);
+  const dialog = tools(page).getByRole('dialog', { name: 'Save current view', exact: true });
+  await expect.poll(() => page.evaluate(() => window.__saveRecovery.writes.length)).toBe(1);
+  await expect(dialog.getByLabel('View name', { exact: true })).toHaveAttribute('readonly', '');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => window.__saveRecovery.release());
   await expect(notice(page)).toContainText('Saved “Work contacts”');
   expect(await stored(page)).toEqual([expect.objectContaining({ name: 'Work contacts', definition: { tab: 'contact', query: 'Acme' } })]);
   expect(await page.evaluate(() => window.__saveRecovery.writes.length)).toBe(1);
@@ -127,13 +136,19 @@ test('keeps an unconfirmed save inline and checks it after reconnecting, even af
 });
 
 test('retries a missing receipt with the same identity and captured filters while preserving the live search', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await boot(page);
   await page.evaluate(() => { window.__saveRecovery.next = 'not-applied'; });
   await begin(page);
-  await expect(status(page)).toContainText('has not been confirmed');
+  const dialog = tools(page).getByRole('dialog', { name: 'Save current view', exact: true });
+  await expect(dialog.locator('[data-view-create-status]')).toContainText('has not been confirmed');
   expect(await stored(page)).toEqual([]);
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  const check = tools(page).getByRole('button', { name: 'Check saved view', exact: true });
+  await expect(check).toBeFocused();
   await query(page).fill('Changed while recovering');
-  await expect(tools(page).locator('[data-view-create-settings]')).toContainText('Acme');
+  await check.press('Enter');
+  await expect(dialog.locator('[data-view-create-settings]')).toHaveText('Contacts · Search: “Acme”');
   await page.screenshot({ path: test.info().outputPath('save-retry-desktop.png'), fullPage: true });
   await tools(page).getByRole('button', { name: 'Try saving again', exact: true }).click();
   await expect(notice(page)).toContainText('Saved “Work contacts”');
@@ -184,12 +199,17 @@ test('a confirmation refusal keeps an accepted save unconfirmed rather than allo
   expect(await stored(page)).toHaveLength(1);
 });
 
-test('recovery remains reachable after the source bookmark disappears', async ({ page }) => {
+test('desktop copy recovery remains reachable after the source bookmark disappears', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await boot(page, { copy: true });
+  const dialog = tools(page).getByRole('dialog');
   await page.evaluate(() => { window.__saveRecovery.failChecks = true; });
   await begin(page, true);
   await expect(status(page)).toContainText('Could not check this save');
-  await tools(page).getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).toHaveAccessibleName('Save as new');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  const check = tools(page).getByRole('button', { name: 'Check saved view', exact: true });
+  await expect(check).toBeFocused();
   await page.evaluate(({ key, id }) => {
     const rows: SavedDataView[] = JSON.parse(sessionStorage.getItem(key)!);
     sessionStorage.setItem(key, JSON.stringify(rows.filter(row => row.id !== id)));
@@ -197,11 +217,11 @@ test('recovery remains reachable after the source bookmark disappears', async ({
   await openSavedViewList(page);
   await tools(page).locator(`details [data-view-action="open"][data-view-id="${ID}"]`).click();
   await expect(page.locator('[data-view-load-retry]')).toBeVisible();
-  const check = tools(page).getByRole('button', { name: 'Check saved view', exact: true });
   await expect(check).toBeVisible(); await check.click();
-  await expect(tools(page).getByLabel('View name', { exact: true })).toHaveValue('Work contacts');
+  await expect(dialog.getByLabel('View name', { exact: true })).toHaveValue('Work contacts');
+  await expect(dialog.getByRole('region', { name: 'View settings' })).toContainText('Search: “Task”');
   await page.evaluate(() => { window.__saveRecovery.failChecks = false; });
-  await tools(page).locator('[data-view-action="check-create"]').click();
+  await dialog.getByRole('button', { name: 'Check saved view', exact: true }).click();
   await expect(notice(page)).toContainText('Saved “Work contacts”');
   expect(await stored(page)).toHaveLength(1);
   expect(await page.evaluate(() => window.__saveRecovery.writes.length)).toBe(1);

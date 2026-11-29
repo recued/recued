@@ -361,7 +361,7 @@ backend/server/src/
 
 ## MCP integration
 
-The server speaks MCP (Model Context Protocol) two ways: over stdio, as a separate `recued --mcp` process that opens the server's database itself, and over HTTP at `/mcp` on the running server (see **HTTP endpoints**). Either way the AI client needs a token. Create a contract on the web app's **Contracts** page: it shows the token once, and it decides which tools that token may call. The page also gives ready-made settings for MCP clients that connect over HTTP.
+The server speaks MCP (Model Context Protocol) two ways: over stdio, through `recued --mcp`, and over HTTP at `/mcp` (see **HTTP endpoints**). `recued --mcp` passes each message to the running server through its local MCP door, a socket in the realm's `run` folder that only your account can open (on Windows, a named pipe the server proves it owns), so it offers exactly what `/mcp` offers. Recued must be running: when it is not, `recued --mcp` tells the app so and exits. It opens no database. Either way the AI client needs a token. Create a contract on the web app's **Contracts** page: it shows the token once, and it decides which tools that token may call. The page also gives ready-made settings for MCP clients that connect over HTTP.
 
 ### Claude Desktop
 
@@ -378,7 +378,7 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json`, with t
 }
 ```
 
-Running from source, use `"command": "npx"` and `"args": ["tsx", "/path/to/recued/backend/server/src/bin.ts", "--mcp", "--token", "<token>"]`. If the key file is sealed with a passphrase, the MCP process needs it too: add `RECUED_IDENTITY_PASSPHRASE_FILE` (or `RECUED_IDENTITY_PASSPHRASE`) under `"env"`.
+Running from source, use `"command": "npx"` and `"args": ["tsx", "/path/to/recued/backend/server/src/bin.ts", "--mcp", "--token", "<token>"]`. If the server runs on a database other than the standard one, add `"--db", "<its path>"` so the app reaches that server. The MCP process needs no passphrase: it never opens the database.
 
 ### Cursor
 
@@ -393,7 +393,7 @@ The tool list is built for each request and holds only what the token's contract
 - recipes and data operations from the registry;
 - the operations of installed packs and configured connections.
 
-Over stdio the server speaks newline-delimited JSON-RPC 2.0. `initialize` answers with protocol version `2024-11-05`; the server also implements the `2026-07-28` revision and its `server/discover` method.
+Over stdio, `recued --mcp` carries newline-delimited JSON-RPC 2.0 to the server and back. `initialize` answers with protocol version `2024-11-05` unless the app asks for a later one; the server also implements the `2026-07-28` revision and its `server/discover` method.
 
 ## WebSocket rpc channel
 

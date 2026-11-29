@@ -30,23 +30,24 @@ const saveView = async (page: Page, name: string): Promise<void> => {
   await expect(tools(page).locator('[data-view-notice]')).toContainText(`Saved “${name}”`);
 };
 
-const openManagedViews = async (page: Page) => {
+const openManagedViews = async (page: Page, names = ['First', 'Chosen', 'Last']) => {
   const dialogs: string[] = [], popups: string[] = [];
   page.on('dialog', dialog => { dialogs.push(dialog.type()); void dialog.dismiss(); });
   page.on('popup', popup => { popups.push(popup.url()); void popup.close(); });
-  await page.addInitScript(() => {
-    sessionStorage.setItem('recued-test-saved-data-views', JSON.stringify(['First', 'Chosen', 'Last'].map((name, index) => ({
+  await page.addInitScript((viewNames) => {
+    sessionStorage.setItem('recued-test-saved-data-views', JSON.stringify(viewNames.map((name, index) => ({
       id: `view_00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`, name,
       definition: { tab: 'contact', query: name }, revision: 1, created_at: 1, updated_at: 1,
     }))));
-  });
+  }, names);
   await page.goto(`${URL_BASE}?data=contacts#views`);
   await page.waitForFunction(() => window.__app?.ready === true);
-  await expect(tools(page).locator('details [data-view-action="open"]')).toHaveCount(3);
+  await expect(tools(page).locator('details [data-view-action="open"]')).toHaveCount(names.length);
   return { dialogs, popups };
 };
 
-test('Saved views returns Cancel and Escape to their exact row without dialogs', async ({ page }) => {
+test('narrow Saved views returns Cancel and Escape to their exact row from inline management', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 720 });
   const f = await openManagedViews(page);
   for (const [action, escape] of [['rename', true], ['rename', false], ['delete', true], ['delete', false]] as const) {
     const origin = tools(page).locator(`[data-view-action="${action}"][data-view-id="view_00000000-0000-4000-8000-000000000002"]`);
@@ -66,6 +67,60 @@ test('Saved views returns Cancel and Escape to their exact row without dialogs',
   await expect(page.getByRole('dialog')).toHaveCount(0); await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
+test('desktop Saved view dialogs hold the library position and return focus after cancel or deletion', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  const f = await openManagedViews(page, ['First', 'Chosen', ...Array.from({ length: 10 }, (_, index) => `Other view ${index + 1}`)]);
+  const scroller = page.locator('[data-recued-webclient-content]');
+  const scrollTop = () => scroller.evaluate(element => element.scrollTop);
+  const rename = tools(page).getByRole('button', { name: 'Rename First', exact: true });
+  const remove = tools(page).getByRole('button', { name: 'Delete First', exact: true });
+  await expect(rename).toBeInViewport();
+  const initialScroll = await scrollTop();
+
+  await rename.press('Enter');
+  const renameDialog = page.getByRole('dialog', { name: 'Rename saved view', exact: true });
+  const name = renameDialog.getByLabel('View name', { exact: true });
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('First');
+  expect(await scrollTop()).toBe(initialScroll);
+  await name.fill('Unfinished rename');
+  await page.keyboard.press('Escape');
+  await expect(renameDialog).toHaveCount(0);
+  await expect(rename).toBeFocused();
+  expect(await scrollTop()).toBe(initialScroll);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('data_views.rename'))).toBe(0);
+
+  await remove.press('Enter');
+  const deleteDialog = page.getByRole('dialog', { name: 'Delete saved view', exact: true });
+  await expect(deleteDialog).toHaveAccessibleDescription('Delete “First”? Its records will stay.');
+  await expect(deleteDialog.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  expect(await scrollTop()).toBe(initialScroll);
+  await page.keyboard.press('Enter');
+  await expect(deleteDialog).toHaveCount(0);
+  await expect(remove).toBeFocused();
+  expect(await scrollTop()).toBe(initialScroll);
+  expect(await page.evaluate(() => window.__app.rpcCallCount('data_views.delete'))).toBe(0);
+
+  await page.evaluate(() => window.__app.holdRpcResponses?.('data_views.delete'));
+  await remove.press('Enter');
+  await deleteDialog.getByRole('button', { name: 'Delete view', exact: true }).press('Enter');
+  const deleting = deleteDialog.getByRole('button', { name: 'Deleting…', exact: true });
+  await expect(deleting).toBeFocused();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
+  await expect(deleteDialog).toBeVisible();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('data_views.delete'))).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.delete'))).toBe(1);
+  await expect(deleteDialog).toHaveCount(0);
+  await expect(tools(page).getByRole('link', { name: 'First', exact: true })).toHaveCount(0);
+  const nearby = tools(page).getByRole('link', { name: 'Chosen', exact: true });
+  await expect(nearby).toBeFocused();
+  await expect(nearby).toBeInViewport();
+  expect(await scrollTop()).toBe(initialScroll);
+  expect(f.dialogs).toEqual([]);
+  expect(f.popups).toEqual([]);
+});
+
 test('Saved views keeps Refresh focused and single-flight until its read settles', async ({ page }) => {
   const f = await openManagedViews(page);
   await page.evaluate(() => window.__app.holdRpcResponses?.('data_views.list'));
@@ -82,23 +137,92 @@ test('Saved views keeps Refresh focused and single-flight until its read settles
   await expect(page.getByRole('dialog')).toHaveCount(0); await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('Saved views uses a nearby row or list landmark when the edited view disappears', async ({ page }) => {
+test('desktop Saved views uses a nearby row or list landmark when the edited view disappears', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   const f = await openManagedViews(page);
+  await page.evaluate(() => window.__app.holdRpcResponses?.('data_views.list'));
+  const refresh = tools(page).getByRole('button', { name: 'Refresh saved views', exact: true });
+  const dialog = tools(page).getByRole('dialog', { name: 'Rename saved view', exact: true });
   const rename = tools(page).getByRole('button', { name: 'Rename Chosen', exact: true });
-  await rename.focus(); await rename.press('Enter');
   await page.evaluate(() => {
     const key = 'recued-test-saved-data-views';
     const views = JSON.parse(sessionStorage.getItem(key)!);
     sessionStorage.setItem(key, JSON.stringify(views.filter((view: { name: string }) => view.name !== 'Chosen')));
   });
-  await tools(page).locator('[data-view-action="refresh"]').dispatchEvent('click');
+  await refresh.press('Enter');
+  await rename.press('Enter');
+  await expect(dialog).toBeVisible();
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'))).toBe(1);
   await expect(tools(page).getByRole('link', { name: 'Last', exact: true })).toBeFocused();
-  await tools(page).getByRole('button', { name: 'Rename Last', exact: true }).click();
   await page.evaluate(() => sessionStorage.setItem('recued-test-saved-data-views', '[]'));
-  await tools(page).locator('[data-view-action="refresh"]').dispatchEvent('click');
+  await refresh.press('Enter');
+  await tools(page).getByRole('button', { name: 'Rename Last', exact: true }).press('Enter');
+  await expect(dialog).toBeVisible();
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'))).toBe(1);
   await expect(tools(page).locator('details > summary')).toBeFocused();
   await expect(tools(page).locator('[data-view-editor]')).toHaveCount(0);
   expect(f.dialogs).toEqual([]); expect(f.popups).toEqual([]);
+});
+
+test('desktop Saved views exposes pack actions beside a long personal list and keeps focus through Hide and Show', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => {
+    const personal = Array.from({ length: 12 }, (_, index) => ({ name: `Personal view ${index + 1}` }));
+    const fromPacks = ['Follow-up tasks', 'Invoice follow-ups', 'My open tasks', 'Tasks due today', 'Weekly review'].map(name => ({
+      name, pack: { publisher: 'fixture', slug: 'work-review' },
+    }));
+    sessionStorage.setItem('recued-test-saved-data-views', JSON.stringify([...personal, ...fromPacks].map((view, index) => ({
+      ...view, id: `view_00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      definition: { tab: 'task', query: '', source_id: null, booking_lifecycle: 'all' },
+      revision: 1, created_at: 1, updated_at: 1,
+    }))));
+  });
+  await page.goto(`${URL_BASE}?data=contacts&settle_reads=1#views`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+  const personal = tools(page).getByRole('region', { name: 'Your views', exact: true });
+  const packs = tools(page).getByRole('region', { name: 'From packs', exact: true });
+  const hide = packs.getByRole('button', { name: 'Hide Follow-up tasks', exact: true });
+  const show = packs.getByRole('button', { name: 'Show Follow-up tasks', exact: true });
+  const open = packs.getByRole('link', { name: 'Follow-up tasks', exact: true });
+  const refresh = tools(page).getByRole('button', { name: 'Refresh saved views', exact: true });
+  await expect(personal.getByRole('link', { name: 'Personal view 1', exact: true })).toBeInViewport();
+  await expect(hide).toBeInViewport({ ratio: 1 });
+  await expect(packs.getByRole('button', { name: 'Notify me for Follow-up tasks', exact: true })).toBeInViewport({ ratio: 1 });
+  const before = await page.evaluate(() => {
+    window.__app.holdRpcResponses?.('data_views.list');
+    window.__app.holdRpcResponses?.('data_views.update');
+    return window.__app.rpcCallCount('data_views.list');
+  });
+  await refresh.press('Enter');
+  await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('data_views.list'))).toBe(before + 1);
+
+  await hide.press('Enter');
+  await expect(hide).toHaveAttribute('aria-busy', 'true');
+  await expect(hide).toBeFocused();
+  await page.keyboard.press('Enter');
+  expect(await page.evaluate(() => window.__app.rpcCallCount('data_views.update'))).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.update'))).toBe(1);
+  await expect(show).toBeFocused();
+  await expect(show).toBeInViewport({ ratio: 1 });
+  await expect(open).toHaveCount(0);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'))).toBe(1);
+  await expect(show).toBeFocused();
+  await expect(open).toHaveCount(0);
+
+  await page.keyboard.press('Enter');
+  await expect(show).toHaveAttribute('aria-busy', 'true');
+  await expect(show).toBeFocused();
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.update'))).toBe(1);
+  await expect(hide).toBeFocused();
+  await expect(hide).toBeInViewport({ ratio: 1 });
+  await expect(open).toBeVisible();
+
+  await refresh.press('Enter');
+  await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('data_views.list'))).toBe(before + 2);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'))).toBe(1);
+  await expect(refresh).not.toHaveAttribute('aria-busy');
+  await expect(refresh).toBeFocused();
+  await expect(open).toBeVisible();
 });
 
 test('Saved views keeps a failed Refresh focused for a quiet retry', async ({ page }) => {
@@ -134,7 +258,8 @@ test('a completed Saved views refresh keeps a later disclosure focus and collaps
   expect(f.dialogs).toEqual([]); expect(f.popups).toEqual([]);
 });
 
-test('a completed Saved views refresh keeps a later rename draft, caret and native Undo', async ({ page }) => {
+test('a completed Saved views refresh keeps the desktop rename draft, caret and native Undo', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await openManagedViews(page);
   const before = await page.evaluate(() => window.__app.rpcCallCount('data_views.list'));
   await page.evaluate(() => window.__app.holdRpcResponses?.('data_views.list'));
@@ -142,7 +267,11 @@ test('a completed Saved views refresh keeps a later rename draft, caret and nati
   await refresh.focus(); await refresh.press('Enter');
   await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('data_views.list'))).toBe(before + 1);
   await tools(page).getByRole('button', { name: 'Rename Chosen', exact: true }).click();
-  const name = tools(page).getByLabel('View name', { exact: true }); await name.fill('Keep this new name');
+  const dialog = tools(page).getByRole('dialog', { name: 'Rename saved view', exact: true });
+  const name = tools(page).getByLabel('View name', { exact: true });
+  await expect(dialog).toBeVisible();
+  await expect(name).toBeFocused();
+  await name.fill('Keep this new name');
   await name.press('End'); await name.pressSequentially('!');
   await name.press('ControlOrMeta+z');
   const undone = await name.inputValue(); expect(undone).not.toBe('Keep this new name!');
@@ -153,6 +282,16 @@ test('a completed Saved views refresh keeps a later rename draft, caret and nati
   expect(await name.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd, input.selectionDirection])).toEqual([5, 9, 'backward']);
   await name.press('ControlOrMeta+z'); await expect(name).toHaveValue(undone);
   await name.press('ControlOrMeta+Shift+z'); await expect(name).toHaveValue('Keep this new name!');
+  await name.evaluate((input: HTMLInputElement) => input.setSelectionRange(6, 10));
+  await page.setViewportSize({ width: 1100, height: 620 });
+  await expect(dialog).toHaveCount(0);
+  await expect(name).toBeFocused();
+  await expect(name).toBeInViewport();
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(dialog).toBeVisible();
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('Keep this new name!');
+  expect(await name.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([6, 10]);
 });
 
 test('a pending Saved views refresh adds no navigation blocker and cannot reclaim the next page', async ({ page }) => {
@@ -171,15 +310,21 @@ test('a pending Saved views refresh adds no navigation blocker and cannot reclai
 });
 
 test('a Data refresh during a Save view click keeps its pressed control connected and saves once', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${URL_BASE}?data=contacts#data/contact`);
   await ready(page);
   await page.evaluate(() => window.__app.holdRpcResponses?.('contact.search.local'));
   const before = await page.evaluate(() => window.__app.rpcCallCount('contact.search.local'));
   await query(page).fill('Acme');
   await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('contact.search.local'))).toBeGreaterThan(before);
+  const searchTop = (await query(page).boundingBox())!.y;
   await tools(page).getByRole('button', { name: 'Save current view', exact: true }).click();
-  await tools(page).getByLabel('View name', { exact: true }).fill('Keep the pressed save');
-  const save = tools(page).getByRole('button', { name: 'Save view', exact: true });
+  const dialog = tools(page).getByRole('dialog', { name: 'Save current view', exact: true });
+  await expect(dialog.locator('[data-view-create-settings]')).toHaveText('Contacts · Search: “Acme”');
+  await expect(dialog.getByLabel('View name', { exact: true })).toBeFocused();
+  expect((await query(page).boundingBox())!.y).toBeCloseTo(searchTop, 0);
+  await dialog.getByLabel('View name', { exact: true }).fill('Keep the pressed save');
+  const save = dialog.getByRole('button', { name: 'Save view', exact: true });
   await save.hover(); await page.mouse.down();
   const pressed = await save.elementHandle();
   expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('contact.search.local'))).toBeGreaterThan(0);
@@ -369,16 +514,48 @@ for (const missing of ['pack', 'kind'] as const) {
   });
 }
 
-test('Saved views reopen a Memory origin and preserve keyboard cancellation', async ({ page }) => {
-  await page.goto(`${URL_BASE}?data=memory-rows#data/memory`);
+test('the desktop Data toolbar preserves lens focus and a saved Memory view through resize', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  await page.setViewportSize(desktop);
+  await page.goto(`${URL_BASE}?data=memory-rows&settle_reads=1#data/contact`);
   await ready(page);
+  const toolbarLens = tools(page).getByRole('group', { name: 'Data or Memory' });
+  const memory = page.getByRole('group', { name: 'Data or Memory' }).getByRole('button', { name: 'Memory', exact: true });
+  await toolbarLens.getByRole('button', { name: 'Memory', exact: true }).press('Enter');
+  await expect(page).toHaveURL(/#data\/memory$/);
+  await expect(memory).toHaveAttribute('aria-pressed', 'true');
+  await expect(memory).toBeFocused();
+  await page.setViewportSize({ width: 1279, height: 620 });
+  await expect(toolbarLens).toHaveCount(0);
+  await expect(memory).toBeFocused();
+  await page.setViewportSize(desktop);
+  await expect(toolbarLens).toBeVisible();
+  await expect(memory).toBeFocused();
+
   await page.locator('[data-memory-filter="user_self"]').click();
   await expect(page.locator('.memory-row')).toHaveCount(1);
-  await tools(page).getByRole('button', { name: 'Save current view' }).click();
-  await expect(tools(page).getByLabel('View name', { exact: true })).toBeFocused();
+  const saveCurrent = tools(page).getByRole('button', { name: 'Save current view', exact: true });
+  const dialog = tools(page).getByRole('dialog', { name: 'Save current view', exact: true });
+  const name = tools(page).getByLabel('View name', { exact: true });
+  await saveCurrent.press('Enter');
+  await expect(dialog.locator('[data-view-create-settings]')).toHaveText('Memory · You');
+  await expect(name).toBeFocused();
+  await name.fill('Draft memory view');
+  await name.evaluate((input: HTMLInputElement) => input.setSelectionRange(6, 12));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(toolbarLens).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('Draft memory view');
+  expect(await name.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([6, 12]);
+  await page.setViewportSize(desktop);
+  await expect(toolbarLens).toBeVisible();
+  await expect(dialog).toBeVisible();
+  await expect(name).toBeFocused();
+  expect(await name.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([6, 12]);
   await page.keyboard.press('Escape');
-  await expect(tools(page).getByLabel('View name', { exact: true })).toHaveCount(0);
-  await expect(tools(page).getByRole('button', { name: 'Save current view' })).toBeFocused();
+  await expect(name).toHaveCount(0);
+  await expect(saveCurrent).toBeFocused();
   await saveView(page, 'My memories');
   await openViewsList(page);
   await openSavedViewList(page);
@@ -391,14 +568,22 @@ test('Saved views reopen a Memory origin and preserve keyboard cancellation', as
   expect(await page.evaluate(() => window.__app.rpcCallCount('memory.list'))).toBe(1);
 });
 
-test('Saved views keep a conflicting rename for review before retrying', async ({ page }) => {
+test('desktop Saved views can refresh a conflicting rename inside the dialog and retry the same draft', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
   await page.goto(`${URL_BASE}?data=contacts#data/contact`);
   await ready(page);
   await saveView(page, 'Original');
   await openViewsList(page);
   await openSavedViewList(page);
+  await page.evaluate(() => window.__app.holdRpcResponses?.('data_views.list'));
+  const pageRefresh = tools(page).getByRole('button', { name: 'Refresh saved views', exact: true });
+  await pageRefresh.press('Enter');
+  await expect(pageRefresh).toHaveAttribute('aria-busy', 'true');
   await tools(page).getByRole('button', { name: 'Rename Original', exact: true }).click();
-  await tools(page).getByLabel('View name', { exact: true }).fill('My edit');
+  const dialog = tools(page).getByRole('dialog', { name: 'Rename saved view', exact: true });
+  const draft = dialog.getByLabel('View name', { exact: true });
+  const save = dialog.getByRole('button', { name: 'Save view', exact: true });
+  await draft.fill('My edit');
   await page.evaluate(() => {
     const key = 'recued-test-saved-data-views';
     const views = JSON.parse(sessionStorage.getItem(key)!);
@@ -406,12 +591,37 @@ test('Saved views keep a conflicting rename for review before retrying', async (
     sessionStorage.setItem(key, JSON.stringify(views));
   });
   await page.keyboard.press('Enter');
-  await expect(tools(page).getByRole('alert')).toContainText('another browser');
-  await expect(tools(page).getByLabel('View name', { exact: true })).toHaveValue('My edit');
-  await tools(page).getByRole('button', { name: 'Refresh saved views' }).click();
-  await expect(tools(page).getByRole('alert')).toContainText('current name is “Other browser”');
-  await tools(page).getByRole('button', { name: 'Save view', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('another browser');
+  await expect(draft).toHaveValue('My edit');
+  await expect(save).toBeDisabled();
+  const refresh = dialog.getByRole('button', { name: 'Refresh saved views', exact: true });
+  await expect(refresh).toBeDisabled();
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'))).toBe(1);
+  await expect(refresh).toBeEnabled();
+  await expect(save).toBeDisabled();
+  await page.evaluate(() => {
+    let unavailable = true;
+    Object.assign(window, { __connectionsFixture: async (method: string) => {
+      if (method !== 'data_views.list' || !unavailable) return undefined;
+      unavailable = false;
+      return { error: { code: 'unavailable', message: 'Saved views are temporarily unavailable.' } };
+    } });
+  });
+  await refresh.click();
+  await expect(refresh).toHaveAttribute('aria-busy', 'true');
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'))).toBe(1);
+  await expect(dialog.getByRole('alert')).toContainText('temporarily unavailable');
+  await expect(draft).toHaveValue('My edit');
+  await expect(save).toBeDisabled();
+  await refresh.click();
+  await expect(refresh).toHaveAttribute('aria-busy', 'true');
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'))).toBe(1);
+  await expect(dialog.getByRole('alert')).toContainText('current name is “Other browser”');
+  await expect(draft).toHaveValue('My edit');
+  await save.click();
+  await expect(dialog).toHaveCount(0);
   await expect(tools(page).locator('details a')).toHaveText('My edit');
+  await expect(tools(page).getByRole('button', { name: 'Rename My edit', exact: true })).toBeFocused();
 });
 
 test('Saved views can be deleted without discarding an open Data draft', async ({ page }) => {

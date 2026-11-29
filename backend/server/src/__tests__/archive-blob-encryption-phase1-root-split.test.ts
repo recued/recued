@@ -16,7 +16,7 @@
  * See internal design notes. */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -38,13 +38,21 @@ import {
 import { createSQLiteCollection } from '../sqlite-collection.js';
 import { createGateRegistry, type GateRegistry } from '../storage-gates.js';
 import { createPressureStateStore, type PressureStateStore } from '../pressure-state.js';
-import { createBlobStore, type BlobStore } from '../storage/blob-store.js';
+import { createBlobStore, resolveBlobObjectPath, type BlobStore } from '../storage/blob-store.js';
 import {
+  CASCADE_ORPHAN_GRACE_MS,
   createEvictionCascade,
   DEFAULT_CASCADE_CONFIG,
   type EvictionCascade,
   type EvictionCascadeDeps,
 } from '../eviction-cascade.js';
+
+/** Written before the cascade's grace: since D-403 (2026-11-28) a sweep keeps what was written in the
+ *  last hour, so a blob these cases expect swept, or kept by its root alone, is dated two hours back. */
+const writtenEarlier = (store: BlobStore, ...hashes: string[]): void => {
+  const at = new Date(Date.now() - 2 * CASCADE_ORPHAN_GRACE_MS);
+  for (const hash of hashes) utimesSync(resolveBlobObjectPath(store.root, hash), at, at);
+};
 
 describe('blob-encryption Phase 1 — posture-split CAS roots', () => {
   let dir: string;
@@ -121,6 +129,7 @@ describe('blob-encryption Phase 1 — posture-split CAS roots', () => {
     const cacheHash = await cacheBlobs.put(randomBytes(2048));
     const collectionHash = await cacheBlobs.put(randomBytes(2048));
     const orphanHash = await cacheBlobs.put(randomBytes(2048));
+    writtenEarlier(cacheBlobs, cacheHash, collectionHash, orphanHash);
 
     pressure('cache');
     const cascade = mkCascade({
@@ -142,6 +151,7 @@ describe('blob-encryption Phase 1 — posture-split CAS roots', () => {
     // protects live collection bodies, not some other guard.
     const cacheHash = await cacheBlobs.put(randomBytes(2048));
     const collectionHash = await cacheBlobs.put(randomBytes(2048));
+    writtenEarlier(cacheBlobs, cacheHash, collectionHash);
 
     pressure('cache');
     const cascade = mkCascade({
@@ -159,6 +169,7 @@ describe('blob-encryption Phase 1 — posture-split CAS roots', () => {
     const sharedHash = await sharedBlobs.put(randomBytes(2048));
     const annotationHash = await sharedBlobs.put(randomBytes(2048));
     const orphanHash = await sharedBlobs.put(randomBytes(2048));
+    writtenEarlier(sharedBlobs, sharedHash, annotationHash, orphanHash);
 
     pressure('shared_store');
     const cascade = mkCascade({
@@ -179,6 +190,8 @@ describe('blob-encryption Phase 1 — posture-split CAS roots', () => {
     // survive a cache sweep: the cache surface sweeps only the cache_blobs root.
     const keylessHash = await sharedBlobs.put(randomBytes(2048));
     const cacheHash = await cacheBlobs.put(randomBytes(2048));
+    writtenEarlier(sharedBlobs, keylessHash);
+    writtenEarlier(cacheBlobs, cacheHash);
 
     pressure('cache');
     const cascade = mkCascade({

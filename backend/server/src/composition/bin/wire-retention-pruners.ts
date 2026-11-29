@@ -78,6 +78,8 @@ import type { Checkpoint } from '@recued/contracts';
 import type { WebhookDeliveryStore } from '../../storage/webhook-delivery-store.js';
 import type { EngagementStore } from '../../storage/engagement-store.js';
 import type { RecuedPlanStore } from '@recued/storage';
+import type { RecordsReceiptRetention } from '../../records/delivery-receipt-retention.js';
+import type { PreapprovalOccurrenceRetention } from '../../storage/preapproval-occurrence-retention.js';
 
 export interface ComposeRetentionPrunersDeps {
   readonly backgroundServices: BackgroundServiceRegistry;
@@ -178,13 +180,22 @@ export interface ComposeRetentionPrunersDeps {
   readonly engagementLedger?: Pick<EngagementStore, 'compactInboundEventLedger'> | undefined;
   /** D-145 — the RecuedPlan store: each plan, a signed record of one AI compose decision, says how long
    *  it is kept (`audit_policy.retain_for_days`, 90 by default), and nothing deleted one. The pass takes
-   *  each plan once its own days are up; `clearOlderThan`, one cutoff for every plan, is the wrong tool
-   *  and still has no caller. Wired 2026-11-28 (the owner: "do 1"). Absent ⇒ no sweep. */
+   *  each plan once its own days are up (one cutoff for every plan is the wrong tool: the store's uncalled
+   *  `clearOlderThan` did that, deleted 2026-11-29). Wired 2026-11-28 (the owner: "do 1"). Absent ⇒ no sweep. */
   readonly recuedPlanStore?: Pick<RecuedPlanStore, 'list' | 'delete'> | undefined;
   /** D-173 D10, built 2026-11-28 — the cleanup of turned-away Reception requests
    *  (`reception-inbox-cleanup.ts`). ⛔ OFF until the owner sets `reception.inbox.auto_cleanup_days`: a pass
    *  then reads the setting and does nothing. Absent ⇒ no pass (db-less harness). */
   readonly receptionInboxCleanup?: (() => Promise<unknown>) | undefined;
+  /** D-403, 2026-11-28 — the Records outbox's delivery receipts of events that finished delivering more
+   *  than 30 days ago (`records/delivery-receipt-retention.ts`). ⛔ Every event row stays: they are each
+   *  record's change history and what the invoice book checks against. The owner chose "Receipts only".
+   *  Absent ⇒ no pass (db-less harness). */
+  readonly recordsReceipts?: Pick<RecordsReceiptRetention, 'pruneBatch'> | undefined;
+  /** D-403, 2026-11-28 — the occurrence ledgers (`storage/preapproval-occurrence-retention.ts`): rows of a
+   *  deleted or replaced schedule or trigger, a schedule's fires after 30 days, a trigger's events after 90,
+   *  never a row an approval holds. The owner chose "Unread + 90-day window". Absent ⇒ no pass. */
+  readonly occurrenceLedgers?: Pick<PreapprovalOccurrenceRetention, 'pruneBatch'> | undefined;
   /** Time source for `pruneExpired` / `pruneOlderThan`. Defaults to
    *  `Date.now`. Test seam. */
   readonly now?: () => number;
@@ -205,6 +216,11 @@ export const WEBHOOK_RETENTION_BATCHES_PER_TICK = 25;
 /** The engagement ledger's compaction, a batch at a time, like the webhook pass. */
 export const ENGAGEMENT_LEDGER_COMPACT_BATCH = 5_000;
 export const ENGAGEMENT_LEDGER_BATCHES_PER_TICK = 20;
+
+/** D-403, 2026-11-28 — the Records receipts' and the occurrence ledgers' passes, a batch at a time with the
+ *  event loop free between, as the webhook pass measured. */
+export const LEDGER_RETENTION_BATCH = 2_000;
+export const LEDGER_RETENTION_BATCHES_PER_TICK = 25;
 
 const yieldToLoop = (): Promise<void> => new Promise<void>((resolve) => { setImmediate(resolve); });
 
@@ -328,6 +344,45 @@ export const composeRetentionPruners = (
           await cleanup();
         } catch {
           // Best-effort — a cleanup failure must not crash the server.
+        }
+      },
+      fireImmediate: true,
+    });
+  }
+
+  // D-403 (2026-11-28) — two ledgers nothing trimmed: the Records outbox's delivery receipts, and the
+  // schedules' and triggers' occurrences. Hourly and at start-up, a batch at a time.
+  if (deps.recordsReceipts) {
+    const receipts = deps.recordsReceipts;
+    deps.backgroundServices.registerInterval({
+      name: 'records-receipt-retention',
+      intervalMs: HOUR_MS,
+      tick: async () => {
+        try {
+          for (let batch = 0; batch < LEDGER_RETENTION_BATCHES_PER_TICK; batch += 1) {
+            if (!receipts.pruneBatch(nowOf(), LEDGER_RETENTION_BATCH).more) break;
+            await yieldToLoop();
+          }
+        } catch {
+          // Best-effort — a retention failure must not crash the server.
+        }
+      },
+      fireImmediate: true,
+    });
+  }
+  if (deps.occurrenceLedgers) {
+    const ledgers = deps.occurrenceLedgers;
+    deps.backgroundServices.registerInterval({
+      name: 'occurrence-ledger-retention',
+      intervalMs: HOUR_MS,
+      tick: async () => {
+        try {
+          for (let batch = 0; batch < LEDGER_RETENTION_BATCHES_PER_TICK; batch += 1) {
+            if (!ledgers.pruneBatch(nowOf(), LEDGER_RETENTION_BATCH).more) break;
+            await yieldToLoop();
+          }
+        } catch {
+          // Best-effort — a retention failure must not crash the server.
         }
       },
       fireImmediate: true,

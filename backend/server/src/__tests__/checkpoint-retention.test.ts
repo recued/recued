@@ -496,9 +496,9 @@ describe('checkpoint-retention — staleness guard', () => {
     //   - the owner already controls it: `stale_after_days = 0` means wait
     //     forever. Hard-coding a never-expire rule for one party would REMOVE
     //     that choice, and would grow checkpoints holding visitor PII without
-    //     bound (the Reception inbox implements no expiry of its own —
-    //     `purgeReceptionInboxSubview` purges post-decision subview rows and
-    //     has no production caller).
+    //     bound (the Reception inbox implements no expiry of its own for a
+    //     request still waiting: its cleanup, `reception-inbox-cleanup.ts`,
+    //     clears only requests already turned away, and is off by default).
     const base = buildAuditEntry({
       recipe_id: 'recued-core/reception-intake-review-then-approve-intake-materialize-1',
       recipe_hash: 'hash-1',

@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1144,133 +1144,107 @@ describe('production router', () => {
     expect(show.stdout).toContain('"supports_json": true');
   }, forChildren(2));
 
-  /** ⛔⛔ CONTRACT MOVED — D-228 slice 6. This asserted that a bare `--mcp` boot
-   *  lists `recued_listRecipes` / `recued_dataTimeline` / `recipe.run` /
-   *  `contact.search`, and that IS what shipped: a token-less stdio server
-   *  advertised and dispatched the whole catalog to any local process that could
-   *  reach it. An absent per-tool checklist now DENIES, so the honest end-to-end
-   *  expectation for a boot with no `--token` is an EMPTY catalog plus the
-   *  stderr instruction that makes it recoverable.
-   *
-   *  🔑 This is the most production-faithful witness on this surface — it spawns
-   *  the real binary — so it is the right place to pin the refusal. Its unique
-   *  subject (profile routing, module-boundary, boot phases) is untouched below.
-   *
-   *  ⚠ WHAT IS NO LONGER COVERED END-TO-END: the catalog COMPOSITION (legacy +
-   *  registry tools merging) for a caller that DOES present a token. That needs
-   *  a seeded inbound token, which needs the DB schema to exist before the child
-   *  boots — two spawns. It is covered at the unit level
-   *  (`d-137-trio-d-mcp-registry-wiring`, `mcp-server.test.ts`), which is NOT the
-   *  same as covering it here; a wiring regression that only manifests under a
-   *  real boot would now be caught by neither. */
-  /** ⛔⛔ D-228 — CATALOG COMPOSITION FOR A TOKENED CALLER, end-to-end at the real
-   *  binary. The sibling test below pins the token-LESS boot (empty catalog), and
-   *  when slice 6 flipped that default this was the coverage it cost: nothing
-   *  proved, against a live boot, that the legacy `recued_*` tools and the
-   *  registry Tier-1 names still MERGE into one catalog. A wiring regression that
-   *  only manifests under a real boot would have been caught by neither.
-   *
-   *  ⚠ TWO SPAWNS, deliberately. The token row has to exist BEFORE the child
-   *  boots, and the schema has to exist before the row — so: boot once to create
-   *  the db, seed a bearer into it, boot again carrying `--token`. That cost is
-   *  the reason this was deferred; it is not a reason to keep deferring it. */
-  it('a TOKENED --mcp boot composes the legacy + registry catalog', async () => {
+  /** ⛔⛔ D-411 slice 5 — `recued --mcp` IS A PIPE TO THE RUNNING SERVER, AND THERE
+   *  IS NO COPY OF THE SERVER BEHIND IT. These cases booted that copy: a token-less
+   *  boot's empty catalog (D-228 slice 6), a tokened boot's composed catalog, and an
+   *  app running under the key the owner saved for it. The last two need a server
+   *  now and run against a real one in `d-411-real-server.test.ts`; what is left
+   *  here is the start itself, at the real binary, with no server to reach. */
+  it('routes --mcp through its profile context, which loads none of the server and opens no database', async () => {
     const dir = makeTmp();
     const dbPath = join(dir, 'server.db');
+    writeFileSync(dbPath, '');
+    const tracePath = join(dir, 'mcp-modules.jsonl');
 
-    // Spawn 1 — create the db + schema (and prove the token-less path first).
-    const first = await runMcpUntilToolsList(dbPath);
-    expect(first.timedOut).toBe(false);
-    expect(existsSync(dbPath)).toBe(true);
-
-    // Seed a bearer the second boot can present. `issueToken` accepts the
-    // plaintext, so the id derivation stays the server's own.
-    const BEARER = 'recued_e2e_catalog_composition_bearer';
-    const GRANTED = [
-      'recued_listRecipes', 'recued_dataTimeline', 'recipe.run', 'contact.search',
-    ];
-    {
-      const { createChatInboundTokenStore } = await import('../storage/chat-inbound-token-store.js');
-      const db = new Database(dbPath);
-      try {
-        // ⚠ NO `as never` HERE, deliberately. My first draft cast this and the
-        // cast hid TWO shape errors — `concurrency_tier: 'single'` (the type is
-        // `3 | 5 | 10`) and `chat_mode: { enabled: false }` (it is
-        // `ConnectionMcpChatMode | null`). A malformed blob makes the store
-        // revoke the row, so the token was FOUND (no stderr notice) but INACTIVE,
-        // and every tool silently denied — an empty catalog that looked like a
-        // catalog bug. Same lesson as the `granted_permissions` defect this
-        // suite exists for: a whole-object cast silences the check that matters.
-        createChatInboundTokenStore(db).issueToken({
-          value: {
-            label: 'e2e',
-            grants: Object.fromEntries(GRANTED.map((n) => [n, true])),
-            concurrency_tier: 3,
-            // sentinel: never expires
-            chat_mode: null,
-          },
-          now: Date.now(),
-          bearer_plaintext: BEARER,
-        });
-      } finally { db.close(); }
-    }
-
-    // Spawn 2 — the same binary, now carrying a contract.
-    const result = await runMcpUntilToolsList(dbPath, { token: BEARER });
+    const result = await runMcpUntilToolsList(dbPath, { loaderTracePath: tracePath });
     const responses = parseJsonRpcLines(result.stdout);
-    const toolListResponse = responses.find((response) => response.id === 2) as
-      | { result?: { tools?: Array<{ name?: string }> } }
-      | undefined;
-    const toolNames = toolListResponse?.result?.tools?.map((tool) => tool.name) ?? [];
+    const loaded = readModuleLoads(tracePath);
 
     expect(result.timedOut).toBe(false);
-    expect(result.exitCode).toBe(0);
-    // ⚠ The recovery notice must NOT appear — it would mean the token did not
-    // resolve and this test degenerated into the token-less case with extra steps.
-    expect(result.stderr).not.toContain('no contract key');
-    expect(result.stderr).not.toContain('was not recognised');
+    expect(result.stderr).not.toContain('unmigrated-profile');
+    expect(result.stderr).not.toContain('has not migrated profile');
+    expect(result.stderr).toContain('"entrypoint":"bin"');
+    expect(result.stderr).toContain('"profile":"mcp"');
+    expect(result.stderr).toContain('"detail":"./cli-context/mcp.js"');
+    expect(result.stderr).toContain('"phase":"dispatch-mcp-pipe"');
+    expect(result.stderr).not.toContain('"phase":"db-open-attempted"');
+    // No server: the app's requests are answered with why, and the start ends.
+    expect(responses).toContainEqual(expect.objectContaining({
+      id: 1, error: expect.objectContaining({ message: expect.stringContaining('Recued is not running on this computer') }),
+    }));
+    expect(result.stderr).toContain('recued start');
+    expect(result.exitCode).toBe(1);
+    // ⛔ It never opened the realm: no journal, and the file is as it was.
+    expect(statSync(dbPath).size).toBe(0);
+    expect(existsSync(`${dbPath}-wal`)).toBe(false);
+    expect(loaded.length).toBeGreaterThan(0);
+    expect(loaded.filter((entry) => profileBoundaryForbiddenLoadedModule(entry, {
+      allowedContexts: ['mcp'],
+      // The pipe loads nothing of the server: no database, storage, ports or MCP server.
+      forbiddenLoadedValue: (value) => /\/node_modules\/better-sqlite3\//.test(value)
+        || /\/backend\/server\/src\/(open-database|open-application-database|storage\/|ports\/|serve\/|mcp-server)/.test(value),
+    }))).toEqual([]);
+  }, forBoots(1));
 
-    // ⛔ THE COMPOSITION ITSELF: a LEGACY `recued_*` tool and a REGISTRY Tier-1
-    // name, from the two different sources `handleToolsList` merges.
-    expect(toolNames).toContain('recued_listRecipes');
-    expect(toolNames).toContain('recipe.run');
-    expect(toolNames).toContain('contact.search');
-    // …and the checklist still FILTERS at the same time — an ungranted tool is
-    // absent, so this is a composed-then-filtered catalog, not "everything".
-    expect(toolNames).not.toContain('recued_saveRecipe');
-  }, forBoots(2));
+  // ⛔ stdout IS the MCP stream on stdio, so every line on it must be JSON-RPC.
+  // With no `--db` the start looks at the standard realm path; the copy created a
+  // realm there, and now nothing does.
+  it('a --mcp run with no realm creates none, says so, and keeps stdout to JSON-RPC', async () => {
+    const dir = makeTmp();
+    const result = await runMcpUntilToolsList(null, {
+      env: {
+        HOME: dir,
+        XDG_DATA_HOME: join(dir, 'data'),
+        LOCALAPPDATA: join(dir, 'appdata'),
+        DB_PATH: '',
+      },
+    });
+    const lines = result.stdout.split('\n').filter(Boolean);
+    const notJson = lines.filter((line) => {
+      try {
+        JSON.parse(line);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+
+    expect(result.timedOut).toBe(false);
+    expect(notJson).toEqual([]);
+    expect(parseJsonRpcLines(result.stdout)).toContainEqual(expect.objectContaining({
+      id: 1, error: expect.objectContaining({ message: expect.stringContaining('There is no Recued database at') }),
+    }));
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).not.toContain('creating a new realm database');
+    // No realm folder at any platform's standard place under this HOME.
+    for (const folder of [join(dir, 'Library', 'Application Support', 'recued'), join(dir, 'data', 'recued'), join(dir, 'appdata', 'recued')]) {
+      expect(existsSync(folder), folder).toBe(false);
+    }
+  }, forBoots(1));
 
   /** ⛔⛔ AN APP THAT LOADS RECUED AS A PLUGIN CANNOT PASS A KEY (`mcp-app-keys.ts`).
-   *  Codex starts a plugin's `recued --mcp` with PLUGIN_DATA and a few basics, never
-   *  RECUED_MCP_TOKEN, so the owner saves the key with `recued mcp-key set`. This pins
-   *  the whole path at the real binary: the start that names the app, the CLI that
-   *  saves the key from stdin, and the start that then runs under it.
-   *
-   *  ⚠ The first boot is a witness as well as the setup: it offers nothing, names the
-   *  app, and is what puts the app in the list `set` offers. */
-  it('an app that cannot pass a key runs under the key the owner saved for it', async () => {
+   *  The owner saves one with `recued mcp-key`, which this pins at the real binary:
+   *  it lists the app a start recorded, takes the key on stdin, and opens the
+   *  database and nothing of the server. The start that then runs under the key
+   *  needs a server (`d-411-real-server.test.ts`). */
+  it('recued mcp-key lists the app a start recorded and saves its key from stdin, loading none of the server', async () => {
     const dir = makeTmp();
     const dbPath = join(dir, 'server.db');
     const appFolder = join(dir, 'codex-plugin-data');
-    mkdirSync(appFolder);
-    // What Codex hands a plugin's server: its data folder, and no key of any kind.
-    const appEnv = { PLUGIN_DATA: appFolder, RECUED_MCP_TOKEN: '' };
-
-    const first = await runMcpUntilToolsList(dbPath, { env: appEnv });
-    expect(first.timedOut).toBe(false);
-    expect(first.stderr).toContain('no contract key is saved for this app');
-    expect(first.stderr).toContain('codex-plugin-data');
-
     const BEARER = 'recued_e2e_saved_key_for_one_app';
     {
-      const { createChatInboundTokenStore } = await import('../storage/chat-inbound-token-store.js');
+      const { createChatInboundTokenStore, ensureChatInboundTokenSchema } = await import('../storage/chat-inbound-token-store.js');
+      const { createMcpAppKeyStore } = await import('../mcp-app-keys.js');
       const db = new Database(dbPath);
       try {
+        ensureChatInboundTokenSchema(db);
         createChatInboundTokenStore(db).issueToken({
           value: { label: 'Codex', grants: { recued_listRecipes: true }, concurrency_tier: 3, chat_mode: null },
           now: Date.now(),
           bearer_plaintext: BEARER,
         });
+        // What the server's door records when Codex starts `recued --mcp` with no key.
+        createMcpAppKeyStore(db).noteStarted(appFolder, Date.now());
       } finally { db.close(); }
     }
 
@@ -1293,91 +1267,7 @@ describe('production router', () => {
     expect(saved.status).toBe(0);
     expect(saved.stdout).toContain('now uses contract "Codex"');
     expect(`${saved.stdout}${saved.stderr}${listed.stdout}`).not.toContain(BEARER);
-
-    const second = await runMcpUntilToolsList(dbPath, { env: appEnv });
-    const toolNames = (parseJsonRpcLines(second.stdout).find((response) => response.id === 2) as
-      | { result?: { tools?: Array<{ name?: string }> } } | undefined)?.result?.tools?.map((tool) => tool.name) ?? [];
-    expect(second.timedOut).toBe(false);
-    expect(second.stderr).not.toContain('no contract key');
-    expect(toolNames).toContain('recued_listRecipes');
-    // The contract still filters: only what it grants.
-    expect(toolNames).not.toContain('recipe.run');
-  }, forBoots(2) + forChildren(2));
-
-  it('routes --mcp through the MCP profile context; a token-less boot offers NOTHING', async () => {
-    const dir = makeTmp();
-    const dbPath = join(dir, 'server.db');
-    const tracePath = join(dir, 'mcp-modules.jsonl');
-
-    const result = await runMcpUntilToolsList(dbPath, { loaderTracePath: tracePath });
-    const responses = parseJsonRpcLines(result.stdout);
-    const loaded = readModuleLoads(tracePath);
-    const toolListResponse = responses.find((response) => response.id === 2) as
-      | { result?: { tools?: Array<{ name?: string }> } }
-      | undefined;
-    const toolNames = toolListResponse?.result?.tools?.map((tool) => tool.name) ?? [];
-
-    expect(result.timedOut).toBe(false);
-    expect(result.exitCode).toBe(0);
-    expect(result.stderr).not.toContain('unmigrated-profile');
-    expect(result.stderr).not.toContain('has not migrated profile');
-    expect(result.stderr).toContain('"entrypoint":"bin"');
-    expect(result.stderr).toContain('"profile":"mcp"');
-    expect(result.stderr).toContain('"detail":"./cli-context/mcp.js"');
-    expect(result.stderr).toContain('"phase":"db-open-attempted"');
-    expect(result.stderr).toContain('"phase":"vault-init-complete"');
-    expect(result.stderr).toContain('"phase":"dispatch-mcp"');
-    expect(responses).toContainEqual(expect.objectContaining({ id: 1 }));
-    // D-228 slice 6 — no `--token` on the command line ⇒ no checklist ⇒ nothing
-    // offered. The tools/list call still SUCCEEDS (this is a governed empty
-    // catalog, not a transport error), which is why the assertion is on the
-    // names rather than on an error envelope.
-    expect(toolNames).toEqual([]);
-    // …and the refusal is recoverable rather than a mystery: the CLI says what
-    // to do, on stderr (stdout is the MCP protocol stream).
-    expect(result.stderr).toContain('no contract key was given');
-    expect(result.stderr).toContain('recued mcp-key set');
-    expect(result.stderr).toContain('RECUED_MCP_TOKEN');
-    expect(existsSync(dbPath)).toBe(true);
-    expect(loaded.length).toBeGreaterThan(0);
-    expect(loaded.filter((entry) => profileBoundaryForbiddenLoadedModule(entry, {
-      allowedContexts: ['mcp'],
-      allowCompositionBin: true,
-      allowMcpServer: true,
-    }))).toEqual([]);
-  }, forBoots(1));
-
-  // ⛔ stdout IS the MCP stream on stdio, so every line on it must be JSON-RPC.
-  // The other --mcp cases pass `--db`, which never announces a new realm, and
-  // their reader skips non-JSON lines, so a first run that printed "[recued]
-  // creating a new realm database at …" ahead of the `initialize` reply passed
-  // them all. This boot has no `--db`: it creates the realm at the standard path
-  // and must say so on stderr.
-  it('a first --mcp run that creates the realm keeps stdout to JSON-RPC', async () => {
-    const dir = makeTmp();
-    const result = await runMcpUntilToolsList(null, {
-      env: {
-        HOME: dir,
-        XDG_DATA_HOME: join(dir, 'data'),
-        LOCALAPPDATA: join(dir, 'appdata'),
-        DB_PATH: '',
-      },
-    });
-    const lines = result.stdout.split('\n').filter(Boolean);
-    const notJson = lines.filter((line) => {
-      try {
-        JSON.parse(line);
-        return false;
-      } catch {
-        return true;
-      }
-    });
-
-    expect(result.timedOut).toBe(false);
-    expect(parseJsonRpcLines(result.stdout)).toContainEqual(expect.objectContaining({ id: 2 }));
-    expect(notJson).toEqual([]);
-    expect(result.stderr).toContain('[recued] creating a new realm database at');
-  }, forBoots(1));
+  }, forChildren(2));
 
   it('routes archive through the archive profile context and preserves archive flags', () => {
     const dir = makeTmp();

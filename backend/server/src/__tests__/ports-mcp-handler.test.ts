@@ -753,6 +753,49 @@ describe('createMcpPortHandler', () => {
     expect(idle.slice(1).some((stream) => stream.writableEnded)).toBe(false);
   });
 
+  /** ⛔ D-411 — a 2025-era stream can resume (MCP's `Last-Event-ID`): the port is
+   *  handed the id the client heard last, the stream's opening carries the port's
+   *  cursor, and each frame its own id, so a notice sent while the client was away
+   *  is told when it comes back instead of lost. */
+  it('hands the port Last-Event-ID, puts its cursor on the endpoint event and an id on each frame', async () => {
+    let handed: string | undefined;
+    let later: ((frame: { jsonrpc: '2.0'; method: string; params?: Record<string, unknown> }, eventId?: string) => void) | undefined;
+    const handler = createMcpPortHandler({
+      verifier: (tok) => tok === 'mcp-1',
+      limiter: createRateLimiter({ capacity: 60, refill_window_ms: 60_000 }),
+      per_ip_limiter: createRateLimiter({ capacity: 100_000, refill_window_ms: 60_000 }),
+      dispatch: async () => null,
+      subscriptions: {
+        open: async () => { throw new Error('not used'); },
+        openLegacy: (input) => {
+          handed = input.lastEventId;
+          // Sent while the port opens: it must still follow the endpoint event.
+          input.send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+          later = input.send;
+          return { close: () => undefined, cursor: 'r1.5' };
+        },
+      },
+    });
+    const res = new FakeRes();
+    await handler(
+      buildReq({
+        method: 'GET',
+        headers: { authorization: 'Bearer mcp-1', accept: 'text/event-stream', 'last-event-id': 'r1.1.2.mcpact_x' },
+      }),
+      res as unknown as ServerResponse,
+    );
+    later!({ jsonrpc: '2.0', method: 'notifications/recued/action-status', params: { action_ref: 'mcpact_x' } }, 'r1.9.3.mcpact_x');
+    // An id that could break the stream is never written.
+    later!({ jsonrpc: '2.0', method: 'notifications/recued/action-status', params: {} }, 'r1.9\nevent: forged');
+    expect(handed).toBe('r1.1.2.mcpact_x');
+    const events = (res.body ?? '').split('\n\n').filter(Boolean);
+    expect(events[0]).toMatch(/^id: r1\.5\nevent: endpoint\ndata: \/mcp\?sessionId=/);
+    expect(events[1]).toBe('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}');
+    expect(events[2]).toBe('id: r1.9.3.mcpact_x\nevent: message\ndata: {"jsonrpc":"2.0","method":"notifications/recued/action-status","params":{"action_ref":"mcpact_x"}}');
+    expect(events[3]).toBe('event: message\ndata: {"jsonrpc":"2.0","method":"notifications/recued/action-status","params":{}}');
+    expect(res.body).not.toContain('forged');
+  });
+
   it('returns 405 on unsupported methods', async () => {
     const { handler } = buildHandler();
     const res = new FakeRes();

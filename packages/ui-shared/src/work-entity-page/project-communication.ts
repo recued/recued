@@ -1,7 +1,8 @@
 import { e } from '../template.js';
 
 export interface ProjectCommunicationView {
-  mail_available: boolean; chat: { available: boolean; busy?: boolean; error?: string }; busy: boolean;
+  /** D-408 — `chat.continues`: the project's Chat has history, so the button reads "Continue in Chat". */
+  mail_available: boolean; chat: { available: boolean; busy?: boolean; error?: string; continues?: boolean }; busy: boolean;
   chooser: boolean; phase: 'idle' | 'loading' | 'ready' | 'opening'; selected: string;
   choices: readonly { key: string; label: string; email?: string; reason?: string; merged?: boolean }[];
   error?: string; notice?: string;
@@ -38,7 +39,7 @@ export const renderProjectCommunication = (view: ProjectCommunicationView | unde
   return `<section class="project-work-section" aria-label="Project communication" data-project-communication>
     <div class="project-work-actions">
       ${view.mail_available ? `<button type="button" data-action="project-communication-mail" data-project-focus="project-mail"${desktopRecipient ? ' aria-haspopup="dialog"' : ''}${disabled}>${view.phase === 'loading' && !desktopRecipient ? 'Checking project…' : 'Draft status email'}</button>` : ''}
-      ${view.chat.available ? `<button type="button" data-action="project-communication-chat" data-project-focus="project-chat"${disabled}>${view.chat.busy ? 'Checking project…' : 'Chat about project'}</button>` : ''}
+      ${view.chat.available ? `<button type="button" data-action="project-communication-chat" data-project-focus="project-chat"${disabled}>${view.chat.busy ? 'Checking project…' : view.chat.continues ? 'Continue in Chat' : 'Chat about project'}</button>` : ''}
     </div>
     ${view.chat.error ? `<p role="alert">${e(view.chat.error)}</p>` : ''}${view.error && !(desktopRecipient && view.chooser) ? `<p role="alert">${e(view.error)}</p>` : ''}
     ${view.notice ? `<p role="status">${e(view.notice)}</p>` : ''}

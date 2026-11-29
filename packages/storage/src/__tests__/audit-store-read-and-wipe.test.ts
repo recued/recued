@@ -4,12 +4,11 @@
  *  methods in `packages/storage/src/audit.ts`. The bridge-dispatcher scan and
  *  the export ordering were already well defended; these five were not.
  *
- *  ⛔ SCOPE NOTE. Six sibling methods — `clearOlderThan`, `clearByRecipe`,
- *  `clearOldestEntries`, `clearOldestActivities`, `countReserveEntries`,
- *  `countReserveActivities` — are deliberately NOT covered here, because a
- *  call-path census found they have no production caller at all: they are
- *  implemented, forwarded by two wrappers, stubbed in ~15 test doubles, and
- *  invoked by nothing. See the sweep note on the interface in `audit.ts`. */
+ *  ⛔ SCOPE NOTE. The six sibling methods a call-path census found no caller
+ *  for (`clearOlderThan`, `clearByRecipe`, `clearOldestEntries`,
+ *  `clearOldestActivities`, `countReserveEntries`, `countReserveActivities`)
+ *  were left out here, then deleted 2026-11-29 (D-403); see the note on the
+ *  interface in `audit.ts`. */
 
 import { describe, expect, it } from 'vitest';
 

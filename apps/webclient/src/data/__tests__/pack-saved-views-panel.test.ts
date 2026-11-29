@@ -86,6 +86,7 @@ const mount = (views: SavedDataView[], update = vi.fn()) => {
       getAttribute: (k: string) => k === 'data-view-action' ? action
         : k === 'data-view-id' ? id : null,
       hasAttribute: (k: string) => k === 'data-view-action' || k === 'data-view-id',
+      focus: () => undefined,
     };
     control.closest = (sel: string) => (sel === '[data-view-action]' ? control : null);
     for (const node of walk(root)) {

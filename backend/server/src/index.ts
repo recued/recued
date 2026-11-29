@@ -39,9 +39,6 @@ export {
 } from './server-executor.js';
 export { handleExecute, type ExecuteHandlerDeps } from './execute-handler.js';
 
-// MCP stdio tool server
-export { startMCPServer } from './mcp-server.js';
-
 // Daemon lifecycle
 export { daemonStart, daemonStop, daemonStatus, daemonRestart } from './daemon.js';
 

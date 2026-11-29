@@ -7,6 +7,77 @@ checkpoint was cut. One entry per published export; the machine-readable
 provenance for each — source commit, tree, payload digest, and what was omitted
 — lives in `.recued-public-export.json`.
 
+## 26.11.29 — 2026-11-29
+
+46 commits since 26.11.28.
+
+An AI app that starts `recued --mcp` now works through the Recued already running on your computer,
+as an app that connects over the network does: it gets every tool its contract grants, sees a tool
+you grant later without restarting, and is told when a change it asked for completes, on Windows
+too. An MCP server with its own private HTTPS certificate, such as OfficeRoutines on another
+computer, can be added from its setup file. A record's "Chat about this" says "Continue in Chat"
+once its Chat has history, and saved views, contacts and projects fit a desktop screen better.
+
+### Before you update
+
+- **`recued --mcp` now needs Recued running.** With Recued stopped it used to start a reduced copy
+  of Recued. Now it waits a few seconds for Recued to answer, or up to 30 while Recued is starting
+  or updating. Otherwise it tells the app that Recued is not running and how to start it. Recued
+  starts when you log in unless you turned that off.
+- **An app that starts `recued --mcp` with no key needs a saved key.** It used to get no tools. Now
+  it is told why, and Recued lists the app, so `recued mcp-key set` can offer it.
+- **"Import MCP setup file" needs your server on this release.** The web app offers it on every
+  server, and an older server saves the connection without its certificate authority, so the
+  connection cannot reach its MCP server until you update.
+
+### Added
+
+- **`recued --mcp` uses your running Recued.** Each message an AI app sends through
+  `recued --mcp` goes to the Recued running on that computer, through a door only your account can
+  open: a socket file on a Mac or Linux, and on Windows a pipe that proves itself before anything is
+  sent. The app gets the same tools, contract check and approvals as an app that connects over the
+  network. Every tool the contract grants works, a tool granted later appears without restarting the
+  app, and the app starts at once.
+- **Notices through `recued --mcp`.** An app is told when a change it asked for is approved and
+  completes, and when a recipe it started calls back. A notice sent while the app's connection was
+  down, such as while Recued restarted, reaches it when it reconnects. An app that connects over the
+  network and resumes its stream from the last event it received gets the same.
+- **Import an MCP setup file.** In Connections → Apps & APIs, a new MCP connection over Server-Sent
+  Events offers "Import MCP setup file". OfficeRoutines makes one for a server with its own private
+  HTTPS certificate. Importing it fills in the address, the key and the certificate authority, and
+  Recued trusts that certificate authority for that address only. "Use system certificate trust"
+  goes back to your computer's usual certificates.
+- **"Continue in Chat" on records.** A contact's, event's, project's, booking's or commitment's
+  "Chat about this" reads "Continue in Chat" once its Chat has history, as an email's does. Either
+  label opens the same Chat.
+
+### Changed
+
+- **Saved views on a desktop.** Reviewing, copying and managing saved views, and comparing two
+  competing changes to one, open in dialogs. Groups of saved views sit side by side, and their
+  alerts sit in Data's toolbar, which is now one row.
+- **Contacts on a desktop.** Two possible duplicates are compared side by side, a decision to keep
+  two contacts apart stays in view, the controls for importing from a file or a CRM stay beside the
+  review, and the editor's fields line up.
+- **Projects on a desktop.** A project's tasks and notes switch in place, and its task controls and
+  attention summary take less room.
+- **Records keep their change history and drop old delivery receipts.** Each record's change history
+  stays, and Settings → Server → Storage shows it as "Records change history". The delivery receipts
+  of a change that finished delivering more than 30 days ago are deleted.
+- **Schedules and triggers keep less bookkeeping.** What a deleted or replaced schedule or trigger
+  left is cleared, as are a schedule's past runs after 30 days and a trigger's seen events after 90,
+  never one an approval still needs. So the very same event delivered again more than 90 days later
+  runs again.
+
+### Fixed
+
+- **A file sent to a Reception drop link is kept while it is being saved.** A clean-up for disk
+  space could delete it before its request was recorded. A clean-up now keeps anything written in
+  the last hour.
+- **Recued waits out Gmail's quota when it checks whether an email went out.** When Gmail refused
+  for quota, that check failed at once, so Recued could ask "Did this email go out?" where your Sent
+  folder would have answered. It now waits briefly and reads again.
+
 ## 26.11.28 — 2026-11-28
 
 160 commits since 26.11.26.

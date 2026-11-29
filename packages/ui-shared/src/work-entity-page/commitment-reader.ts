@@ -37,7 +37,8 @@ export interface WorkEntityCommitmentView {
   follow_up?: { available: boolean; busy?: boolean; checking?: boolean; error?: string; message?: string };
   related?: CommitmentRelatedView;
   copy?: WorkReaderCopyView;
-  chat?: { available: boolean; busy?: boolean; error?: string };
+  /** D-408 — `continues`: the commitment's Chat has history, so the button reads "Continue in Chat". */
+  chat?: { available: boolean; busy?: boolean; error?: string; continues?: boolean };
   project_link?: { title: string; linked: boolean };
 }
 
@@ -54,7 +55,7 @@ export const renderCommitmentReader = (view: WorkEntityCommitmentView, context: 
   const tools = view.copy || view.chat?.available ? `<div class="work-entity-note-display" role="group" aria-label="Commitment tools">
         ${view.copy ? `<button type="button" data-action="work-copy-details" data-commitment-focus="copy-details"${view.copy.disabled ? ' aria-disabled="true"' : ''}>${view.copy.busy === 'details' ? 'Copying…' : 'Copy summary'}</button>
           <button type="button" data-action="work-copy-link" data-commitment-focus="copy-link"${view.copy.disabled ? ' aria-disabled="true"' : ''}${view.copy.can_link ? '' : ' disabled'}>${view.copy.busy === 'link' ? 'Copying…' : 'Copy link'}</button>` : ''}
-        ${view.chat?.available ? `<button type="button" data-action="chat-about-commitment" data-commitment-focus="chat"${blocked}${view.chat.busy ? ' disabled aria-busy="true"' : ''}>${view.chat.busy ? 'Checking commitment…' : 'Chat about this'}</button>` : ''}
+        ${view.chat?.available ? `<button type="button" data-action="chat-about-commitment" data-commitment-focus="chat"${blocked}${view.chat.busy ? ' disabled aria-busy="true"' : ''}>${view.chat.busy ? 'Checking commitment…' : view.chat.continues ? 'Continue in Chat' : 'Chat about this'}</button>` : ''}
       </div>` : '';
   const status = `<p data-commitment-status role="status" tabindex="-1" class="work-entity-commitment-status${entity.lifecycle_state === 'pending' && entity.due_status === 'overdue' ? ' is-overdue' : ''}">${e(commitmentStatusLabel(entity))}</p>`;
   const metadata = `<dl class="work-entity-commitment-meta">${meta('With', view.counterparty_label)}${meta('Deadline', commitmentDeadlineLabel(entity))}${meta('Source', context.source_label)}

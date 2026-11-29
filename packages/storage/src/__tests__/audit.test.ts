@@ -147,28 +147,6 @@ describe('AuditLogStore', () => {
     expect(limited[0].run_id).toBe('r4');
   });
 
-  it('clearOlderThan removes entries before cutoff', async () => {
-    await store.append(mkEntry({ run_id: 'old', started_at: 100 }));
-    await store.append(mkEntry({ run_id: 'mid', started_at: 500 }));
-    await store.append(mkEntry({ run_id: 'new', started_at: 1000 }));
-    const deleted = await store.clearOlderThan(600);
-    expect(deleted).toBe(2);
-    expect(await store.size()).toBe(1);
-    expect((await store.get('new'))?.run_id).toBe('new');
-    expect(await store.get('old')).toBe(null);
-    expect(await store.get('mid')).toBe(null);
-  });
-
-  it('clearByRecipe removes entries for one recipe only', async () => {
-    await store.append(mkEntry({ run_id: 'a', recipe_id: 'foo' }));
-    await store.append(mkEntry({ run_id: 'b', recipe_id: 'bar' }));
-    await store.append(mkEntry({ run_id: 'c', recipe_id: 'foo' }));
-    const deleted = await store.clearByRecipe('foo');
-    expect(deleted).toBe(2);
-    expect(await store.size()).toBe(1);
-    expect((await store.get('b'))?.recipe_id).toBe('bar');
-  });
-
   it('exportAll returns all entries newest-first', async () => {
     await store.append(mkEntry({ run_id: 'a', started_at: 100 }));
     await store.append(mkEntry({ run_id: 'b', started_at: 300 }));
@@ -689,19 +667,6 @@ describe('AuditLogStore — audit-entry reserve field', () => {
 });
 
 describe('AuditLogStore — retention skips reserve rows', () => {
-  it('clearOlderThan skips reserve rows', async () => {
-    const store = createAuditLogStore(createInMemoryCollection<AuditEntry>());
-    await store.append(mkEntry({ run_id: 'old-user', started_at: 100, reserve: false }));
-    await store.append(mkEntry({ run_id: 'old-reserve', started_at: 100, reserve: true }));
-    await store.append(mkEntry({ run_id: 'new-user', started_at: 1000 }));
-
-    const removed = await store.clearOlderThan(500);
-    expect(removed).toBe(1);
-    expect(await store.get('old-user')).toBeNull();
-    expect(await store.get('old-reserve')).not.toBeNull();
-    expect(await store.get('new-user')).not.toBeNull();
-  });
-
   it('auto-trim never evicts reserve rows even past maxEntries', async () => {
     const backing = createInMemoryCollection<AuditEntry>();
     const store = createAuditLogStore(backing, undefined, { maxEntries: 2 });
@@ -724,60 +689,5 @@ describe('AuditLogStore — retention skips reserve rows', () => {
     expect(ids).toContain('u3');
     expect(ids).toContain('u2');
     expect(ids).not.toContain('u1');
-  });
-
-  it('clearOldestEntries returns oldest non-reserve first', async () => {
-    const store = createAuditLogStore(createInMemoryCollection<AuditEntry>());
-    await store.append(mkEntry({ run_id: 'u1', started_at: 100 }));
-    await store.append(mkEntry({ run_id: 'r1', started_at: 50, reserve: true }));
-    await store.append(mkEntry({ run_id: 'u2', started_at: 200 }));
-
-    const removed = await store.clearOldestEntries(10);
-    expect(removed).toBe(2);
-    expect(await store.get('r1')).not.toBeNull();
-    expect(await store.get('u1')).toBeNull();
-    expect(await store.get('u2')).toBeNull();
-  });
-
-  it('clearOldestActivities skips reserve activities', async () => {
-    const store = createAuditLogStore(createInMemoryCollection<AuditEntry>());
-    await store.logActivity({ activity_id: 'u1', timestamp: 100, action: 'install', target: 't' });
-    await store.logActivity({ activity_id: 'r1', timestamp: 50, action: 'pressure_state_change', target: 'cache' });
-    await store.logActivity({ activity_id: 'u2', timestamp: 200, action: 'install', target: 't' });
-
-    const removed = await store.clearOldestActivities(10);
-    expect(removed).toBe(2);
-    const survivors = (await store.listActivities()).map((e) => e.activity_id);
-    expect(survivors).toContain('r1');
-    expect(survivors).not.toContain('u1');
-    expect(survivors).not.toContain('u2');
-  });
-
-  it('countReserveEntries + countReserveActivities expose reserve totals', async () => {
-    const store = createAuditLogStore(createInMemoryCollection<AuditEntry>());
-    await store.append(mkEntry({ run_id: 'r1', reserve: true }));
-    await store.append(mkEntry({ run_id: 'u1' }));
-    await store.logActivity({ activity_id: 'a-r', timestamp: 1, action: 'quota_exceeded', target: 't' });
-    await store.logActivity({ activity_id: 'a-u', timestamp: 2, action: 'install', target: 't' });
-
-    expect(await store.countReserveEntries()).toBe(1);
-    expect(await store.countReserveActivities()).toBe(1);
-  });
-
-  it('clearOldestEntries with limit 0 returns 0 and removes nothing', async () => {
-    const store = createAuditLogStore(createInMemoryCollection<AuditEntry>());
-    await store.append(mkEntry({ run_id: 'u1', started_at: 100 }));
-    expect(await store.clearOldestEntries(0)).toBe(0);
-    expect(await store.get('u1')).not.toBeNull();
-  });
-
-  it('clearByRecipe also removes reserve entries (explicit user intent)', async () => {
-    const store = createAuditLogStore(createInMemoryCollection<AuditEntry>());
-    await store.append(mkEntry({ run_id: 'u', recipe_id: 'foo' }));
-    await store.append(mkEntry({ run_id: 'r', recipe_id: 'foo', reserve: true }));
-
-    const removed = await store.clearByRecipe('foo');
-    expect(removed).toBe(2);
-    expect(await store.size()).toBe(0);
   });
 });

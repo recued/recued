@@ -320,6 +320,12 @@ const makeFakeHost = () => {
     };
     fire('input', { target: el, type: 'input' });
   };
+  const mcpSetupFile = (file: File): void => {
+    fire('change', {
+      type: 'change',
+      target: { dataset: { mcpSetupFile: '' }, files: [file] },
+    });
+  };
   return {
     host: host as unknown as HTMLElement,
     getHtml: () => html,
@@ -346,6 +352,7 @@ const makeFakeHost = () => {
     click,
     field,
     guideUrl,
+    mcpSetupFile,
   };
 };
 
@@ -1427,6 +1434,36 @@ describe('D-165 P3 connections enrollment panel — list', () => {
 });
 
 describe('D-228 MCP enrollment — generated-pack install scope', () => {
+  it('imports the endpoint, bearer, and origin-bound private CA from an OfficeRoutines setup file', async () => {
+    const rig = mountPanel({ connections: [connection('officeroutines', { kind: 'mcp', subtype: 'sse' })] });
+    await rig.mount.whenLoaded();
+    rig.click({ action: 'connections-open-add' });
+    rig.click({ action: 'connections-pick-kind', kind: 'mcp' });
+    rig.click({ action: 'connections-pick-subtype', subtype: 'sse' });
+    const endpoint = 'https://office.example.test:8443/mcp';
+    const token = 'ab'.repeat(32);
+    const ca = '-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n';
+    rig.mcpSetupFile(new File([JSON.stringify({
+      format: 'officeroutines-mcp-v1', endpoint, bearer_token: token, ca_pem: ca,
+    })], 'office-routines-mcp.json'));
+    await tick(20);
+    rig.field('config.endpoint', 'https://another.example.test:8443/mcp');
+    rig.click({ action: 'connections-submit-form' });
+    await tick();
+    expect(rig.calls.runEnroll).not.toHaveBeenCalled();
+    rig.field('config.endpoint', endpoint);
+    rig.click({ action: 'connections-submit-form' });
+    await tick(20);
+    expect(rig.calls.runEnroll).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      kind: 'mcp',
+      subtype: 'sse',
+      name: 'officeroutines-2',
+      config: { endpoint, mcp_tls: { origin: 'https://office.example.test:8443', ca_pem: ca } },
+      auth: { type: 'bearer', token },
+    }));
+    rig.mount.dispose();
+  });
+
   const previewRows = [{
     op: 'create_issue_a1b2c3d4',
     tool: 'create_issue',

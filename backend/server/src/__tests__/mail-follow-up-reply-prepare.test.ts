@@ -1,6 +1,6 @@
 /** D-408 slice 4 — a reply watch that prepares the answer in the thread's Chat: once, read-only, with an alert that
- *  links to the Chat once it has answered. Through the real reply-watch service and stores, with the Chat faked at
- *  its edges (link, send, answered). */
+ *  links to the Chat once it has answered and names the reply it read. Through the real reply-watch service and
+ *  stores, with the Chat faked at its edges (link, send, answered). */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NotificationBlock } from '@recued/notification';
 import { createMailFollowUpFixture } from './fixtures/mail-follow-up-fixture.js';
@@ -11,10 +11,13 @@ import {
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 
-const setup = async (prepare = true) => {
+type Fixture = ReturnType<typeof createMailFollowUpFixture>;
+/** `before` runs once the watch exists and before the store is made, as an older server's rows would be there. */
+const setup = async (prepare = true, before?: (db: Fixture['db'], watchId: string) => void) => {
   const f = createMailFollowUpFixture(); cleanup.push(f.dispose);
   const request = { ...f.request(), ...(prepare ? { prepare_in_chat: true } : {}) };
   const watch = await f.service.start(request, 'paired-owner');
+  before?.(f.db, watch.id);
   const preps = createMailFollowUpReplyPrepareStore(f.db);
   const send = vi.fn(async () => ({ turn_id: 'turn-1' }));
   const notify = vi.fn<NotificationBlock['notify']>(async () => {});
@@ -46,8 +49,34 @@ describe('preparing a reply in the thread\'s Chat', () => {
     await f.runtime.tick(); await f.runtime.tick();
     expect(f.notify).toHaveBeenCalledTimes(1);
     expect(f.notify.mock.calls[0]![0]).toMatchObject({ title: 'Reply ready to review', link_url: 'https://owner.example.test/#chat/session/chat-1' });
+    // The reply the turn read, by its ids only, so the owner's Telegram or Slack reply to the alert reads it (slice 7b).
+    expect(f.notify.mock.calls[0]![0].mail_ref).toEqual({ slug: replied.reply_ref!.slug, record_id: replied.reply_ref!.record_id });
     expect(f.notify.mock.calls[0]![2]).toMatchObject({ ui_link_url: '#chat/session/chat-1' });
     expect(f.preps.get(f.watch.id)).toMatchObject({ state: 'notified', chat_session_id: 'chat-1', turn_id: 'turn-1' });
+  });
+
+  it('upgrades a 26.11.28 table to a new one\'s columns, and a preparation it kept alerts naming no reply', async () => {
+    // The table as 26.11.28 made it, holding an answered preparation whose alert has not gone out.
+    const f = await setup(true, (db, watchId) => {
+      db.exec(`CREATE TABLE mail_follow_up_reply_preparations (
+        watch_id TEXT PRIMARY KEY REFERENCES mail_follow_ups(id) ON DELETE CASCADE,
+        reply_key TEXT NOT NULL, state TEXT NOT NULL, chat_session_id TEXT, turn_id TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      )`);
+      db.prepare(`INSERT INTO mail_follow_up_reply_preparations (watch_id,reply_key,state,chat_session_id,turn_id,created_at,updated_at)
+        VALUES (?,'26.11.28-key','answered','chat-1','turn-1',0,0)`).run(watchId);
+    });
+    const columns = (db: Fixture['db']) =>
+      (db.prepare('PRAGMA table_info(mail_follow_up_reply_preparations)').all() as { name: string; type: string }[])
+        .map(column => `${column.name} ${column.type}`);
+    expect(columns(f.db)).toEqual(columns((await setup()).db));
+    await receive(f);
+    await f.runtime.tick();
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.notify).toHaveBeenCalledTimes(1);
+    expect(f.notify.mock.calls[0]![0]).toMatchObject({ title: 'Reply ready to review', link_url: 'https://owner.example.test/#chat/session/chat-1' });
+    expect(f.notify.mock.calls[0]![0]).not.toHaveProperty('mail_ref');
+    expect(f.preps.get(f.watch.id)).toMatchObject({ state: 'notified', reply_slug: null, reply_record_id: null });
   });
 
   it('does nothing for a watch not set to prepare, while paused, or once the owner who turned it on is revoked', async () => {

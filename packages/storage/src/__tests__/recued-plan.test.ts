@@ -168,25 +168,13 @@ describe('D-145 PB2 — RecuedPlanStore.list filters', () => {
   });
 });
 
-describe('D-145 PB2 — RecuedPlanStore.delete + clearOlderThan + clearAll', () => {
+describe('D-145 PB2 — RecuedPlanStore.delete + clearAll', () => {
   it('delete returns true on hit / false on miss', async () => {
     const store = createRecuedPlanStore(createInMemoryCollection<RecuedPlan>());
     await store.append(buildBasePlan());
     expect(await store.delete('plan-001')).toBe(true);
     expect(await store.delete('plan-001')).toBe(false);
     expect(await store.size()).toBe(0);
-  });
-
-  it('clearOlderThan drops by started_at cutoff', async () => {
-    const store = createRecuedPlanStore(createInMemoryCollection<RecuedPlan>());
-    await store.append(buildBasePlan({ plan_id: 'old', started_at: 100 }));
-    await store.append(buildBasePlan({ plan_id: 'mid', started_at: 500 }));
-    await store.append(buildBasePlan({ plan_id: 'new', started_at: 1_000 }));
-    const removed = await store.clearOlderThan(500);
-    expect(removed).toBe(1);
-    expect(await store.size()).toBe(2);
-    expect(await store.get('old')).toBeNull();
-    expect(await store.get('mid')).not.toBeNull();
   });
 
   it('clearAll empties the store', async () => {

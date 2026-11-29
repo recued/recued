@@ -96,6 +96,7 @@ const HOLD_WORDS: Record<StorageKindHold, string> = {
   not_yet: 'Not yet',
   once: 'Kept so nothing happens twice',
   visitor_record: 'Kept: each is a booking or the sealed record of what a visitor sent',
+  history: 'Kept: your records\' history, which payments and refunds are checked against',
 };
 
 /** The date a kind is purged by, in the form's legend and the preview. */

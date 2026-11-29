@@ -117,9 +117,17 @@ describe('D-403 slice 1 — what takes space, by kind', () => {
     expect(byKind.shared).toMatchObject({ group: 'yours', bytes: 700, hold: 'yours' });
     expect(byKind.knowledge).toBeUndefined(); // no knowledge store on this database
     expect(kinds.some((kind) => kind.kind === 'vault')).toBe(false);
-    // Grouped as the view shows them: records, then activity, assets, the copies, and the owner's own (shared
-    // data; slice 5: the records kept so nothing happens twice, which the work store's boot repairs start).
-    expect(kinds.map((kind) => kind.group)).toEqual(['records', 'activity', 'assets', 'copies', 'yours', 'yours']);
+    // 2026-11-28 — what changed in each record, every pack's: one entry per save, shown and never purged (each
+    // record's history, which payments and refunds are checked against). Only its delivery receipts go.
+    expect(byKind.records_history).toMatchObject({ group: 'records', label: 'Records change history', items: 2,
+      item_words: 'changes', oldest_at: NOW - 90 * DAY, added_30d: 1, hold: 'history' });
+    expect(byKind.records_history!.purge).toBeUndefined();
+    await expect(w.storage.preview('records_history', NOW - 30 * DAY)).rejects.toMatchObject({ code: 'not_purgeable' });
+    // Grouped as the view shows them: records (the kinds, then their history), then activity, assets, the copies,
+    // and the owner's own (shared data; slice 5: the records kept so nothing happens twice, which the work
+    // store's boot repairs start).
+    expect(kinds.map((kind) => kind.group)).toEqual(['records', 'records', 'activity', 'assets', 'copies', 'yours', 'yours']);
+    expect(kinds.slice(0, 2).map((kind) => kind.kind)).toEqual([METRICS, 'records_history']);
     expect(byKind.kept_once).toMatchObject({ hold: 'once' });
     expect(database.file_bytes).toBeGreaterThan(0);
     expect(database.free_bytes).toBeGreaterThanOrEqual(0);

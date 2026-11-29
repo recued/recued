@@ -92,6 +92,57 @@ test('wide Projects shows tasks alongside attention and restores a filtered task
   } finally { f.dispose(); }
 });
 
+test('desktop attention fits three scopes and keeps source warnings visible with totals help closed', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 800 });
+  const f = await boot(page, fixture => {
+    fixture.updateProject('project-one', {
+      title: 'Client onboarding',
+      description: 'Coordinate the client handoff and review the remaining work.',
+      target_completion_at: Date.parse('2026-11-15'),
+    });
+    fixture.attentionReply({ coverage: {
+      issues: [{ kind: 'task', source_label: 'Operations', reason: 'incomplete' }], omitted: 0,
+    } });
+  });
+  try {
+    const panel = attention(page);
+    const about = panel.getByText('About these totals', { exact: true });
+    const scopeExplanation = panel.getByText('All explicitly linked work saved on this server.', { exact: false });
+    const dateExplanation = panel.getByText('Due soon covers the next 7 days', { exact: false });
+    const warning = panel.getByText('Operations: saved coverage is incomplete.', { exact: true });
+    const commitments = overview(page).getByRole('region', { name: 'Blocking commitments', exact: true });
+    await expect(scopeExplanation).toBeHidden();
+    await expect(dateExplanation).toBeHidden();
+    await expect(warning).toBeInViewport({ ratio: 0.99 });
+    await expect(commitments.getByRole('button', { name: 'Link existing', exact: true })).toBeInViewport({ ratio: 0.99 });
+
+    await page.setViewportSize({ width: 1280, height: 620 });
+    for (const name of ['14 Overdue tasks', '2 Due soon', '3 Blockers']) {
+      await expect(panel.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 0.99 });
+    }
+    await about.press('Enter');
+    await expect(scopeExplanation).toBeVisible();
+    await expect(dateExplanation).toContainText('America/Los_Angeles');
+
+    f.hold('work_entity.project.attention', 'project-one');
+    const refresh = panel.getByRole('button', { name: 'Refresh attention', exact: true });
+    await refresh.click();
+    await expect.poll(f.waiting).toBe(true);
+    await about.focus();
+    f.release();
+    await expect(refresh).toBeEnabled();
+    await expect(scopeExplanation).toBeVisible();
+    await expect(about).toBeFocused();
+
+    await page.setViewportSize({ width: 390, height: 900 });
+    await expect(about).toHaveCount(0);
+    await expect(panel.getByRole('heading', { name: 'Needs attention', exact: true })).toBeFocused();
+    await expect(scopeExplanation).toBeVisible();
+    await expect(panel.getByText('Upcoming dates include today', { exact: false })).toBeVisible();
+    expect(f.writes).toEqual([]);
+  } finally { f.dispose(); }
+});
+
 test('complete attention totals and the copied update remain independent of project search and task filters', async ({ page }, info) => {
   await clipboard(page); const f = await boot(page);
   try {

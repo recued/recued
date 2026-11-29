@@ -40,6 +40,9 @@ export const MERGE_RECOVERY_STYLES = `
 .contact-merge-history li,.contact-merge-group { border:1px solid var(--border); border-radius:12px; padding:16px; overflow-wrap:anywhere; }
 .contact-merge-history li { display:flex; align-items:center; justify-content:space-between; gap:16px; }
 .contact-merge-history p + p { margin-top:6px; }
+.contact-merge-separation,
+.contact-merge-separation-review,
+.contact-merge-separation-decision { display:grid; gap:16px; min-width:0; }
 .contact-merge-groups { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
 .contact-merge-group ul { padding-left:20px; margin-bottom:0; }
 .contact-merge-links { display:grid; gap:12px; }
@@ -49,6 +52,36 @@ export const MERGE_RECOVERY_STYLES = `
 .contact-merge-recovery [role=alert] { color:var(--danger,#b42318); }
 .contact-merge-recovery [role=status] { padding:12px; border:1px solid var(--border); border-radius:10px; }
 @media(max-width:600px) { .contact-merge-groups,.contact-merge-links label { grid-template-columns:1fr; } .contact-merge-history li { align-items:stretch; flex-direction:column; } }
+@media (min-width:1280px) and (hover:hover) and (pointer:fine) {
+  .contact-merge-separation {
+    grid-template-columns: minmax(0,1fr) 15.5rem;
+    align-items: start;
+  }
+  .contact-merge-separation-decision {
+    position: sticky;
+    top: var(--wc-space-md,16px);
+    gap: 12px;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--wc-radius-lg,12px);
+    background: var(--surface-subtle);
+    overflow-wrap: anywhere;
+  }
+  .contact-merge-separation .contact-merge-separation-decision > .data-contact-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0,1fr);
+    gap: 8px;
+    margin: 0;
+  }
+  .contact-merge-separation-decision .data-contact-toolbar .data-button[data-action="merge-recovery-separate"] {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .contact-merge-separation-decision .data-contact-toolbar .data-button[data-action="merge-recovery-separate"]:hover:not(:disabled) {
+    filter: brightness(1.07);
+  }
+}
 `;
 
 /** Read previews retire on navigation. Writes are never retried automatically. */
@@ -139,14 +172,32 @@ export const createContactMergeRecovery = (callers: ContactMergeRecoveryCallers 
       let body: string;
       if (receipt) body = `${receiptNotice ? `<p role="alert">${escape(receiptNotice)}</p>` : ""}<p role="status">The individual contact records are available. Open each one to review its details.</p><ul>${receipt.map(contact => `<li><a href="${escape(serializeShellRoute('data', 'contact', contact.email))}">${escape(label(contact))}</a> · ${escape(address(contact.email))}</li>`).join('')}</ul>${button('back', 'Back to merged history')}`;
       else if (preview) {
-        const person = (email: string) => label([...preview!.separating, ...preview!.remaining].find(contact => contact.email === email)!);
+        const { separating, remaining, links, merged_email, survivor_email } = preview;
+        const contacts = [...separating, ...remaining];
+        const person = (email: string) => label(contacts.find(contact => contact.email === email)!);
         const group = (title: string, records: ContactRecord[]) => `<section class="contact-merge-group"><h4>${title}</h4><ul>${records.map(contact => `<li>${escape(label(contact))}<br><span class="data-row-subtle">${escape(address(contact.email))}</span></li>`).join('')}</ul></section>`;
-        body = `<p>Review the two people and their connected records before separating. A merged branch stays together.</p>
-          <div class="contact-merge-groups">${group('Contact to separate', preview.separating)}${group('Remaining contact', preview.remaining)}</div>
-          <p>Field values and email aliases stay with the contacts where they were recorded. Later edits stay with the contact that received them. Notes and links moved by the original merge stay with their current contact.</p>
-          ${preview.links.length ? `<section class="contact-merge-links"><h4>Who owns each connected record?</h4><p>Selections start with current ownership. Choose a different person where needed.</p>${preview.links.map((link, index) => `<label><span>${escape(vendorName(link.entry.vendor))}${link.connection_name ? ` · ${escape(link.connection_name)}` : ''} · ${escape(link.entry.platform_id)}</span><select class="data-input" data-merge-recovery-link="${index}" data-merge-recovery-focus="link-${index}"${busy ? ' disabled' : ''}>${[preview!.survivor_email, preview!.merged_email].map(email => `<option value="${escape(email)}"${assignments[index] === email ? ' selected' : ''}>${escape(person(email))} (${escape(email)})</option>`).join('')}</select></label>`).join('')}</section>` : '<p>No connected provider records need reassignment.</p>'}
-          <p>Recued will treat these groups as different people in future duplicate checks. This changes local Recued identities only.</p>
-          <div class="data-contact-toolbar">${button('back', 'Keep merged')}${button('separate', busy ? 'Separating…' : 'Separate contacts')}</div>`;
+        const ownership = links.length ? `<section class="contact-merge-links">
+          <h4>Who owns each connected record?</h4>
+          <p>Selections start with current ownership. Choose a different person where needed.</p>
+          ${links.map((link, index) => `<label>
+            <span>${escape(vendorName(link.entry.vendor))}${link.connection_name ? ` · ${escape(link.connection_name)}` : ''} · ${escape(link.entry.platform_id)}</span>
+            <select class="data-input" data-merge-recovery-link="${index}" data-merge-recovery-focus="link-${index}"${busy ? ' disabled' : ''}>
+              ${[survivor_email, merged_email].map(email => `<option value="${escape(email)}"${assignments[index] === email ? ' selected' : ''}>${escape(person(email))} (${escape(email)})</option>`).join('')}
+            </select>
+          </label>`).join('')}
+        </section>` : '<p>No connected provider records need reassignment.</p>';
+        body = `<div class="contact-merge-separation">
+          <div class="contact-merge-separation-review">
+            <p>Review the two people and their connected records before separating. A merged branch stays together.</p>
+            <div class="contact-merge-groups">${group('Contact to separate', separating)}${group('Remaining contact', remaining)}</div>
+            <p>Field values and email aliases stay with the contacts where they were recorded. Later edits stay with the contact that received them. Notes and links moved by the original merge stay with their current contact.</p>
+            ${ownership}
+          </div>
+          <aside class="contact-merge-separation-decision" aria-label="Separation decision">
+            <p>Recued will treat these groups as different people in future duplicate checks. This changes local Recued identities only.</p>
+            <div class="data-contact-toolbar">${button('back', 'Keep merged')}${button('separate', busy ? 'Separating…' : 'Separate contacts')}</div>
+          </aside>
+        </div>`;
       } else body = `<p>Review previous merges and separate contacts that belong to different people. The preview uses their current state.</p>
         ${button('refresh', 'Refresh history')}${loading ? '<p role="status">Loading merged contacts…</p>' : ''}
         <ul class="contact-merge-history">${rows.map(row => `<li><div><p>${escape(address(row.email_a))}<br>${escape(address(row.email_b))}</p><p class="data-row-subtle">Merged ${row.resolved_at === undefined ? 'time not recorded' : escape(new Date(row.resolved_at).toLocaleString())}</p></div>${button('review', 'Review separation', `data-merge-recovery-id="${escape(row.id)}"`, `review-${row.id}`)}</li>`).join('')}</ul>

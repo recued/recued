@@ -10,6 +10,8 @@ import {
   WEBHOOK_RETENTION_BATCHES_PER_TICK,
   ENGAGEMENT_LEDGER_COMPACT_BATCH,
   ENGAGEMENT_LEDGER_BATCHES_PER_TICK,
+  LEDGER_RETENTION_BATCH,
+  LEDGER_RETENTION_BATCHES_PER_TICK,
 } from '../composition/bin/wire-retention-pruners.js';
 import { HELD_WRITE_EXPIRED_MESSAGE } from '../chat-held-writes.js';
 
@@ -768,3 +770,35 @@ describe('the Reception inbox cleanup', () => {
   });
 });
 
+
+// D-403 (2026-11-28, the owner: "do these") — two ledgers nothing trimmed: the Records outbox's delivery receipts
+// ("Receipts only") and the schedules' and triggers' occurrences ("Unread + 90-day window").
+describe('the Records receipts\' and the occurrence ledgers\' passes', () => {
+  const passes = [
+    ['records-receipt-retention', 'recordsReceipts'],
+    ['occurrence-ledger-retention', 'occurrenceLedgers'],
+  ] as const;
+
+  for (const [name, dep] of passes) {
+    it(`${name}: hourly and at start-up, a batch at a time with the injected clock, at most its batches a tick`, async () => {
+      const calls: Array<[number, number]> = [];
+      const more = [true, true, false, true];
+      const ledger = { pruneBatch: vi.fn((now: number, limit: number) => { calls.push([now, limit]); return { more: more[calls.length - 1] ?? false }; }) };
+      const [registration] = composeWithDeps({ [dep]: ledger, now: () => 4_242 }).filter((r) => r.name === name);
+      expect(registration).toMatchObject({ intervalMs: 3_600_000, fireImmediate: true });
+      await registration!.tick();
+      // The third batch said it was done, so the fourth result is never asked for.
+      expect(calls).toEqual([[4_242, LEDGER_RETENTION_BATCH], [4_242, LEDGER_RETENTION_BATCH], [4_242, LEDGER_RETENTION_BATCH]]);
+      const full = { pruneBatch: vi.fn(() => ({ more: true })) };
+      const [again] = composeWithDeps({ [dep]: full }).filter((r) => r.name === name);
+      await again!.tick();
+      expect(full.pruneBatch).toHaveBeenCalledTimes(LEDGER_RETENTION_BATCHES_PER_TICK);
+    });
+
+    it(`${name}: not registered without its ledger, and a failing batch does not crash the tick`, async () => {
+      expect(composeWithDeps().map((r) => r.name)).not.toContain(name);
+      const [failing] = composeWithDeps({ [dep]: { pruneBatch: () => { throw new Error('db gone'); } } }).filter((r) => r.name === name);
+      await expect(Promise.resolve(failing!.tick())).resolves.toBeUndefined();
+    });
+  }
+});

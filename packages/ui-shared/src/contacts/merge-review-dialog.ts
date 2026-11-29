@@ -162,6 +162,8 @@ export interface MergeReviewDialogState {
 }
 
 export interface MergeReviewDialogProps extends MergeReviewDialogState {
+  /** Let two-contact reviews use the wider comparison layout on desktop. */
+  desktop_pair_layout?: boolean;
   /** When true, the dialog renders a "Review later" affordance that
    *  closes the focus page without resolving anything. P2 surfaces
    *  this on enrollment; P4's notification surface omits it because
@@ -400,6 +402,7 @@ const renderCard = (
   survivor: string,
   layout: 'pair' | 'multi-way',
   saving: boolean,
+  desktopPair: boolean,
 ): string => {
   const isSurvivor = card.email === survivor;
   const surviveClass = isSurvivor ? ' merge-review-card--survivor' : '';
@@ -415,7 +418,7 @@ const renderCard = (
   // can otherwise race the in-flight rpc and end up showing a different
   // survivor than the one the request committed.
   const togglePressed = isSurvivor;
-  const toggleDisabled = isSurvivor || saving;
+  const toggleDisabled = saving || (isSurvivor && !desktopPair);
   const radioDisabled = saving;
   const survivorControl = layout === 'pair'
     ? `<button type="button"
@@ -424,6 +427,7 @@ const renderCard = (
          data-card-index="${index}"
          data-email="${e(card.email)}"
          aria-pressed="${togglePressed ? 'true' : 'false'}"
+         ${desktopPair && isSurvivor && !saving ? 'aria-disabled="true" tabindex="-1"' : ''}
          ${toggleDisabled ? 'disabled' : ''}>
          ${isSurvivor ? 'Survivor' : 'Set as survivor'}
        </button>`
@@ -460,10 +464,12 @@ const renderItemHeader = (
   total: number,
   layout: 'pair' | 'multi-way',
   cardCount: number,
+  desktopPair: boolean,
 ): string => {
   const layoutLabel = layout === 'pair' ? 'pair' : `cluster of ${cardCount}`;
   return `
     <header class="merge-review-item-header">
+      ${desktopPair ? '<h3 class="merge-review-comparison-title">Compare contacts</h3>' : ''}
       <span class="merge-review-progress">${cursor + 1} of ${total}</span>
       <span class="merge-review-layout-label">${e(layoutLabel)}</span>
     </header>
@@ -478,6 +484,7 @@ const renderActionBar = (
   savingAction: MergeReviewDialogState['saving_action'],
   vendorMergeable: boolean,
   allowDefer: boolean,
+  contactToKeep?: MergeReviewContactCard,
 ): string => {
   const candidateIdsAttr = e(item.candidates.map((c) => c.id).join(','));
   const rejectOwnsSave = saving && savingAction === 'reject';
@@ -556,7 +563,12 @@ const renderActionBar = (
   // webapp's event delegation both prefer `currentTarget.dataset`).
   return `
     <div class="merge-review-action-bar"
-      data-candidate-ids="${candidateIdsAttr}">
+      data-candidate-ids="${candidateIdsAttr}"${contactToKeep ? ' role="group" aria-label="Merge decision"' : ''}>
+      ${contactToKeep ? `<div class="merge-review-contact-to-keep">
+        <span>Contact to keep</span>
+        <strong>${e(contactToKeep.name ?? contactToKeep.email)}</strong>
+        ${contactToKeep.name && contactToKeep.name !== contactToKeep.email ? `<span>${e(contactToKeep.email)}</span>` : ''}
+      </div>` : ''}
       ${actionBar({
         children: navButtons,
         align: 'start',
@@ -580,6 +592,7 @@ const renderItem = (
   savingAction: MergeReviewDialogState['saving_action'],
   allowDefer: boolean,
   allowUpstreamMerge: boolean,
+  desktopPair: boolean,
 ): string => {
   const layout: 'pair' | 'multi-way' = isPairLayout(item) ? 'pair' : 'multi-way';
   // BOTH must hold: the host can service the destructive vendor merge, AND
@@ -588,8 +601,9 @@ const renderItem = (
   const vendorMergeable = allowUpstreamMerge && vendorMergeCapableCount(item) > 0;
   const winners = winnersByField(item);
   const cards = item.cards.map((card, idx) =>
-    renderCard(card, winners, idx, survivor, layout, saving),
+    renderCard(card, winners, idx, survivor, layout, saving, desktopPair),
   ).join('');
+  const contactToKeep = desktopPair ? item.cards.find(card => card.email === survivor) : undefined;
   const cardsContainer = `
     <div class="merge-review-cards merge-review-cards--${layout}"
       data-layout="${layout}">
@@ -600,7 +614,7 @@ const renderItem = (
     <article class="merge-review-item"
       data-cursor="${cursor}"
       data-card-count="${item.cards.length}">
-      ${renderItemHeader(cursor, total, layout, item.cards.length)}
+      ${renderItemHeader(cursor, total, layout, item.cards.length, desktopPair)}
       ${cardsContainer}
       ${renderActionBar(
         item,
@@ -610,6 +624,7 @@ const renderItem = (
         savingAction,
         vendorMergeable,
         allowDefer,
+        contactToKeep,
       )}
     </article>
   `;
@@ -648,6 +663,7 @@ export const renderMergeReviewDialog = (props: MergeReviewDialogProps): string =
   const total = props.items.length;
   const cursor = total === 0 ? 0 : Math.min(Math.max(0, props.cursor), total - 1);
   const item = total === 0 ? null : props.items[cursor];
+  const desktopPair = props.desktop_pair_layout === true && item != null && isPairLayout(item);
   const surface = props.surface;
   const allowDefer = props.allow_defer ?? false;
   const errorBlock = props.error
@@ -670,13 +686,14 @@ export const renderMergeReviewDialog = (props: MergeReviewDialogProps): string =
         // Fail closed: a host that has not declared it can perform the
         // destructive vendor merge is not offered the button.
         props.allow_upstream_merge ?? false,
+        desktopPair,
       );
   return `
-    <section class="merge-review-dialog"
+    <section class="merge-review-dialog${desktopPair ? ' merge-review-dialog--desktop-pair' : ''}"
       role="dialog"
       aria-label="Contact merge review"
       data-surface="${e(surface ?? 'notification')}"
-      data-total="${total}">
+      data-total="${total}"${desktopPair ? ` style="--merge-review-card-rows:${MERGE_REVIEW_FIELDS.length + 2}"` : ''}>
       ${renderHeader(total, surface)}
       ${errorBlock}
       ${reviewLaterHint}
@@ -875,5 +892,159 @@ export const MERGE_REVIEW_DIALOG_STYLES = `
   border-top: 1px solid var(--border);
   background: var(--bg);
   z-index: 1;
+}
+.merge-review-comparison-title,
+.merge-review-contact-to-keep {
+  display: none;
+}
+@media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
+  @supports (grid-template-rows: subgrid) {
+    .merge-review-dialog--desktop-pair > .merge-review-header,
+    .merge-review-dialog--desktop-pair .merge-review-layout-label,
+    .merge-review-dialog--desktop-pair[data-total="1"] .merge-review-progress {
+      display: none;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-item {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(12rem, 13.5rem);
+      grid-template-areas: "heading decision" "cards decision";
+      align-items: start;
+      gap: 12px 16px;
+      min-width: 0;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-item-header {
+      grid-area: heading;
+      gap: 12px;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-comparison-title {
+      display: block;
+      margin: 0;
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--fg);
+    }
+    .merge-review-dialog--desktop-pair .merge-review-cards {
+      grid-area: cards;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .merge-review-dialog--desktop-pair .merge-review-card {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: subgrid;
+      grid-row: span var(--merge-review-card-rows);
+      gap: 6px 12px;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-card-header {
+      grid-area: 1 / 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-card-email {
+      word-break: normal;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-card-survivor {
+      grid-area: 1 / 2;
+      align-self: start;
+      border: 0;
+      padding: 0;
+    }
+    .merge-review-dialog--desktop-pair :is(.merge-review-card-survivor, .merge-review-action-bar) .rx-btn {
+      box-sizing: border-box;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: var(--wc-control-h, 44px);
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--wc-radius, 8px);
+      background: var(--surface);
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.3;
+      text-decoration: none;
+      white-space: normal;
+      cursor: pointer;
+    }
+    .merge-review-dialog--desktop-pair :is(.merge-review-card-survivor, .merge-review-action-bar) .rx-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+      background: var(--surface-sunk);
+      border-color: var(--border-strong, var(--border));
+    }
+    .merge-review-dialog--desktop-pair :is(.merge-review-card-survivor, .merge-review-action-bar) .rx-btn:is(:disabled,[aria-disabled="true"]) {
+      cursor: not-allowed;
+      opacity: .6;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-card-survivor .merge-review-survivor-toggle.rx-btn-link {
+      min-height: var(--wc-control-h, 44px);
+      font-size: 12px;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-card-survivor .merge-review-survivor-toggle[aria-pressed="true"]:not(:disabled) {
+      border-color: var(--accent);
+      background: var(--accent-weak);
+      color: var(--accent);
+      opacity: 1;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-card-fields {
+      grid-area: 2 / 1 / -2 / -1;
+      display: grid;
+      grid-template-rows: subgrid;
+      min-width: 0;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-field {
+      display: grid;
+      grid-template-columns: clamp(4.5rem, 33%, 6.25rem) minmax(0, 1fr);
+      align-items: baseline;
+      gap: 8px;
+      padding: 5px 6px;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-card-platform {
+      grid-area: -2 / 1 / -1 / -1;
+      align-self: start;
+      overflow-wrap: anywhere;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-action-bar {
+      grid-area: decision;
+      top: var(--wc-space-md, 16px);
+      bottom: auto;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 12px;
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--wc-radius, 8px);
+      background: var(--surface-subtle, var(--surface));
+      min-width: 0;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-contact-to-keep {
+      display: grid;
+      gap: 2px;
+      overflow-wrap: anywhere;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-contact-to-keep span {
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+    .merge-review-dialog--desktop-pair .merge-review-action-bar .rx-action-bar-end {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      justify-content: stretch;
+      gap: 8px;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-action-bar .rx-action-bar-start {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-action-bar .rx-action-bar:empty {
+      display: none;
+    }
+    .merge-review-dialog--desktop-pair .merge-review-action-bar .rx-btn-primary,
+    .merge-review-dialog--desktop-pair .merge-review-action-bar .rx-btn-primary:hover:not(:disabled):not([aria-disabled="true"]) {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--on-accent);
+    }
+  }
 }
 `;

@@ -75,6 +75,8 @@ describe('D-318 Gmail: the replies the chat mailbox sent to a request', () => {
     providerConfig,
     fetcher,
     scheduler: () => () => undefined,
+    // A quota refusal (the 429 below) is waited out before it fails the lookup: here the waits take no time.
+    sleep: async () => {},
   });
   const message = (id: string, labelIds: string[], at: number, headers: Record<string, string>) => ({
     id,

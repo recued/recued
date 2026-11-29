@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "source": {
-    "commit": "1c6dddf4721a44e89500d1b14dd2adf9dfc84540",
-    "tree": "3b5544396708ced9ea1d53eab8257a01b2cb0ad1",
-    "committed_at": "2026-11-28T16:48:55-08:00"
+    "commit": "5c792faea4a2273c4c2d05717eddb6fc570e1ba5",
+    "tree": "4215b5b943eea18c5aaa368d8ccceafe81e5419f",
+    "committed_at": "2026-11-29T10:09:35-08:00"
   },
   "export_manifest_sha256": "cd5e0b5cde122488ed8c50ed8715f6fb941243d4ac1d09f57c2247c9c4f6b164",
-  "version": "26.11.28",
+  "version": "26.11.29",
   "license": "AGPL-3.0-only",
   "entrypoints": [
     "backend/server",
@@ -933,15 +933,15 @@
     ]
   },
   "internal_reference_scrub": {
-    "files_changed": 1197,
+    "files_changed": 1198,
     "rules": [
       {
         "id": "internal-spec-reference",
-        "comments_rewritten": 1118
+        "comments_rewritten": 1119
       },
       {
         "id": "internal-design-document",
-        "comments_rewritten": 140
+        "comments_rewritten": 139
       },
       {
         "id": "internal-handover-note",
@@ -1066,7 +1066,7 @@
     "packages/warehouse-events"
   ],
   "payload": {
-    "file_count": 9686,
-    "sha256": "8a70396d0f91b7e511080ee42b3fb3cda855f7d6cc86fccb0de5c93d4617822b"
+    "file_count": 9702,
+    "sha256": "9e85c5fa4d4500970cdca505cf98d058d917d84f505dc3b6532d0ea6e7f89173"
   }
 }

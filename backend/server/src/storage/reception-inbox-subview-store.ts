@@ -11,18 +11,19 @@
  *  `ReceptionInboxSubviewStore` the inbox handler's deferred boot-wiring
  *  injects (the handler ships the interface + a unit-fake; the wire-step
  *  injects this SQLite-backed impl). It records the dismissal + supports
- *  the D10 `auto_cleanup_days` purge (which deletes subview rows AND, by
- *  construction, removes the only lingering pointer at the underlying
- *  sealed-PII reception row).
+ *  the D10 cleanup (`reception-inbox-cleanup.ts`, off until the owner sets
+ *  `reception.inbox.auto_cleanup_days`), which reads `listClearable` and
+ *  `countForRecord`, deletes what the visitor sent where nothing else needs
+ *  it, then `remove`s the subview rows.
  *
  *  PII discipline (I-3). A subview row carries NO sealed visitor PII —
  *  only the `hold_id` (the held run's `Checkpoint.checkpoint_id`), the
  *  `source_record_ref` (the reception row id the dismissed item pointed
  *  at, for the open-on-demand reveal that no longer applies once
  *  dismissed), a free-text `reason`, and the timestamp. The sealed
- *  visitor PII lives in the reception source row (D-149-gated); the
- *  `auto_cleanup_days` purge of THAT row is its own retention sweep — this
- *  store's purge drops the subview pointer.
+ *  visitor PII lives in the reception source row (D-149-gated); the cleanup
+ *  deletes THAT row, where nothing else needs it, before it drops the
+ *  subview pointer.
  *
  *  Spec: D-173 § D10 + N.1 (the inbox is a view; reject moves
  *  to the subview, not delete). */
@@ -148,11 +149,10 @@ export const createReceptionInboxSubviewStore = (
        FROM ${TABLE}
        ORDER BY dismissed_at DESC LIMIT ?`,
   );
-  // ⛔ A request the owner keeps is never purged, whatever its age.
-  const purgeStmt = db.prepare(`DELETE FROM ${TABLE} WHERE dismissed_at < ? AND kept_at IS NULL`);
   const keepStmt = db.prepare(`UPDATE ${TABLE} SET kept_at = coalesce(kept_at, ?), kept_by = coalesce(kept_by, ?) WHERE hold_id = ?`);
   const releaseStmt = db.prepare(`UPDATE ${TABLE} SET kept_at = NULL, kept_by = NULL WHERE hold_id = ?`);
   const keptAtStmt = db.prepare(`SELECT kept_at FROM ${TABLE} WHERE hold_id = ?`);
+  // ⛔ A request the owner keeps is never cleared or removed, whatever its age.
   const clearableStmt = db.prepare(
     `SELECT hold_id, source_record_ref FROM ${TABLE}
        WHERE dismissed_at < ? AND kept_at IS NULL ORDER BY dismissed_at`,
@@ -230,9 +230,6 @@ export const createReceptionInboxSubviewStore = (
         count: row.count,
         ...(row.last_rejected_at !== null ? { last_rejected_at: row.last_rejected_at } : {}),
       };
-    },
-    purgeOlderThan(cutoff_ms) {
-      return purgeStmt.run(cutoff_ms).changes;
     },
   };
 };

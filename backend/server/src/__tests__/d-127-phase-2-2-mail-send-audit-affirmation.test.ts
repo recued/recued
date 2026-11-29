@@ -109,8 +109,6 @@ const mkAuditLog = (): { log: AuditLogStore; rows: ActivityEntry[] } => {
     listByDish: async () => [],
     latestByDishes: async () => new Map(),
     get: async () => null,
-    clearOlderThan: async () => 0,
-    clearByRecipe: async () => 0,
     exportAll: async () => [],
     size: async () => 0,
     clearAll: async () => {},
@@ -119,10 +117,6 @@ const mkAuditLog = (): { log: AuditLogStore; rows: ActivityEntry[] } => {
     },
     listActivities: async () => [],
     exportActivities: async () => [],
-    clearOldestActivities: async () => 0,
-    clearOldestEntries: async () => 0,
-    countReserveEntries: async () => 0,
-    countReserveActivities: async () => 0,
     lastSuccessfulBridgeDispatch: async () => null,
   };
   return { log, rows };

@@ -183,6 +183,8 @@ const boot = async (dir: string, bearer: string) => {
 interface StdioSession {
   readonly child: ReturnType<typeof spawn>;
   readonly send: (request: PreparePreapproval) => Promise<unknown>;
+  /** What the `recued --mcp` process printed on stderr so far. */
+  readonly stderr: () => string;
 }
 
 const openStdio = async (dir: string, bearer: string): Promise<StdioSession> => {
@@ -243,6 +245,7 @@ const openStdio = async (dir: string, bearer: string): Promise<StdioSession> => 
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
   return {
     child,
+    stderr: () => errors,
     // The transport timeout diagnoses a stalled reply; the stricter review
     // window is checked before the owner's decision below.
     send: async (request: PreparePreapproval) => {
@@ -349,6 +352,10 @@ it.each(['pending', 'approved', 'stdio'] as const)('boots the actual owner servi
   let pending: PreapprovalResult;
   if (state === 'stdio') {
     const reply = await stdio!.send(request);
+    // ⛔ D-411 — with the server running, `recued --mcp` pipes to the server's
+    // own MCP door instead of starting its copy; the review below then proves the
+    // piped call ran under the contract, through the real boot's wiring.
+    expect(stdio!.stderr()).toContain("using the running server's MCP door");
     expect(reply, JSON.stringify(reply)).not.toHaveProperty('error');
     expect(reply, JSON.stringify(reply)).not.toHaveProperty('result.isError', true);
     const list = await rpc<{ proposals: PreapprovalInspection[] }>(first.socket, 'preapproval.list');

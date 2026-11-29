@@ -11,7 +11,8 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { runMcpKey, type McpKeyIo } from '../cli-context/mcp-key.js';
-import { EVERY_APP, createMcpAppKeyStore, resolveStdioMcpKey } from '../mcp-app-keys.js';
+import { isMcpInboundTokenActive } from '@recued/contracts';
+import { EVERY_APP, createMcpAppKeyStore, mcpAppOfStart } from '../mcp-app-keys.js';
 import { createChatInboundTokenStore, ensureChatInboundTokenSchema } from '../storage/chat-inbound-token-store.js';
 
 const PERSONAL = 'recued_personal_contract_key_for_tests';
@@ -64,14 +65,19 @@ const terminal = (options: { interactive?: boolean; answers?: string[]; secret?:
 const run = (dbPath: string, args: string[], t: ReturnType<typeof terminal>) =>
   runMcpKey({ args: ['mcp-key', ...args, '--db', dbPath], env: {}, io: t.io });
 
-/** What `recued --mcp` would run under, started for `app`. */
+/** What a `recued --mcp` start for `env`'s app runs under, by the rules the
+ *  server's local door applies (D-411): the start is recorded, then the key saved
+ *  for its app or for every app is used if it still works. */
 const keyOf = (dbPath: string, env: NodeJS.ProcessEnv): string | null => {
   const db = new Database(dbPath);
   try {
-    return resolveStdioMcpKey({
-      args: ['--mcp'], env, now: 5,
-      tokens: createChatInboundTokenStore(db), appKeys: createMcpAppKeyStore(db),
-    }).record?.label ?? null;
+    const appKeys = createMcpAppKeyStore(db);
+    const { app } = mcpAppOfStart(['--mcp'], env);
+    if (app !== null) appKeys.noteStarted(app, 5);
+    const saved = appKeys.keyFor(app);
+    if (saved === null) return null;
+    const record = createChatInboundTokenStore(db).getTokenById(saved.token_id);
+    return record !== null && isMcpInboundTokenActive(record, 5) ? record.label : null;
   } finally { db.close(); }
 };
 

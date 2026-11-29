@@ -1,17 +1,13 @@
-/** `recued --mcp` steps aside for the update lease.
+/** Whether another process holds the update lease (`mcpLeaseHolder`), which
+ *  `recued mcp-key` refuses to open the database under and `recued --mcp` reads
+ *  to decide how long to wait for a door that does not answer.
  *
- *  ⛔ It opened the realm itself and held no lock, so an update could not see it
- *  and refused its pre-migration snapshot while Claude Desktop was open
- *  (2026-10-26). These pin the two halves: no start while the lease is held, and
- *  one step-aside once another process claims it. */
+ *  ⚠ D-411 slice 5 deleted the standalone `recued --mcp` copy, which opened the
+ *  realm itself and stepped aside when the lease was claimed (2026-10-26), and
+ *  with it `watchUpdateLease` and the two messages it printed. */
 import { describe, expect, it, vi } from 'vitest';
 
-import {
-  mcpLeaseHolder,
-  mcpStartRefusal,
-  mcpStepAsideNotice,
-  watchUpdateLease,
-} from '../update/mcp-step-aside.js';
+import { mcpLeaseHolder } from '../update/mcp-step-aside.js';
 import { BOOT_RECONCILE_LEASE_OPERATION } from '../update/early-boot-update-lease.js';
 import type { UpdateLeaseHolder } from '../update/update-lease.js';
 
@@ -36,50 +32,5 @@ describe('mcpLeaseHolder', () => {
     expect(mcpLeaseHolder('/x/lease', 100, () => holder(200, BOOT_RECONCILE_LEASE_OPERATION))).toBeNull();
     // A rollback or a supervisor's revert is not a boot.
     expect(mcpLeaseHolder('/x/lease', 100, () => holder(200, 'rollback'))).toEqual(holder(200, 'rollback'));
-  });
-
-  it('says what holds it, on both messages', () => {
-    for (const text of [mcpStartRefusal(holder(7, 'rollback')), mcpStepAsideNotice(holder(7, 'rollback'))]) {
-      expect(text).toContain('rollback, pid 7');
-      expect(text).toContain('Start it again from your AI app');
-    }
-  });
-});
-
-describe('watchUpdateLease', () => {
-  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-  it('steps aside once, when another process claims the lease', async () => {
-    let current: UpdateLeaseHolder | null = null;
-    const onStepAside = vi.fn();
-    const stop = watchUpdateLease({ leasePath: '/x/lease', pid: 100, pollMs: 5, inspect: () => current, onStepAside });
-    await wait(30);
-    expect(onStepAside).not.toHaveBeenCalled();
-    current = holder(200, 'update');
-    await wait(30);
-    expect(onStepAside).toHaveBeenCalledTimes(1);
-    expect(onStepAside).toHaveBeenCalledWith(holder(200, 'update'));
-    await wait(30);
-    expect(onStepAside).toHaveBeenCalledTimes(1);
-    stop();
-  });
-
-  it('ignores its own claim and an unreadable lease, and stops when told', async () => {
-    const onStepAside = vi.fn();
-    let reads = 0;
-    const stop = watchUpdateLease({
-      leasePath: '/x/lease', pid: 100, pollMs: 5, onStepAside,
-      inspect: () => {
-        reads += 1;
-        if (reads === 1) throw new Error('EACCES');
-        return holder(100);
-      },
-    });
-    await wait(30);
-    stop();
-    const after = reads;
-    await wait(30);
-    expect(onStepAside).not.toHaveBeenCalled();
-    expect(reads).toBe(after);
   });
 });

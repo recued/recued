@@ -385,6 +385,7 @@ import { bootstrapMailWorkRoute, mailWorkEmailHref, mailThreadChatHref } from '.
 import { readExactRecordLink } from './data/exact-record-link.js';
 import { replyDraftQuestion } from './chat/mail-reply-draft.js';
 import { openRecordChat } from './chat/record-chat-open.js';
+import { calendarEventChatRecord } from './chat/record-chat-continues.js';
 import { MAIL_WORK_REVIEW_TIMEOUT_MS } from '@recued/contracts';
 import { bootstrapPreapprovalRoute, preapprovalHref, removePreapproval } from './approvals/preapproval-route.js';
 import { bootstrapLocalChangesRoute } from './approvals/local-change-sets-route.js';
@@ -12499,8 +12500,7 @@ export const bootstrapWebclient = async (
             { text: 'What should I know about this contact?', protected: true, modelSourceId: null, contactContext });
         },
         onAskCalendarEvent: (calendarContext, question) => {
-          void openRecordChat(recordChatDeps, { kind: 'calendar_event', slug: calendarContext.slug, record_id: calendarContext.recordId,
-            ...(calendarContext.incarnation ? { incarnation: calendarContext.incarnation } : {}) }, calendarContext.name,
+          void openRecordChat(recordChatDeps, calendarEventChatRecord(calendarContext), calendarContext.name,
           { text: question, protected: true, modelSourceId: null, calendarContext });
         },
         onAskProject: record => {
@@ -12514,6 +12514,7 @@ export const bootstrapWebclient = async (
         },
         onAskMail: email => navigateHash(mailThreadChatHref(email)),
         mailThreadChatStatus: args => rpcConn.call('mail.work.thread_chat_status', args),
+        recordChatStatus: args => rpcConn.call('record_chat.status', args),
         onAskMailPassage: (email, question, shortcut) => {
           const hash = mailThreadChatHref(email);
           pendingThreadChatQuestion = { hash, question, ...(shortcut ? { shortcut } : {}) };

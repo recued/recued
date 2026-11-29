@@ -54,17 +54,11 @@ const buildAuditLog = (): AuditLogStore => {
     listRecent: async () => [],
     listByRecipe: async () => [],
     get: async () => null,
-    clearOlderThan: async () => 0,
-    clearByRecipe: async () => 0,
     exportAll: async () => ({ entries: [], activities: [] }),
     size: async () => 0,
     clearAll: async () => {},
     listActivities: async () => rows.slice(),
     exportActivities: async () => rows.slice(),
-    clearOldestActivities: async () => 0,
-    clearOldestEntries: async () => 0,
-    countReserveEntries: async () => 0,
-    countReserveActivities: async () => 0,
     logActivity: async (entry: ActivityEntry) => {
       rows.push(entry);
     },

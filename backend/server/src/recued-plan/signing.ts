@@ -244,7 +244,6 @@ export const createSigningRecuedPlanStore = (
     list: (opts?: RecuedPlanListOptions) => underlying.list(opts),
     size: () => underlying.size(),
     delete: (plan_id: string) => underlying.delete(plan_id),
-    clearOlderThan: (cutoff_ms: number) => underlying.clearOlderThan(cutoff_ms),
     clearAll: () => underlying.clearAll(),
   };
 };

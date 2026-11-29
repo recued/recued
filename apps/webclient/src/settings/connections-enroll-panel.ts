@@ -165,6 +165,8 @@ import {
   initialConnectionsDialogState,
   connectionRowKey,
   projectConnectionPayload,
+  MCP_SETUP_FILE_LIMIT,
+  parseOfficeRoutinesMcpSetup,
   shouldPatchConnectionAuth,
   buildConnectionEditDialogPatch,
   resolveConnectionSchema,
@@ -828,6 +830,7 @@ type ConnectionsEnrollAction =
   | 'connections-dismiss-post-safe-stop-profile'
   | 'connections-copy-credential-admin-handoff'
   | 'connections-submit-form'
+  | 'connections-clear-mcp-trust'
   | 'connections-add-header'
   | 'connections-remove-header'
   | 'connections-add-pattern'
@@ -9255,6 +9258,13 @@ export const mountConnectionsEnrollPanel = (
     'connections-submit-form': () => {
       void submitForm();
     },
+    'connections-clear-mcp-trust': () => {
+      const dialog = state.dialog;
+      if (dialog.kind !== 'mcp' || dialog.subtype !== 'sse' || dialog.saving || dialog.externalChange !== null) return;
+      dialog.values['config.mcp_tls'] = 'null';
+      dialog.error = null;
+      render();
+    },
     'connections-focus-first-invalid': () => {
       focusFirstConnectionFormIssue();
     },
@@ -9829,6 +9839,7 @@ export const mountConnectionsEnrollPanel = (
   // `data-conn-field` markup instead of `data-field-control`.
   type FieldElement = HTMLElement & {
     value?: string;
+    files?: FileList | null;
     selectionStart?: number | null;
     selectionEnd?: number | null;
     selectionDirection?: 'forward' | 'backward' | 'none' | null;
@@ -9838,9 +9849,49 @@ export const mountConnectionsEnrollPanel = (
       direction?: 'forward' | 'backward' | 'none',
     ) => void;
   };
+  const importMcpSetup = async (input: FieldElement): Promise<void> => {
+    const file = input.files?.[0];
+    const dialog = state.dialog;
+    if (!file || dialog.stage !== 'form' || dialog.kind !== 'mcp' || dialog.subtype !== 'sse' ||
+      dialog.saving || dialog.externalChange !== null) return;
+    const generation = dialogGen;
+    const current = (): boolean => !disposed && dialogGen === generation && state.dialog === dialog &&
+      !dialog.saving && dialog.externalChange === null && host.contains(input) && input.files?.[0] === file;
+    let values: ReturnType<typeof parseOfficeRoutinesMcpSetup>;
+    try {
+      if (file.size > MCP_SETUP_FILE_LIMIT) throw new Error('The MCP setup file is too large.');
+      const text = await file.text().catch(() => { throw new Error('The MCP setup file could not be read.'); });
+      values = parseOfficeRoutinesMcpSetup(text);
+    } catch (error) {
+      if (current()) {
+        dialog.error = errMessage(error);
+        render();
+      }
+      return;
+    }
+    if (!current()) return;
+    let name = dialog.values.name;
+    if (!name) {
+      name = 'officeroutines';
+      for (let suffix = 2; state.connections.some(row => row.kind === 'mcp' && row.name === name); suffix++) {
+        name = `officeroutines-${suffix}`;
+      }
+    }
+    dialog.values = {
+      ...dialog.values, ...values, name,
+      display_name: dialog.values.display_name || 'OfficeRoutines',
+    };
+    dialog.error = null;
+    dialog.credentialCorrection = null;
+    render();
+  };
   const onFieldEvent = (event: Event): void => {
     const target = event.target as FieldElement | null;
     if (target === null) return;
+    if (target.dataset?.mcpSetupFile !== undefined && host.contains(target)) {
+      if (event.type === 'change') void importMcpSetup(target);
+      return;
+    }
     const filter = target.closest?.('[data-conn-inventory-filter]') as FieldElement | null;
     if (filter?.dataset.connInventoryFilter && host.contains(filter)) {
       if ((filter.tagName === 'SELECT' ? 'change' : 'input') !== event.type) return;

@@ -6,7 +6,8 @@
  *  passes PATH, HOME, PLUGIN_ROOT, PLUGIN_DATA and a few more, never
  *  RECUED_MCP_TOKEN, whatever the owner's shell or Codex's config says (verified
  *  2026-10-29). So the owner gives the key to Recued instead (`recued mcp-key
- *  set`), for one app or for every app, and `recued --mcp` looks it up.
+ *  set`), for one app or for every app, and the server's local MCP door looks it
+ *  up for a `recued --mcp` start with none of its own (D-411 slice 2).
  *
  *  An app is named by `--app <name>` in its config, else by the folder its
  *  plugin host gives the plugin (`PLUGIN_DATA`: one per installed plugin, kept
@@ -22,67 +23,21 @@
  *  its record, so the id is all a later start needs, and a copy of this table is
  *  no use at the HTTP door, which asks for the key itself.
  *
- *  Here, not in `cli-context/`: the `--mcp` profile may load only its own
- *  context module (`bin-router.test.ts`, the profile boundary). */
+ *  Here, not in `cli-context/`: the server's local door and `recued mcp-key`
+ *  both use it, and a profile may load only its own context module
+ *  (`bin-router.test.ts`, the profile boundary). */
 
-import { homedir } from 'node:os';
-import { isAbsolute, resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
-import { isMcpInboundTokenActive, type McpInboundTokenRecord } from '@recued/contracts';
-import { getArg } from './cli/parse.js';
-import { deriveMcpInboundTokenId } from './storage/chat-inbound-token-store.js';
+import { EVERY_APP } from './mcp-app-name.js';
 
-/** The row for every app that has no key of its own. No app may take this name. */
-export const EVERY_APP = '*';
-
-export const MCP_APP_NAME_MAX_LENGTH = 1024;
-
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
-
-/** Why `raw` cannot name an app, or null when it can. */
-export const mcpAppNameProblem = (raw: string): string | null => {
-  const name = raw.trim();
-  if (name.length === 0) return 'is empty';
-  if (name === EVERY_APP) return 'is the name kept for every app';
-  // An app that does not fill in the plugin's placeholders hands them over as written.
-  if (name.includes('${')) return 'is a placeholder the app did not fill in';
-  if (name.length > MCP_APP_NAME_MAX_LENGTH) return `is longer than ${MCP_APP_NAME_MAX_LENGTH} characters`;
-  if (CONTROL_CHARACTER.test(name)) return 'contains a line break or another control character';
-  return null;
-};
-
-/** One spelling per app: a folder, `~/…` included, becomes its absolute path;
- *  any other name is kept as given. `list` shows folders under the home folder
- *  as `~/…`, so a name copied from it reaches the same app. */
-export const normalizeMcpAppName = (raw: string, home: string = homedir()): string => {
-  const name = raw.trim();
-  const expanded = name === '~' || name.startsWith('~/') || name.startsWith(`~${sep}`)
-    ? `${home}${name.slice(1)}`
-    : name;
-  return isAbsolute(expanded) ? resolve(expanded) : expanded;
-};
-
-/** How an app is shown to the owner: a folder under the home folder as `~/…`. */
-export const displayMcpAppName = (app: string, home: string = homedir()): string =>
-  home.length > 1 && (app === home || app.startsWith(`${home}${sep}`))
-    ? `~${app.slice(home.length)}`
-    : app;
-
-/** The app this `recued --mcp` was started for: `--app <name>`, else
- *  `PLUGIN_DATA`. `problem` says why a name that was given cannot be used. */
-export const mcpAppOfStart = (
-  args: string[],
-  env: NodeJS.ProcessEnv,
-): { app: string | null; problem: string | null } => {
-  const given = getArg(args, 'app');
-  const [raw, source] = given !== undefined ? [given, '--app'] : [env.PLUGIN_DATA, 'PLUGIN_DATA'];
-  if (raw === undefined || raw.trim().length === 0) return { app: null, problem: null };
-  const problem = mcpAppNameProblem(raw);
-  return problem === null
-    ? { app: normalizeMcpAppName(raw), problem: null }
-    : { app: null, problem: `${source} ${problem}` };
-};
+export {
+  EVERY_APP,
+  MCP_APP_NAME_MAX_LENGTH,
+  displayMcpAppName,
+  mcpAppNameProblem,
+  mcpAppOfStart,
+  normalizeMcpAppName,
+} from './mcp-app-name.js';
 
 export interface McpAppKeyRow {
   /** The app's name or folder, or `EVERY_APP`. */
@@ -145,88 +100,4 @@ export const createMcpAppKeyStore = (db: Database.Database): McpAppKeyStore => {
       return listStmt.all() as McpAppKeyRow[];
     },
   };
-};
-
-export interface StdioMcpKey {
-  /** The contract key this start runs under, or null for none (no tools). A
-   *  revoked key is returned too: the server re-checks it on every call. */
-  record: McpInboundTokenRecord | null;
-  /** What to print on stderr when the start has no usable key or was given an
-   *  app name it cannot use, saying what to do. Null when there is nothing to say. */
-  notice: string | null;
-}
-
-const SAVE_ONE = 'Save one with "recued mcp-key set", or pass --token <key> or set RECUED_MCP_TOKEN; '
-  + 'contract keys are on the Contracts page of the web app.';
-
-type TokenLookup = { getTokenById(token_id: string): McpInboundTokenRecord | null };
-
-const keyOfStart = (
-  input: { args: string[]; env: NodeJS.ProcessEnv; now: number; tokens: TokenLookup; appKeys: McpAppKeyStore },
-  app: string | null,
-): StdioMcpKey => {
-  const bearer = getArg(input.args, 'token') ?? input.env.RECUED_MCP_TOKEN;
-  if (bearer !== undefined && bearer.length > 0) {
-    const record = input.tokens.getTokenById(deriveMcpInboundTokenId(bearer));
-    if (record === null) {
-      return {
-        record: null,
-        notice: '[recued mcp] the supplied key was not recognised — no tools will be offered. '
-          + 'Check it on the Contracts page of the web app.',
-      };
-    }
-    return {
-      record,
-      notice: isMcpInboundTokenActive(record, input.now) ? null
-        : '[recued mcp] the supplied key was revoked, so no tools will be offered. '
-          + 'Copy a current key from the Contracts page of the web app.',
-    };
-  }
-
-  const saved = input.appKeys.keyFor(app);
-  if (saved === null) {
-    const which = app === null
-      ? 'no contract key was given'
-      : `no contract key is saved for this app (${displayMcpAppName(app)})`;
-    return { record: null, notice: `[recued mcp] ${which}, so no tools will be offered. ${SAVE_ONE}` };
-  }
-  const forWhom = saved.for === 'app' ? 'this app' : 'every app';
-  const record = input.tokens.getTokenById(saved.token_id);
-  if (record === null) {
-    return {
-      record: null,
-      notice: `[recued mcp] the contract key saved for ${forWhom} is no longer on this server, `
-        + `so no tools will be offered. ${SAVE_ONE}`,
-    };
-  }
-  return {
-    record,
-    // ⚠ No fallback to the key for every app when this app's own key is
-    // revoked: the owner chose a key for this app, and a wider one standing in
-    // for it unasked would be a grant nobody made.
-    notice: isMcpInboundTokenActive(record, input.now) ? null
-      : `[recued mcp] the contract key saved for ${forWhom} was revoked, so no tools will be offered. ${SAVE_ONE}`,
-  };
-};
-
-/** Which contract key `recued --mcp` runs under: `--token`, `RECUED_MCP_TOKEN`,
- *  the key saved for this app, the key saved for every app, or none. A key the
- *  start was given is never swapped for a saved one: a wrong key says so. */
-export const resolveStdioMcpKey = (input: {
-  args: string[];
-  env: NodeJS.ProcessEnv;
-  now: number;
-  tokens: TokenLookup;
-  appKeys: McpAppKeyStore;
-}): StdioMcpKey => {
-  const { app, problem } = mcpAppOfStart(input.args, input.env);
-  if (app !== null) {
-    // Only so `recued mcp-key set` can offer this app. A busy database must not
-    // cost the app its tools.
-    try { input.appKeys.noteStarted(app, input.now); } catch { /* listed on a later start */ }
-  }
-  const chosen = keyOfStart(input, app);
-  const notices = [chosen.notice, problem === null ? null : `[recued mcp] ignored ${problem}.`]
-    .filter((notice): notice is string => notice !== null);
-  return { record: chosen.record, notice: notices.length > 0 ? notices.join('\n') : null };
 };

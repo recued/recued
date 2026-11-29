@@ -42,6 +42,12 @@
       "sea": "inlined",
       "why": "SMTP send. Must stay external in ESM: bundled there, esbuild rewrites its internal requires into a shim that throws. Bundled mailparser also deep-requires nodemailer/lib/addressparser at runtime."
     },
+    "undici": {
+      "reached_by": "static-import",
+      "esm": "external",
+      "sea": "inlined",
+      "why": "Node fetch dispatcher for a connection-scoped HTTPS MCP trust store."
+    },
     "mailparser": {
       "reached_by": "static-import",
       "esm": "inlined",

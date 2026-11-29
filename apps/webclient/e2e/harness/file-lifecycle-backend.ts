@@ -142,7 +142,7 @@ export const createFileLifecycleFixture = async (broadcast: ChatBroadcastEmitter
       if (method === 'data.file.attachments.conversation') return handlers[method]({ ...args, session_id: String(args.session_id) }, client);
       if (method === 'data.file.attachments.get') return handlers[method]({ record_id: String(args.record_id) }, client);
       if (method === 'data.file.read') return handlers[method]({ ...args, record_id: String(args.record_id) }, client);
-      if (method === 'data.file.usage') return handlers[method](args as Parameters<typeof handlers[typeof method]>[0], client);
+      if (method === 'data.file.usage') return handlers[method](args as unknown as Parameters<typeof handlers[typeof method]>[0], client);
       if (method === 'data.file.versions.restore') return handlers[method](args as unknown as Parameters<typeof handlers[typeof method]>[0], client);
       if (method === 'data.file.rename') return handlers[method]({ record_id: String(args.record_id), revision: String(args.revision), filename: String(args.filename) }, client);
       if (method === 'data.file.mutate') return handlers[method]({ record_id: String(args.record_id), revision: String(args.revision),

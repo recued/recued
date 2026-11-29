@@ -62,6 +62,13 @@ export const savedViewsDemoReply = (method: string, args: unknown): {
       if (!alert || !savedDataViewSupportsAlerts(definition)) return { error: { code: 'bad_request', message: 'Invalid alert settings.' } };
       updated.alert = { ...alert, status: alert.enabled ? 'watching' : 'paused', last_checked_at: Date.now(), last_notified_at: null };
     } else if (!savedDataViewSupportsAlerts(definition)) delete updated.alert;
+    if (Object.hasOwn(input, 'hidden')) {
+      if (view.pack === undefined || typeof input.hidden !== 'boolean') {
+        return { error: { code: 'bad_request', message: 'Only a pack view can be hidden.' } };
+      }
+      if (input.hidden) updated.hidden = true;
+      else delete updated.hidden;
+    }
     views[index] = updated;
     sessionStorage.setItem(key, JSON.stringify(views));
     return { result: { view: updated } };

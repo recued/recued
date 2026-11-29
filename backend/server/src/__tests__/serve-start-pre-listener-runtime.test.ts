@@ -11,6 +11,7 @@ const preListenerMocks = vi.hoisted(() => ({
   composeClientSecurityContext: vi.fn(),
   composeRpcContext: vi.fn(),
   startListenerExposureRuntime: vi.fn(),
+  openLocalMcpDoor: vi.fn(),
 }));
 
 vi.mock('../serve/compose-ingress-rpc-context.js', () => ({
@@ -27,6 +28,11 @@ vi.mock('../serve/compose-rpc-context.js', () => ({
 
 vi.mock('../serve/start-listener-exposure-runtime.js', () => ({
   startListenerExposureRuntime: preListenerMocks.startListenerExposureRuntime,
+}));
+
+// D-411 — the real door would listen on a socket beside `dbPath`.
+vi.mock('../local-mcp-door.js', () => ({
+  openLocalMcpDoor: preListenerMocks.openLocalMcpDoor,
 }));
 
 import {
@@ -58,6 +64,8 @@ beforeEach(() => {
   preListenerMocks.composeClientSecurityContext.mockReset();
   preListenerMocks.composeRpcContext.mockReset();
   preListenerMocks.startListenerExposureRuntime.mockReset();
+  preListenerMocks.openLocalMcpDoor.mockReset();
+  preListenerMocks.openLocalMcpDoor.mockResolvedValue(null);
 });
 
 const makeOptions = (
@@ -127,6 +135,7 @@ describe('startPreListenerRuntime', () => {
       receptionRpcDeps: { tag: 'reception-rpc-deps' },
       receptionPortDeps: { tag: 'reception-port-deps' },
       mcpHttpDeps: { tag: 'mcp-http-deps' },
+      localMcpDeps: { tag: 'local-mcp-deps' },
     };
     const clientSecurity = {
       clientTokens: { tag: 'client-tokens' },
@@ -167,6 +176,10 @@ describe('startPreListenerRuntime', () => {
       order.push('listener');
       return result;
     });
+    preListenerMocks.openLocalMcpDoor.mockImplementation(async () => {
+      order.push('local-mcp-door');
+      return null;
+    });
     const options = makeOptions({
       archiveDeps: { restoreDrills: { tag: 'restore-drills' }, backupHealth: { tag: 'backup-health' }, backupIntegrity: { tag: 'backup-integrity' }, backupWatchdog: { tag: 'backup-watchdog' } } as never,
       publishUpstreamMergeRegistry: vi.fn(() => {
@@ -182,8 +195,17 @@ describe('startPreListenerRuntime', () => {
       'security',
       'rpc',
       'publish-upstream',
+      // D-411 — before the listeners, so an app starting during the boot waits for it.
+      'local-mcp-door',
       'listener',
     ]);
+    expect(preListenerMocks.openLocalMcpDoor).toHaveBeenCalledWith({
+      dbPath: options.dbPath,
+      // D-411 slice 2 — the local set, which also serves keys saved for apps.
+      mcpHttpDeps: ingress.localMcpDeps,
+      lifecycleState: expect.any(Function),
+      db: options.storage.db,
+    });
     expect(options.runtimeConfig.get).toHaveBeenCalledWith('cloud.base_url');
     expect(preListenerMocks.composeIngressRpcContext).toHaveBeenCalledWith({
       dbPath: options.dbPath,
@@ -324,6 +346,30 @@ describe('startPreListenerRuntime', () => {
       preListenerMocks.startListenerExposureRuntime.mock.calls[0]![0].runtime
         .upstreamMergeRegistry,
     ).toEqual({ tag: 'existing-upstream' });
+    // No MCP door is composed, so there is no local one to open either.
+    expect(preListenerMocks.openLocalMcpDoor).not.toHaveBeenCalled();
+  });
+
+  /** D-411 — the door closes at shutdown with the other emitters: after the HTTP
+   *  server (`close_ws`) and before the database (`close_db`). */
+  it('registers the local MCP door to close with the emitters', async () => {
+    preListenerMocks.composeIngressRpcContext.mockResolvedValue({ mcpHttpDeps: { tag: 'mcp-http-deps' } });
+    preListenerMocks.composeClientSecurityContext.mockResolvedValue({ certStack: { tag: 'cert-stack' } });
+    preListenerMocks.composeRpcContext.mockReturnValue({ observabilityBundle: { tag: 'observability-bundle' } });
+    preListenerMocks.startListenerExposureRuntime.mockResolvedValue({ runtime: {} });
+    const door = { path: '/realm/run/server.mcp.sock', close: vi.fn(async () => undefined) };
+    preListenerMocks.openLocalMcpDoor.mockResolvedValue(door);
+    const register = vi.fn();
+    const options = makeOptions({ backgroundServices: { register } as never });
+
+    await startPreListenerRuntime(options);
+
+    expect(register).toHaveBeenCalledTimes(1);
+    const service = register.mock.calls[0]![0] as { name: string; kind: string; stop: () => Promise<void> };
+    expect(service).toMatchObject({ name: 'local-mcp-door', kind: 'emitter' });
+    expect(door.close).not.toHaveBeenCalled();
+    await service.stop();
+    expect(door.close).toHaveBeenCalledTimes(1);
   });
 });
 

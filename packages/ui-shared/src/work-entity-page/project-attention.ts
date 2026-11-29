@@ -14,34 +14,47 @@ export const PROJECT_ATTENTION_LABELS: Record<ProjectAttentionScope, string> = {
 export const projectAttentionIssueText = (issue: ProjectAttentionIssue): string =>
   issue.reason === 'provider_only' ? issue.source_label + ': provider-only work is not included.' : issue.reason === 'incomplete'
     ? issue.source_label + ': saved coverage is incomplete.' : issue.reason === 'pending_project' ? 'Project changes are waiting for source confirmation.' : issue.source_label + ': saved work may be out of date.';
+const DESKTOP_ATTENTION_LABELS: Record<ProjectAttentionScope, string> = {
+  overdue_tasks: 'Overdue', due_soon_tasks: 'Due soon', blocking_commitments: 'Blockers',
+};
 const itemKey = (scope: ProjectAttentionScope, row: WorkEntityProjectAttentionRpcResponse['items'][number]) =>
   JSON.stringify([scope === 'blocking_commitments' ? 'commitment' : 'task', row.id, row.source_id, row.source_record_id ?? null, row.created_at]);
-export const renderProjectAttention = (view: ProjectAttentionView | undefined, blocked = false, desktop = false): string => {
+export const renderProjectAttention = (view: ProjectAttentionView | undefined, blocked = false, desktop = false, aboutOpen = false): string => {
   if (!view) return '';
   const data = view.snapshot, busy = blocked || view.phase === 'loading' || view.action_busy || view.copying;
   const disabled = busy ? ' aria-disabled="true"' : '';
   const selected = view.scope;
   const listFirst = desktop && selected !== undefined;
   const refreshLabel = view.phase === 'loading' ? 'Checking attention…' : 'Refresh attention';
-  const refresh = view.phase === 'unsupported' ? '' : `<button type="button" data-action="project-attention-refresh" data-project-focus="attention-refresh"${listFirst ? ` aria-label="${refreshLabel}"` : ''}${disabled}>${
-    listFirst ? view.phase === 'loading' ? 'Checking…' : 'Refresh' : refreshLabel}</button>`;
+  const refresh = view.phase === 'unsupported' ? '' : `<button type="button" data-action="project-attention-refresh" data-project-focus="attention-refresh"${desktop ? ` aria-label="${refreshLabel}"` : ''}${disabled}>${
+    desktop ? view.phase === 'loading' ? 'Checking…' : 'Refresh' : refreshLabel}</button>`;
   const readStatus = `
     ${view.phase === 'unsupported' ? '<p class="project-work-hint">Update your Recued server to check project attention.</p>' : ''}
     ${view.error && view.phase !== 'unsupported' ? `<p role="alert" tabindex="-1" data-project-focus="attention-error">${e(view.error)}${data ? ' Counts below are from the last successful read.' : ''}</p>` : ''}
     ${view.phase === 'loading' ? '<p role="status">Checking saved project work…</p>' : ''}`;
   const actionError = view.action_error ? `<p role="alert" data-project-attention-action-error>${e(view.action_error)}</p>` : '';
   const date = (value: number) => dueDayIso(value) ?? new Date(value).toLocaleString(undefined, { timeZone: data!.time_zone });
+  const scopeHint = '<p class="project-work-hint">All explicitly linked work saved on this server. Project search and list filters do not change these totals.</p>';
+  const dateHint = data ? `<p class="project-work-hint">${desktop ? 'Due soon covers the next 7 days, including today. Dates use' : 'Upcoming dates include today and use'} ${e(data.time_zone)}. Dates as of ${e(new Date(data.as_of).toLocaleString(undefined, { timeZone: data.time_zone }))}.</p>` : '';
   const summary = `
-    <header class="project-work-head${listFirst ? ' project-attention-summary-head' : ''}"><h3>Needs attention</h3>
+    <header class="project-work-head${listFirst ? ' project-attention-summary-head' : ''}"><h3 tabindex="-1" data-project-focus="attention-summary">Needs attention</h3>
       <div class="project-work-actions">${listFirst ? '' : refresh}
-        ${data ? `<button type="button" data-action="project-attention-copy" data-project-focus="attention-copy"${!view.copy_available || busy ? ' aria-disabled="true"' : ''}${view.copying ? ' aria-busy="true"' : ''}>Copy status update</button>` : ''}</div>
+        ${data ? `<button type="button" data-action="project-attention-copy" data-project-focus="attention-copy"${desktop ? ' aria-label="Copy status update"' : ''}${!view.copy_available || busy ? ' aria-disabled="true"' : ''}${view.copying ? ' aria-busy="true"' : ''}>${desktop ? 'Copy status' : 'Copy status update'}</button>` : ''}</div>
     </header>
-    <p class="project-work-hint">All explicitly linked work saved on this server. Project search and list filters do not change these totals.</p>
+    ${desktop ? '' : scopeHint}
     ${listFirst ? '' : readStatus}
-    ${data ? `<div class="project-attention-counts" role="group" aria-label="Attention scopes">${(['overdue_tasks', 'due_soon_tasks', 'blocking_commitments'] as const).map(scope =>
-      `<button type="button" data-action="project-attention-scope" data-attention-scope="${scope}" data-project-focus="attention-${scope}" aria-pressed="${selected === scope}"${disabled}><strong>${data.counts[scope]}</strong> ${PROJECT_ATTENTION_LABELS[scope]}</button>`).join('')}</div>
-      <p class="project-work-hint">Upcoming dates include today and use ${e(data.time_zone)}. Dates as of ${e(new Date(data.as_of).toLocaleString(undefined, { timeZone: data.time_zone }))}.</p>
-      ${data.coverage.issues.length || data.coverage.omitted ? `<div role="status" class="project-work-hint" data-project-attention-coverage><ul>${data.coverage.issues.map(issue => `<li>${e(projectAttentionIssueText(issue))}</li>`).join('')}</ul>${data.coverage.omitted ? `<p>${data.coverage.omitted} additional source warnings.</p>` : ''}</div>` : ''}` : ''}
+    ${data ? `<div class="project-attention-counts" role="group" aria-label="Attention scopes">${(['overdue_tasks', 'due_soon_tasks', 'blocking_commitments'] as const).map(scope => {
+      const count = data.counts[scope];
+      const label = desktop ? `<span>${DESKTOP_ATTENTION_LABELS[scope]}</span>` : PROJECT_ATTENTION_LABELS[scope];
+      const accessibleLabel = desktop && scope === 'overdue_tasks' ? ` aria-label="${count} Overdue tasks"` : '';
+      return `<button type="button" data-action="project-attention-scope" data-attention-scope="${scope}" data-project-focus="attention-${scope}"
+        aria-pressed="${selected === scope}"${accessibleLabel}${disabled}><strong>${count}</strong> ${label}</button>`;
+    }).join('')}</div>` : ''}
+    ${desktop ? `<details class="project-work-hint" data-project-attention-about${aboutOpen ? ' open' : ''}>
+      <summary data-project-focus="attention-about">About these totals</summary>
+      ${scopeHint}${dateHint}
+    </details>` : dateHint}
+    ${data && (data.coverage.issues.length || data.coverage.omitted) ? `<div role="status" class="project-work-hint" data-project-attention-coverage><ul>${data.coverage.issues.map(issue => `<li>${e(projectAttentionIssueText(issue))}</li>`).join('')}</ul>${data.coverage.omitted ? `<p>${data.coverage.omitted} additional source warnings.</p>` : ''}</div>` : ''}
     ${view.copy_notice ? `<p role="status" data-project-attention-copy-notice>${e(view.copy_notice)}</p>` : ''}
     ${view.fallback ? `<section class="work-reader-copy-fallback" aria-label="Copy project update manually"><label for="project-attention-copy-value">Project update to copy</label>
       <textarea id="project-attention-copy-value" data-work-copy-value data-project-focus="attention-copy-value" readonly rows="7" spellcheck="false">${e(view.fallback)}</textarea>

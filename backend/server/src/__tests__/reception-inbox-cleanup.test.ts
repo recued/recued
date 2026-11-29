@@ -139,7 +139,7 @@ describe('D-173 D10 — the cleanup of turned-away requests', () => {
     expect(older.dropsLeft()).toEqual(['drop-1']);
   });
 
-  it('keeps a request: idempotent, released on request, and the old purge skips it too', () => {
+  it('keeps a request: idempotent, released on request, and while kept never listed to clear nor removed', () => {
     const w = world();
     w.decline('h-1', 'sub-1', 400); w.decline('h-2', 'sub-2', 400);
     expect(w.subview.keep!({ hold_id: 'h-1', keep: true, by: 'owner', now: NOW })).toEqual({ hold_id: 'h-1', kept_at: NOW });
@@ -148,10 +148,14 @@ describe('D-173 D10 — the cleanup of turned-away requests', () => {
     // A re-reject of the same hold keeps the keep.
     w.decline('h-1', 'sub-1', 400);
     expect(w.subview.list(10).find((r) => r.hold_id === 'h-1')?.kept_at).toBe(NOW);
-    expect(w.subview.purgeOlderThan(NOW)).toBe(1);
+    expect(w.subview.listClearable!(NOW).map((r) => r.hold_id)).toEqual(['h-2']);
+    // Named anyway (the cleanup reads, then removes), the kept one stays.
+    expect(w.subview.remove!(['h-1', 'h-2'])).toBe(1);
     expect(w.rows()).toEqual(['h-1']);
     expect(w.subview.keep!({ hold_id: 'h-1', keep: false, by: 'owner', now: NOW })).toEqual({ hold_id: 'h-1', kept_at: null });
-    expect(w.subview.purgeOlderThan(NOW)).toBe(1);
+    expect(w.subview.listClearable!(NOW).map((r) => r.hold_id)).toEqual(['h-1']);
+    expect(w.subview.remove!(['h-1'])).toBe(1);
+    expect(w.rows()).toEqual([]);
   });
 });
 

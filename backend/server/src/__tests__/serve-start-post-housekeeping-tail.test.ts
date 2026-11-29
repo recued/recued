@@ -127,6 +127,19 @@ describe('startPostHousekeepingTail', () => {
       engagementLedger: engagementStoreRef, recuedPlanStore }));
   });
 
+  it('D-403 — passes the Records receipts\' and the occurrence ledgers\' passes over the database, and none without one', () => {
+    startPostHousekeepingTail(makeOptions());
+    const args = tailMocks.startRetentionPruners.mock.calls.at(-1)![0] as Record<string, { pruneBatch?: unknown } | undefined>;
+    expect(typeof args.recordsReceipts?.pruneBatch).toBe('function');
+    expect(typeof args.occurrenceLedgers?.pruneBatch).toBe('function');
+    tailMocks.startRetentionPruners.mockClear();
+    const options = makeOptions();
+    startPostHousekeepingTail({ ...options, storage: { ...options.storage, db: undefined } } as unknown as StartPostHousekeepingTailOptions);
+    const without = tailMocks.startRetentionPruners.mock.calls.at(-1)![0];
+    expect(without).not.toHaveProperty('recordsReceipts');
+    expect(without).not.toHaveProperty('occurrenceLedgers');
+  });
+
   it('D-201 — passes the webhook delivery store, whose retention had no caller', () => {
     const webhookDeliveryStoreRef = { tag: 'webhook-delivery-store' };
     const options = makeOptions();
@@ -170,6 +183,9 @@ describe('startPostHousekeepingTail', () => {
       auditLog: options.storage.auditLog,
       executionCaseLifecycle: options.app.executionCaseLifecycle,
       notificationBlock: options.notificationBlock,
+      // D-403 (2026-11-28) — with a database, the two ledgers' passes.
+      recordsReceipts: expect.objectContaining({ pruneBatch: expect.any(Function) }),
+      occurrenceLedgers: expect.objectContaining({ pruneBatch: expect.any(Function) }),
     });
     expect(tailMocks.startDdnsUpdatePoller).toHaveBeenCalledWith({
       db: options.storage.db,

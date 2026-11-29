@@ -94,11 +94,9 @@ export interface RecuedPlanStore {
   size(): Promise<number>;
   /** Delete one plan by id. Returns true when a row was removed. */
   delete(plan_id: string): Promise<boolean>;
-  /** Delete every plan whose `started_at` falls before `cutoff_ms`.
-   *  The audit-policy `retain_for_days` is per-plan; the caller-side
-   *  retention pruner derives the cutoff per-plan. Returns the
-   *  number of rows removed. */
-  clearOlderThan(cutoff_ms: number): Promise<number>;
+  // ⛔ No delete by one cutoff: each plan says how long it is kept (`audit_policy.retain_for_days`), so
+  // the retention pass (`wire-retention-pruners.ts`) lists and deletes each once its own days are up. The
+  // single-cutoff `clearOlderThan` this had, never called, was deleted 2026-11-29 (D-403).
   /** Delete every plan. Use only for explicit user reset. */
   clearAll(): Promise<void>;
 }
@@ -163,18 +161,6 @@ export const createRecuedPlanStore = (
       if (!existing) return false;
       await backing.delete(plan_id);
       return true;
-    },
-
-    async clearOlderThan(cutoff_ms) {
-      const all = await backing.list();
-      let removed = 0;
-      for (const plan of all) {
-        if (plan.started_at < cutoff_ms) {
-          await backing.delete(plan.plan_id);
-          removed++;
-        }
-      }
-      return removed;
     },
 
     async clearAll() {

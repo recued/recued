@@ -90,8 +90,6 @@ const newFakeAuditLog = (): FakeAuditLog => {
     listByDish: async () => [],
     latestByDishes: async () => new Map(),
     get: async () => null as AuditEntry | null,
-    clearOlderThan: async () => 0,
-    clearByRecipe: async () => 0,
     exportAll: async () => [],
     size: async () => 0,
     clearAll: async () => {},
@@ -100,10 +98,6 @@ const newFakeAuditLog = (): FakeAuditLog => {
     },
     listActivities: async () => activities,
     exportActivities: async () => activities,
-    clearOldestActivities: async () => 0,
-    clearOldestEntries: async () => 0,
-    countReserveEntries: async () => 0,
-    countReserveActivities: async () => 0,
     lastSuccessfulBridgeDispatch: async () => null,
   };
   return { store, activities };

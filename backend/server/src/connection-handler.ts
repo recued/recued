@@ -1,4 +1,5 @@
 import { encodeAuthForStorage, decodeAuthFromStorage } from './connection-auth-storage.js';
+import { mcpConnectionFetch, normalizeMcpConnectionTrust } from './mcp-connection-trust.js';
 export { encodeAuthForStorage, decodeAuthFromStorage } from './connection-auth-storage.js';
 import { resolveConnectionOAuthApp,assertConnectionOAuthAppCurrent } from './connection-saved-oauth-app.js';
 import type { OAuthAppConfigStore } from './oauth-app-config-store.js';
@@ -1764,12 +1765,14 @@ export const handleConnectionEnroll = async (
   }
   const existing = deps.store.get(kind, name);
   const requestedConfig = ensureConfig('collection.connection.enroll', a.config);
-  const config = normalizeMessengerIngressConfig(
+  const previousConfig = existing ? parseStoredConfig(existing.config_json) : undefined;
+  const messengerConfig = normalizeMessengerIngressConfig(
     'collection.connection.enroll',
     subtype,
     requestedConfig,
-    existing ? parseStoredConfig(existing.config_json) : undefined,
+    previousConfig,
   );
+  const config = normalizeMcpConnectionTrust(kind, subtype, messengerConfig, previousConfig);
   ensureValidMatchPatterns('collection.connection.enroll', config);
   ensureValidPeerAdmission('collection.connection.enroll', config);
   assertEmailMailbox(deps, kind, subtype, config);
@@ -2025,12 +2028,13 @@ export const handleConnectionUpdate = async (
         merged[key] = existingConfig[key];
       }
     }
-    const normalized = normalizeMessengerIngressConfig(
+    const messengerConfig = normalizeMessengerIngressConfig(
       'collection.connection.update',
       existing.subtype,
       merged,
       existingConfig,
     );
+    const normalized = normalizeMcpConnectionTrust(kind, existing.subtype, messengerConfig, existingConfig);
     ensureValidMatchPatterns('collection.connection.update', normalized);
     ensureValidPeerAdmission('collection.connection.update', normalized);
     config_json = JSON.stringify(normalized);
@@ -2437,8 +2441,12 @@ const probeConnection = async (
   // refuse cross-origin redirects before credentials can follow them. The
   // narrow injected seam remains for deterministic tests.
   const stop = opts.signal;
+  const mcpHttpFetch = kind === 'mcp' ? mcpConnectionFetch(existing, deps.resolveFetch) : undefined;
   const fetcher: HttpFetcher = deps.fetcher ?? (() => {
-    const bounded = makeBoundedOriginHttpFetcher({ timeoutMs: probeTimeoutMs });
+    const bounded = makeBoundedOriginHttpFetcher({
+      timeoutMs: probeTimeoutMs,
+      ...(mcpHttpFetch ? { fetchImpl: mcpHttpFetch } : {}),
+    });
     return stop === undefined ? bounded : (url, init) => bounded(url, { ...init, signal: stop });
   })();
   const truncateError = (message: string): string =>
@@ -3088,7 +3096,7 @@ const probeConnection = async (
           }
           return healthOf('unreachable', 'jsonrpc_initialize_unsupported_version');
         } else {
-          const legacyFetch = deps.resolveFetch ?? globalThis.fetch.bind(globalThis);
+          const legacyFetch = mcpHttpFetch ?? globalThis.fetch.bind(globalThis);
           return await streamHealth(await probeMcpLegacySseTools(
             stop === undefined ? legacyFetch : (input, init) => legacyFetch(input, {
               ...init,
@@ -3169,7 +3177,7 @@ const probeConnection = async (
               // bypassed for the real network.
               const pushFetch = deps.fetcher === undefined
                 ? (async (input, init) => fetchOriginPinned(
-                    deps.resolveFetch ?? globalThis.fetch.bind(globalThis),
+                    mcpHttpFetch ?? globalThis.fetch.bind(globalThis),
                     typeof input === 'string' ? input : String(input),
                     { ...init, signal: init?.signal ?? AbortSignal.timeout(remainingProbeMs()) },
                     url.origin,

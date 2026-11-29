@@ -22,6 +22,7 @@ const sse: ConnectionSchema = {
       type: 'url',
       placeholder: 'https://mcp.github.com/sse',
     },
+    { key: 'config.mcp_tls', label: 'Imported CA', type: 'json', hidden: true, optional: true },
     {
       key: 'auth.type',
       label: 'Auth Type',

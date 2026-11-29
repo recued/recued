@@ -15,8 +15,10 @@
  *      first accepted /health response, codex-pack is left exactly as installed
  *      and named to the owner, authority rows on both survive byte-for-byte,
  *      and a second boot is a quiet no-op.
- *   2. stdio MCP: an initialize/tools-list exchange queued at process spawn is
- *      answered only after the same three migrations are durable.
+ *   2. stdio MCP (D-411): `recued --mcp`, started with the server and holding a
+ *      contract's key, pipes an initialize/tools-list exchange queued at its
+ *      spawn to the booting server's MCP door, which answers only after the
+ *      same three migrations are durable.
  *   3. held source: an unreviewed v1 body of a ledger pack is not overwritten,
  *      HTTP still comes up, and the owner is notified with a Packs deep link.
  *
@@ -51,6 +53,7 @@ import {
   D165_CONTRACT_SCHEMA,
   normalizeBulkPackInstallPlan,
   parseBulkPackManifest,
+  validateMcpInboundTokenInput,
   type BulkPackManifest,
   type CompositionIngredient,
   type EntitySchemaIngredientInput,
@@ -61,7 +64,9 @@ import { decomposeComposition } from '@recued/ingredient-authoring';
 import { bootServerIdentity } from '../src/identity/boot.js';
 import { createLocalManifestStore } from '../src/ingredient-authoring/local-manifest-store.js';
 import { recordPackInventory } from '../src/pack-inventory.js';
+import { createChatInboundTokenStore, ensureChatInboundTokenSchema } from '../src/storage/chat-inbound-token-store.js';
 import { createConnectionCatalogBindingStore } from '../src/storage/connection-catalog-binding-store.js';
+import { createContractDefinitionStore } from '../src/storage/contract-definition-store.js';
 import { createContractGrantEntryStore } from '../src/storage/contract-grant-entry-store.js';
 import { createContractGrantStore } from '../src/storage/contract-grant-store.js';
 import { createContractStore, type ContractRow } from '../src/storage/contract-store.js';
@@ -987,6 +992,35 @@ const runServeArm = async (
     + 'restart was quiet');
 };
 
+/** D-411 — `recued --mcp` passes only a contract's key to the running server, so arm 2's
+ *  realm gets a contract and its key, as an owner makes them in the web app (Contracts). */
+const mintContractKey = (dbPath: string): string => {
+  const db = new Database(dbPath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
+  try {
+    const definition = createContractDefinitionStore(createContractStore(db)).mint({
+      minted_by: 'artifact rehearsal',
+      display_name: 'Artifact rehearsal',
+      scope: {},
+      key_authority: 'contract',
+    });
+    ensureChatInboundTokenSchema(db);
+    const input = validateMcpInboundTokenInput({
+      label: 'Artifact rehearsal',
+      contract_id: definition.contract_id,
+      grants: {},
+      concurrency_tier: 5,
+      chat_mode: null,
+    });
+    if (!input.ok) throw new Error(`rehearsal key refused: ${JSON.stringify(input.issues)}`);
+    return createChatInboundTokenStore(db).issueToken({ value: input.value, now: Date.now() }).bearer_plaintext;
+  } finally {
+    db.close();
+  }
+};
+
 interface McpDriveResult {
   responses: Record<string, unknown>[];
   stateAtToolsList: RealmState;
@@ -1084,25 +1118,40 @@ const runMcpArm = async (
   fixtures: readonly PackFixture[],
   armRoot: string,
 ): Promise<void> => {
-  say('arm 2/3: production stdio MCP boot before first tools/list response');
-  const dbPath = join(armRoot, 'realm.db');
-  const before = await seedRealm(dbPath, fixtures);
-  const drive = await driveMcp(
-    artifact,
-    dbPath,
-    fixtures,
-    runtimeEnvironment(join(armRoot, 'home')),
-  );
-  assert.equal(drive.exitCode, 0, `MCP artifact exit:\n${drive.stderr.slice(-4000)}`);
-  const toolsList = drive.responses.find((message) => message.id === 2);
-  assert.ok(toolsList !== undefined, 'MCP artifact answered tools/list');
-  assert.equal('error' in toolsList, false, `MCP tools/list error: ${JSON.stringify(toolsList)}`);
-  const result = record(toolsList.result, 'MCP tools/list result');
-  assert.ok(Array.isArray(result.tools), 'MCP tools/list result carries tools[]');
-  assertMigrated(before, drive.stateAtToolsList, fixtures);
-  assertLedgerReport(drive.stderr, 'MCP artifact boot');
-  say(`arm 2/3 PASS: queued MCP intake answered only after all ${LEDGER_PACKS.length} `
-    + `v${LAUNCH_SAFE_TARGET_VERSION} bodies were durable`);
+  say('arm 2/3: production `recued --mcp` piped to the booting server, answered after reconciliation');
+  // D-411: `recued --mcp` has no copy of the server any more; it reaches the running server
+  // through the realm's MCP door, a socket in `<realm folder>/run`. A realm folder as short as
+  // an owner's keeps that socket in the realm (a path past 103 bytes moves it under HOME).
+  const realmRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'rcd-'));
+  try {
+    const dbPath = join(realmRoot, 'realm.db');
+    const before = await seedRealm(dbPath, fixtures);
+    const key = mintContractKey(dbPath);
+    const env = runtimeEnvironment(join(armRoot, 'home'));
+    const port = await freePort();
+    // Both start together: the pipe queues its intake at spawn and waits for the door, which
+    // answers 503 until the server's boot, reconciliation included, has finished.
+    const server = startArtifact(artifact, [
+      'serve', '--db', dbPath, '--port', String(port), '--config', configFor(armRoot),
+    ], env);
+    try {
+      const drive = await driveMcp(artifact, dbPath, fixtures, { ...env, RECUED_MCP_TOKEN: key });
+      assert.equal(drive.exitCode, 0, `MCP artifact exit:\n${drive.stderr.slice(-4000)}`);
+      const toolsList = drive.responses.find((message) => message.id === 2);
+      assert.ok(toolsList !== undefined, 'MCP artifact answered tools/list');
+      assert.equal('error' in toolsList, false, `MCP tools/list error: ${JSON.stringify(toolsList)}`);
+      const result = record(toolsList.result, 'MCP tools/list result');
+      assert.ok(Array.isArray(result.tools), 'MCP tools/list result carries tools[]');
+      assertMigrated(before, drive.stateAtToolsList, fixtures);
+      assertLedgerReport(server.output(), 'server boot behind the MCP pipe');
+    } finally {
+      await stopArtifact(server);
+    }
+  } finally {
+    rmSync(realmRoot, { recursive: true, force: true });
+  }
+  say(`arm 2/3 PASS: \`recued --mcp\` intake queued at spawn was answered through the door only after `
+    + `all ${LEDGER_PACKS.length} v${LAUNCH_SAFE_TARGET_VERSION} bodies were durable`);
 };
 
 /** A local edit nobody reviewed: the download may now read the browser's

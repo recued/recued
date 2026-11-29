@@ -162,11 +162,12 @@ describe('D-247 slice 5 — the corpus pass is idempotent', () => {
 /** ⛔⛔ THE WIRING RATCHET, and it exists because the seed shipped on ONE of two
  *  boot paths and the gap was invisible to every runtime test.
  *
- *  `compose-app-context.ts` (serve) and `cli-context/mcp.ts` (stdio MCP) both
- *  open the same database and both call `reconcileOwnerGrants`. Seeding on only
- *  one means a recipe saved under one binary carries no grant row until the other
- *  happens to open the same file — and "which binary started last" is not a thing
- *  the owner's catalog should depend on.
+ *  `compose-app-context.ts` (serve) and the standalone `recued --mcp` copy both
+ *  opened the same database and both called `reconcileOwnerGrants`. Seeding on
+ *  only one meant a recipe saved under one binary carried no grant row until the
+ *  other happened to open the same file — and "which binary started last" is not a
+ *  thing the owner's catalog should depend on. D-411 slice 5 deleted the copy
+ *  (`recued --mcp` now pipes to the server), leaving the serve boot alone.
  *
  *  ⚠ Counts BOOT PATHS, not files: the unit the rule applies to is "a place that
  *  reconciles owner grants at startup", so the next one added fails here rather
@@ -226,12 +227,12 @@ describe('D-247 open item 1 — the boot reconcile never touches the recipe kind
 });
 
 describe('D-247 — every boot path that reconciles owner grants also seeds recipes', () => {
+  // The standalone `recued --mcp` boot was the second until D-411 slice 5 deleted it.
   const BOOT_PATHS = [
     'backend/server/src/serve/compose-app-context.ts',
-    'backend/server/src/cli-context/mcp.ts',
   ];
 
-  it('both known boot paths call installRecipeGrantSeed', async () => {
+  it('the known boot path calls installRecipeGrantSeed', async () => {
     const { readFileSync } = await import('node:fs');
     for (const rel of BOOT_PATHS) {
       const src = readFileSync(new URL(`../../../../${rel}`, import.meta.url), 'utf8');

@@ -797,6 +797,58 @@ describe('connection.mcp handler — transport dispatch', () => {
     expect(toolCall.headers['mcp-session-id']).toBe('SESS-1');
   });
 
+  // A connection whose `mcp_tls` names a private CA (an imported MCP setup file) is called through the fetch
+  // the server builds for that connection alone (`mcp-connection-trust.ts`): it trusts only that CA, for that
+  // origin. One request on the default fetch would meet the system's trust store instead.
+  const privateCaRow = (): ConnectionRow => mkRow({
+    config_json: JSON.stringify({
+      transport: 'sse',
+      endpoint: 'https://office.example.test:8443/mcp',
+      mcp_tls: { origin: 'https://office.example.test:8443', ca_pem: '-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n' },
+    }),
+  });
+
+  it('sends the handshake and the call of a connection with an imported CA through that connection’s own fetch', async () => {
+    const server = handshakeServer((_call, request) => new Response(
+      JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { content: [{ type: 'text', text: 'scoped' }] } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ));
+    const unscoped: string[] = [];
+    const defaultFetch = (async (input: RequestInfo | URL) => {
+      unscoped.push(String(input));
+      return new Response('the default fetch', { status: 500 });
+    }) as unknown as typeof fetch;
+    const given: Array<{ pk: string; base: typeof fetch }> = [];
+    const handler = createConnectionMcpHandler({
+      decodeAuth: async () => ({ type: 'none' }),
+      fetchImpl: defaultFetch,
+      fetchForConnection: (row, base) => {
+        given.push({ pk: row.pk, base });
+        return server.fetch;
+      },
+    });
+    const row = privateCaRow();
+
+    await expect(handler(row, { tool: 'search' }, mkCall())).resolves.toMatchObject({ status: 'ok' });
+
+    expect(unscoped).toEqual([]);
+    expect(given.length).toBeGreaterThan(0);
+    expect(given.every((g) => g.pk === row.pk && g.base === defaultFetch)).toBe(true);
+    const methods = server.calls.map((c) => (JSON.parse(c.body ?? '{}') as { method?: string }).method);
+    expect(methods).toEqual(expect.arrayContaining(['initialize', 'tools/call']));
+  });
+
+  it('refuses a connection with an imported CA when the runtime has no fetch that can use it, and sends nothing', async () => {
+    // A runtime without the server's capability must not quietly call a private-CA endpoint with the
+    // system's trust store.
+    const server = handshakeServer(() => new Response('{}', { status: 200 }));
+    const handler = createConnectionMcpHandler({ decodeAuth: async () => ({ type: 'none' }), fetchImpl: server.fetch });
+
+    await expect(handler(privateCaRow(), { tool: 'search' }, mkCall()))
+      .rejects.toMatchObject({ code: 'MCP_TRANSPORT_NOT_IMPLEMENTED' });
+    expect(server.calls).toEqual([]);
+  });
+
   it('refuses a result whose resultType it cannot consume', async () => {
     // MRTR: the server is asking a QUESTION, not returning an answer. Passing
     // it through would hand the recipe `inputRequests` as the tool's output.

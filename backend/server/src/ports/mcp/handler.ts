@@ -183,11 +183,18 @@ export interface McpSubscriptionsPort {
     readonly acknowledged: McpAcknowledgedNotifications;
     close(): void;
   }>;
-  /** The tool-list notices for a 2025-era client's `GET /mcp` stream. */
+  /** The tool-list notices for a 2025-era client's `GET /mcp` stream, and
+   *  (D-411 slice 3) Recued's own action-status and recipe-callback notices,
+   *  which carry `params`.
+   *
+   *  D-411 — resumability: a frame may carry an SSE event id, the stream's
+   *  opening carries `cursor`, and a client that reconnects names the last id
+   *  it heard (`Last-Event-ID`) so the port can tell it what it missed. */
   openLegacy(input: {
     token: string;
-    send: (frame: { jsonrpc: '2.0'; method: string }) => void;
-  }): { close(): void };
+    send: (frame: { jsonrpc: '2.0'; method: string; params?: Record<string, unknown> }, eventId?: string) => void;
+    lastEventId?: string;
+  }): { close(): void; readonly cursor?: string };
 }
 
 export interface McpPortHandlerOptions {
@@ -340,6 +347,12 @@ export const createMcpPortHandler = (
   };
 
   /** Keep an open server stream from looking idle to a proxy until it closes. */
+  /** An SSE `id:` line, or nothing: only an id with no line break or NUL in it. */
+  const sseId = (eventId: string | undefined): string =>
+    (eventId !== undefined && eventId.length > 0 && !/[\r\n\0]/.test(eventId) ? `id: ${eventId}\n` : '');
+  const headerValue = (value: string | string[] | undefined): string | undefined =>
+    (Array.isArray(value) ? value[0] : value);
+
   const keepStreamAlive = (res: ServerResponse): void => {
     const timer = setInterval(() => { writeToStream(res, ': keep-alive\n\n'); }, keepaliveMs);
     timer.unref?.();
@@ -578,16 +591,26 @@ export const createMcpPortHandler = (
       res.setHeader('connection', 'keep-alive');
       res.setHeader('x-accel-buffering', 'no');
       res.flushHeaders?.();
-      res.write(`event: endpoint\ndata: /mcp?sessionId=${encodeURIComponent(sessionId)}\n\n`);
       // The only channel a 2025-era server has: tool-list notices go on this
       // stream, whichever kind of client opened it. Both kinds read a
       // `message` event (and skip the `endpoint` one when they do not use it).
+      // ⚠ The `endpoint` event goes first, so a frame sent while the port opens
+      // waits for it.
+      const lastEventId = headerValue(req.headers['last-event-id']);
+      let opened = false;
+      const early: string[] = [];
       const notices = subscriptions?.openLegacy({
         token,
-        send: (frame) => {
-          writeToStream(res, `event: message\ndata: ${JSON.stringify(frame)}\n\n`);
+        ...(lastEventId !== undefined && lastEventId.length > 0 && lastEventId.length <= 200 ? { lastEventId } : {}),
+        send: (frame, eventId) => {
+          const event = `${sseId(eventId)}event: message\ndata: ${JSON.stringify(frame)}\n\n`;
+          if (opened) writeToStream(res, event);
+          else early.push(event);
         },
       });
+      res.write(`${sseId(notices?.cursor)}event: endpoint\ndata: /mcp?sessionId=${encodeURIComponent(sessionId)}\n\n`);
+      opened = true;
+      for (const event of early.splice(0)) writeToStream(res, event);
       keepStreamAlive(res);
       const forget = (): void => {
         if (legacySseSessions.get(sessionId)?.response === res) {

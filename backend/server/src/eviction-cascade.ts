@@ -55,12 +55,21 @@ export interface CascadeConfig {
   orphanScanMaxBlobs: number;
   /** Hysteresis — drop to `running` only below `pressureAt × hysteresisRatio`. */
   hysteresisRatio: number;
+  /** D-403, 2026-11-28 — an orphan sweep keeps any blob written less than this long ago, so bytes a writer
+   *  stored before its row landed (a Reception drop reads the rest of the upload first) are never taken.
+   *  Default `CASCADE_ORPHAN_GRACE_MS`. */
+  orphanGraceMs?: number;
 }
+
+/** One hour: far longer than any writer takes between its bytes and its row, and the cache's LRU evicts
+ *  its least recently used values, so what the grace keeps back is rarely what a sweep was freeing. */
+export const CASCADE_ORPHAN_GRACE_MS = 60 * 60 * 1000;
 
 export const DEFAULT_CASCADE_CONFIG: CascadeConfig = {
   debounceWindowMs: 60_000,
   orphanScanMaxBlobs: 1000,
   hysteresisRatio: 0.9,
+  orphanGraceMs: CASCADE_ORPHAN_GRACE_MS,
 };
 
 export interface EvictionCascadeDeps {
@@ -269,7 +278,8 @@ export const createEvictionCascade = (
           deps.cacheBlobRefs().forEach((h) => keep.add(h));
           if (deps.collectionBlobRefs) deps.collectionBlobRefs().forEach((h) => keep.add(h));
           const sweepBefore = await deps.cacheBlobs.totalBytes();
-          await deps.cacheBlobs.sweepOrphans(keep);
+          // ⛔ And nothing written within the grace: a writer's row lands after its bytes.
+          await deps.cacheBlobs.sweepOrphans(keep, { graceMs: cfg.orphanGraceMs ?? CASCADE_ORPHAN_GRACE_MS });
           const sweepAfter = await deps.cacheBlobs.totalBytes();
           const freed = Math.max(0, sweepBefore - sweepAfter);
           bytes_freed += freed;
@@ -294,7 +304,7 @@ export const createEvictionCascade = (
           deps.sharedBlobRefs().forEach((h) => keep.add(h));
           if (deps.annotationBlobRefs) deps.annotationBlobRefs().forEach((h) => keep.add(h));
           const sweepBefore = await deps.sharedBlobs.totalBytes();
-          await deps.sharedBlobs.sweepOrphans(keep);
+          await deps.sharedBlobs.sweepOrphans(keep, { graceMs: cfg.orphanGraceMs ?? CASCADE_ORPHAN_GRACE_MS });
           const sweepAfter = await deps.sharedBlobs.totalBytes();
           const freed = Math.max(0, sweepBefore - sweepAfter);
           bytes_freed += freed;

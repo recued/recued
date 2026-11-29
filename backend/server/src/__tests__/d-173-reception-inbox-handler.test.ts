@@ -52,7 +52,6 @@ import {
   handleReceptionInboxList,
   handleReceptionInboxReject,
   pingReceptionInbox,
-  purgeReceptionInboxSubview,
   queryReceptionInboxHeldOps,
   recomputeApprovedTarget,
   validateEditsAgainstSchema,
@@ -185,13 +184,6 @@ const makeSubviewStore = (): ReceptionInboxSubviewStore & {
           ? { last_rejected_at: Math.max(...hits.map((r) => r.dismissed_at)) }
           : {}),
       };
-    },
-    purgeOlderThan(cutoff) {
-      const before = rows.length;
-      for (let i = rows.length - 1; i >= 0; i -= 1) {
-        if (rows[i]!.dismissed_at < cutoff) rows.splice(i, 1);
-      }
-      return before - rows.length;
     },
   };
 };
@@ -939,18 +931,6 @@ describe('reject → subview (D10)', () => {
     expect(sub.items).toHaveLength(1);
     expect(sub.items[0]!.status).toBe('dismissed');
     expect(sub.items[0]!.arg_schema.fields).toEqual([]);
-  });
-
-  it('auto_cleanup_days=0 purges the whole subview', async () => {
-    const h = makeHarness();
-    await seedHeld(h);
-    await handleReceptionInboxReject(h.deps, { hold_id: 'cp-1' }, ADMIN);
-    // dismissed_at === NOW; cutoff for 0 days is NOW (strictly-older purge),
-    // so a row stamped a hair in the past purges. Stamp it older to assert.
-    h.subviewStore.rows[0]!.dismissed_at = NOW - 1;
-    const purged = purgeReceptionInboxSubview(h.deps, 0);
-    expect(purged).toBe(1);
-    expect(h.subviewStore.rows).toHaveLength(0);
   });
 });
 

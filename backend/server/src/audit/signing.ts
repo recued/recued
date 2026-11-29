@@ -289,17 +289,11 @@ export const createSigningAuditLog = (
       underlying.listByDish(dish_id, limit, axis),
     latestByDishes: (dish_ids) => underlying.latestByDishes(dish_ids),
     get: (run_id) => underlying.get(run_id),
-    clearOlderThan: (cutoff_ms) => underlying.clearOlderThan(cutoff_ms),
-    clearByRecipe: (recipe_id) => underlying.clearByRecipe(recipe_id),
     exportAll: () => underlying.exportAll(),
     size: () => underlying.size(),
     clearAll: () => underlying.clearAll(),
     listActivities: (limit) => underlying.listActivities(limit),
     exportActivities: () => underlying.exportActivities(),
-    clearOldestActivities: (limit) => underlying.clearOldestActivities(limit),
-    clearOldestEntries: (limit) => underlying.clearOldestEntries(limit),
-    countReserveEntries: () => underlying.countReserveEntries(),
-    countReserveActivities: () => underlying.countReserveActivities(),
     lastSuccessfulBridgeDispatch: (bridge_id, target_pattern) =>
       underlying.lastSuccessfulBridgeDispatch(bridge_id, target_pattern),
     async logActivity(entry: ActivityEntry, opts?: AppendOptions): Promise<void> {

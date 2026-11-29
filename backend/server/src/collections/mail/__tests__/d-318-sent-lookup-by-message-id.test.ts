@@ -68,6 +68,8 @@ describe('D-318 Gmail Sent lookup by Message-ID', () => {
     providerConfig,
     fetcher,
     scheduler: () => () => undefined,
+    // A quota refusal (the 429 below) is waited out before it fails the lookup: here the waits take no time.
+    sleep: async () => {},
   });
   const metadata = (id: string, headers: Record<string, string>, labelIds = ['SENT']) => ({
     id,

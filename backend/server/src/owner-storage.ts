@@ -279,6 +279,19 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
     return { kind: 'form_posts', group: 'activity', label: 'Form posts and bookings', items: row.items, item_words: 'posts',
       ...(row.oldest !== null ? { oldest_at: row.oldest } : {}), added_30d: row.added, hold: 'visitor_record' };
   });
+  /** 2026-11-28 — what changed in each record, one entry per change, every pack's (the Records outbox). Shown,
+   *  never purged: the change review reads it, and payments, credits and refunds are checked against it (the
+   *  owner chose "Receipts only": its delivery receipts go after 30 days, the entries stay). SQLite reads it
+   *  through the history index, which holds every column this needs, so no row is read: measured 2026-11-28,
+   *  22 ms for 200,000 changes, once a minute at most and only while Storage is open. */
+  const historyKind = (since: number): StorageKindRow | undefined => optional(() => {
+    const row = one<{ items: number; oldest: number | null; added: number }>(`SELECT count(*) AS items, min(created_at) AS oldest,
+      coalesce(sum(created_at >= ?),0) AS added FROM core_record_outbox`, since);
+    return row.items > 0
+      ? { kind: 'records_history', group: 'records', label: 'Records change history', items: row.items, item_words: 'changes',
+        ...(row.oldest !== null ? { oldest_at: row.oldest } : {}), added_30d: row.added, hold: 'history' as const }
+      : undefined;
+  });
   /** Slice 5 — the small records that keep something from happening twice: a mail sent once, a declined
    *  commitment not proposed again, an old answer not reused, a request not repeated, a repair not run twice.
    *  Shown, never purged: deleting one lets the thing it guards happen again. */
@@ -389,6 +402,7 @@ export const createOwnerStorage = (deps: OwnerStorageDeps): OwnerStorage => {
     const since = at - 30 * DAY;
     const kinds = [
       ...recordsKinds(since),
+      historyKind(since),
       runsKind(since), readingsKind(since), conversationsKind(since), derivedKind(since), knowledgeKind(),
       webhooksKind(since), visitsKind(since), formPostsKind(since), onceKind(),
       ...gatedKinds(since),

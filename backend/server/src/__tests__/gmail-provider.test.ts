@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   canonicalizeGmail,
   createGmailProvider,
+  GMAIL_LOOKUP_QUOTA_WAIT_BUDGET_MS,
   GMAIL_QUOTA_WAIT_BUDGET_MS,
   gmailQuotaWaitMs,
   isGmailQuotaRefusal,
@@ -19,7 +20,9 @@ import {
 } from '../collections/mail/gmail-provider.js';
 import { CollectionStoppedError } from '../collections/stop-signal.js';
 import type { HttpFetcher, OAuthAccountStore, OAuthProviderConfig } from '../collections/mail/oauth.js';
-import type { MailProvider, MailSyncOutcome, ProviderSyncEvent } from '../collections/mail/provider.js';
+import type {
+  MailProvider, MailSentReconciliationQuery, MailSyncOutcome, ProviderSyncEvent,
+} from '../collections/mail/provider.js';
 
 // ────────────────────────────────────────────────────────────────
 // Helpers
@@ -1157,6 +1160,108 @@ describe('GmailProvider — a sync read waits out a quota refusal and tries agai
     await new Promise(done => setTimeout(done, 50));
     await provider.close();
     await expect(scan).rejects.toBeInstanceOf(CollectionStoppedError);
+    expect(Date.now() - started).toBeLessThan(1_500);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────
+// 2026-11-28 — a sent-mail lookup waits out a quota refusal too, within its own short budget
+// ────────────────────────────────────────────────────────────────
+
+describe('GmailProvider — a sent-mail lookup waits out a quota refusal, briefly', () => {
+  const reply = (status: number, body: unknown) => ({ status, ok: status >= 200 && status < 300,
+    async json() { return body; }, async text() { return typeof body === 'string' ? body : JSON.stringify(body); } });
+  const REQUEST = 'req-1@mail.example.test';
+  const SENT_AT = Date.UTC(2026, 10, 20, 9, 0, 0);
+  /** A message in the mailbox's Sent folder, as a metadata read returns it. */
+  const sent = (id: string, headers: Record<string, string>) => ({ id, threadId: 't1', labelIds: ['SENT'],
+    internalDate: String(SENT_AT), payload: { headers: Object.entries(headers).map(([name, value]) => ({ name, value })) } });
+  const QUERY: MailSentReconciliationQuery = { proof_kind: 'envelope', reconciliation_id: `quota-${'a'.repeat(64)}`,
+    recipient: 'ann@example.test', subject: 'Your booking', sent_after: SENT_AT - 1_000, sent_before: SENT_AT + 60_000 };
+  /** `refuse` answers the reads it refuses. Every other read finds the request's Sent copy and one reply to it, and
+   *  the reconciliation scan finds an empty Sent window. `sleep: false` waits on real timers. */
+  const lookups = (refuse: (url: string) => ReturnType<typeof reply> | undefined, sleep = true) => {
+    const waits: number[] = [];
+    const logged: string[] = [];
+    const store = makeStore({ 'gmail.work.access_token': 'at', 'gmail.work.expires_at': String(Date.now() + 3600_000),
+      'gmail.work.refresh_token': 'rt' });
+    const fetcher: HttpFetcher = async (url) => {
+      const refused = refuse(url);
+      if (refused) return refused;
+      const { pathname, searchParams } = new URL(url);
+      if (pathname.endsWith('/messages')) {
+        return (searchParams.get('q') ?? '').startsWith('rfc822msgid:')
+          ? reply(200, { messages: [{ id: 's1', threadId: 't1' }] })
+          : reply(200, { messages: [] });
+      }
+      if (pathname.endsWith('/messages/s1')) {
+        return reply(200, sent('s1', { 'Message-ID': `<${REQUEST}>`, To: 'chat@example.test', Subject: 'Can you book it?' }));
+      }
+      if (pathname.endsWith('/threads/t1')) return reply(200, { id: 't1', messages: [sent('a1', { 'In-Reply-To': `<${REQUEST}>` })] });
+      return reply(404, 'nope');
+    };
+    const provider = createGmailProvider({ slug: 'work', config: () => mkConfig(), accountStore: store, providerConfig, fetcher,
+      scheduler: () => () => undefined, log: (_level, msg) => { logged.push(msg); },
+      ...(sleep ? { sleep: async (ms: number) => { waits.push(ms); } } : {}) });
+    return { provider, waits, logged };
+  };
+  /** Refuses `match`ing reads `times` times, then lets them through. */
+  const refusing = (match: (url: string) => boolean, times: number, status = 403, body: unknown = QUOTA_BODY) => {
+    let left = times;
+    return (url: string) => (match(url) && left-- > 0 ? reply(status, body) : undefined);
+  };
+  const isSearch = (url: string): boolean => new URL(url).pathname.endsWith('/messages');
+
+  it('reads a refused search again after a wait, and answers as if it had not been refused', async () => {
+    const r = lookups(refusing(isSearch, 1));
+    await expect(r.provider.lookupSentByMessageId!({ rfc_message_id: REQUEST })).resolves.toEqual({
+      status: 'found', matches: [{ to: ['chat@example.test'], subject: 'Can you book it?', sent_at: SENT_AT }] });
+    expect(r.waits).toHaveLength(1);
+    expect(r.waits[0]).toBeGreaterThanOrEqual(2_000);
+    expect(r.waits[0]).toBeLessThan(3_000);
+    expect(r.logged).toContain('gmail quota refused a sent-mail lookup; waiting before trying it again');
+    expect(r.provider.health().error_count_24h).toBe(0);
+  });
+
+  it('waits out a 429 on a reply thread, and a refusal on the reconciliation scan', async () => {
+    const replies = lookups(refusing(u => u.includes('/threads/t1'), 1, 429, 'Too many requests'));
+    await expect(replies.provider.lookupSentReplies!({ rfc_message_id: REQUEST })).resolves.toEqual({
+      status: 'found', matches: [{ reconciliation_id: null, sent_at: SENT_AT }] });
+    expect(replies.waits).toHaveLength(1);
+
+    const scan = lookups(refusing(isSearch, 2));
+    await expect(scan.provider.lookupSentByReconciliationId!(QUERY)).resolves.toMatchObject({ status: 'not_found' });
+    expect(scan.waits).toHaveLength(2);
+  });
+
+  it('shares one short budget across the lookup\'s reads, then answers unavailable as before', async () => {
+    // The search is refused once (about 2 s), then the Sent copy's read every time: its first wait is the lookup's
+    // second (about 4 s, not 2 s), and a third (8 s) would take the lookup past ten seconds of waiting.
+    const searchOnce = refusing(isSearch, 1);
+    const r = lookups(url => (url.includes('/messages/s1') ? reply(403, QUOTA_BODY) : searchOnce(url)));
+    await expect(r.provider.lookupSentByMessageId!({ rfc_message_id: REQUEST }))
+      .resolves.toEqual({ status: 'unavailable', reason: 'provider_error' });
+    expect(r.waits).toHaveLength(2);
+    expect(r.waits[1]).toBeGreaterThanOrEqual(4_000);
+    expect(r.waits[1]).toBeLessThan(5_000);
+    expect(r.waits.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(GMAIL_LOOKUP_QUOTA_WAIT_BUDGET_MS);
+    expect(r.provider.health().error_count_24h).toBe(1);
+  });
+
+  it('fails a 403 that is not a quota refusal at once, as before', async () => {
+    const r = lookups(refusing(isSearch, 99, 403, { error: { errors: [{ reason: 'insufficientPermissions' }] } }));
+    await expect(r.provider.lookupSentByMessageId!({ rfc_message_id: REQUEST }))
+      .resolves.toEqual({ status: 'unavailable', reason: 'provider_error' });
+    expect(r.waits).toEqual([]);
+  });
+
+  it('ends a lookup waiting out a refusal at once when the provider closes', async () => {
+    const r = lookups(() => reply(403, QUOTA_BODY), false);
+    const started = Date.now();
+    const lookup = r.provider.lookupSentByMessageId!({ rfc_message_id: REQUEST });
+    await new Promise(done => setTimeout(done, 50));
+    await r.provider.close();
+    await expect(lookup).resolves.toEqual({ status: 'unavailable', reason: 'provider_error' });
     expect(Date.now() - started).toBeLessThan(1_500);
   });
 });

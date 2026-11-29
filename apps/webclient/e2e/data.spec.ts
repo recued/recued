@@ -1140,9 +1140,12 @@ test('Data makes room for the active collection and keeps navigation in the head
   await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
   await page.getByRole('button', { name: 'Pin navigation', exact: true }).click();
 
+  const header = page.getByRole('heading', { level: 1, name: 'Data', exact: true }).locator('..');
+  await expect(header.getByRole('group', { name: 'Data or Memory' })).toBeVisible();
+  await expect(header.getByRole('link', { name: 'Saved views', exact: true })).toBeVisible();
   const rail = page.getByRole('tablist', { name: 'Data collections' });
-  const collapse = page.getByRole('button', { name: 'Collapse collections', exact: true });
-  const show = page.getByRole('button', { name: 'Show collections', exact: true });
+  const collapse = header.getByRole('button', { name: 'Collapse collections', exact: true });
+  const show = header.getByRole('button', { name: 'Show collections', exact: true });
   const collections = page.getByRole('combobox', { name: 'Collection', exact: true });
   const contacts = page.getByRole('tabpanel', { name: 'Contacts', exact: true });
   const query = contacts.getByRole('searchbox', { name: 'Search contacts' });
@@ -1174,6 +1177,13 @@ test('Data makes room for the active collection and keeps navigation in the head
   await expect(tasks).toHaveAttribute('aria-selected', 'true');
   await page.keyboard.press('Tab');
   await expect(tasks).toBeFocused();
+
+  await collapse.focus();
+  await page.setViewportSize({ width: 1279, height: 900 });
+  await expect(collapse).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Collapse collections', exact: true })).toBeFocused();
+  await page.setViewportSize({ width: 1536, height: 900 });
+  await expect(collapse).toBeFocused();
 });
 
 test('Data keeps the desktop collection choice through resize and reload, with focus on the visible navigation', async ({ page }) => {
@@ -1292,7 +1302,7 @@ test('Data hands collection focus between tabs and picker at the breakpoint', as
 test('Data keeps a contact file apply visible, owned, and single-flight', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(
-    `${HARNESS_URL}?data=contact-import&contact_import_apply_response=slow`,
+    `${HARNESS_URL}?data=contact-import&hold_rpc=contact.import.file_apply`,
   );
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/contact/import'));
@@ -1329,6 +1339,9 @@ test('Data keeps a contact file apply visible, owned, and single-flight', async 
   const back = importView.getByRole('button', { name: 'Back to contacts' });
   await expect(cancel).toHaveAttribute('aria-disabled', 'true');
   await expect(back).toHaveAttribute('aria-disabled', 'true');
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(apply).toBeFocused();
+  await expect(apply).toBeInViewport({ ratio: 1 });
 
   // Synthetic dispatch bypasses browser affordances, so these assertions also
   // prove the imperative guards retain the exact visible owner.
@@ -1341,6 +1354,7 @@ test('Data keeps a contact file apply visible, owned, and single-flight', async 
   await expect.poll(() => page.evaluate(
     () => window.__app.rpcCallCount('contact.import.file_apply'),
   )).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('contact.import.file_apply'))).toBe(1);
 
   const receipt = page.locator(`[${DATA_CONTACT_IMPORT_RESULT}]`);
   await expect(receipt).toHaveText('2 added · 1 changed');
@@ -1401,9 +1415,80 @@ test('Data keeps CRM contact promotion attached to its reviewed selection', asyn
   await expect(receipt).toBeFocused();
 });
 
+test('Data keeps CRM search and Add available while reviewing a long list', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await page.addInitScript(() => {
+    const candidates = Array.from({ length: 48 }, (_, index) => ({
+      target_id: `hubspot:contact:work:hs_${index + 1}`,
+      email: `person${index + 1}@example.test`,
+      name: index === 0 ? 'Carol Jones' : index === 47 ? 'Zoe Walker' : `Person ${index + 1}`,
+    }));
+    const added = new Set<string>();
+    Object.assign(window, {
+      __connectionsFixture: (
+        method: string,
+        args: { query?: string; target_ids?: string[] },
+      ) => {
+        if (method === 'contact.import.candidates') {
+          const remaining = candidates.filter(candidate => !added.has(candidate.target_id));
+          const query = (args.query ?? '').toLowerCase();
+          return { result: {
+            candidates: remaining.filter(candidate => candidate.name.toLowerCase().includes(query)),
+            total: remaining.length,
+            mirrored: candidates.length,
+          } };
+        }
+        if (method === 'contact.import.promote') {
+          for (const id of args.target_ids ?? []) added.add(id);
+          return { result: { created: added.size, already_known: 0, failures: [] } };
+        }
+        return undefined;
+      },
+    });
+  });
+  await page.goto(`${HARNESS_URL}?data=contact-promote&settle_reads=1&hold_rpc=contact.import.promote#data/contact/import`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+
+  const importView = page.locator(`[${DATA_CONTACT_IMPORT}]`);
+  await importView.getByRole('button', { name: 'Browse & add' }).click();
+  const carol = importView.getByRole('checkbox', { name: /Carol Jones/ });
+  const zoe = importView.getByRole('checkbox', { name: /Zoe Walker/ });
+  await carol.press('Space');
+  await expect(carol).toBeChecked();
+  await expect(carol).toBeFocused();
+
+  await zoe.scrollIntoViewIfNeeded();
+  await expect(zoe).toBeInViewport({ ratio: 0.95 });
+  const search = importView.getByRole('searchbox', { name: 'Search this CRM' });
+  const add = importView.getByRole('button', { name: 'Add 1 to my contacts' });
+  await expect(search).toBeInViewport({ ratio: 0.95 });
+  await expect(add).toBeInViewport({ ratio: 0.95 });
+  await expect(importView.getByRole('button', { name: 'All sources' })).toBeInViewport({ ratio: 0.95 });
+
+  await search.pressSequentially('Zoe');
+  await expect(search).toHaveValue('Zoe');
+  await expect(search).toBeFocused();
+  await expect(importView.getByRole('checkbox')).toHaveCount(1);
+  await zoe.press('Space');
+  await expect(zoe).toBeChecked();
+  const addBoth = importView.getByRole('button', { name: 'Add 2 to my contacts' });
+  await addBoth.press('Enter');
+  await expect(importView.getByRole('button', { name: 'Adding…' })).toBeFocused();
+  await expect.poll(() => page.evaluate(() => window.__app.rpcCallCount('contact.import.promote'))).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('contact.import.promote'))).toBe(1);
+
+  const receipt = importView.locator(`[${DATA_CONTACT_IMPORT_RESULT}]`);
+  await expect(receipt).toHaveText('2 added');
+  await expect(receipt).toBeFocused();
+  await search.fill('');
+  await expect(importView.getByRole('checkbox')).toHaveCount(46);
+  await expect(zoe).toHaveCount(0);
+  await expect(carol).toHaveCount(0);
+});
+
 test('Data keeps duplicate scanning owned and withholds its stale review queue', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${HARNESS_URL}?data=contact-scan&contact_scan_response=slow`);
+  await page.goto(`${HARNESS_URL}?data=contact-scan&hold_rpc=contact.merge.scan_now`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/contact/scan'));
 
@@ -1433,6 +1518,7 @@ test('Data keeps duplicate scanning owned and withholds its stale review queue',
   await expect.poll(() => page.evaluate(
     () => window.__app.rpcCallCount('contact.merge.scan_now'),
   )).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('contact.merge.scan_now'))).toBe(1);
 
   const receipt = page.locator(`[${DATA_SCAN_RESULT}]`);
   await expect(receipt).toContainText('Compared 42 contacts');
@@ -1445,7 +1531,7 @@ test('Data keeps duplicate scanning owned and withholds its stale review queue',
 
 test('Data keeps a merge decision owned through queue reconciliation', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${HARNESS_URL}?data=contact-merge&contact_merge_response=slow`);
+  await page.goto(`${HARNESS_URL}?data=contact-merge&hold_rpc=contact.merge.reject`);
   await page.waitForFunction(() => window.__app?.ready === true);
   await page.evaluate(() => window.__app.setHash('#data/contact/scan'));
 
@@ -1490,6 +1576,7 @@ test('Data keeps a merge decision owned through queue reconciliation', async ({ 
   await expect.poll(() => page.evaluate(
     () => window.__app.rpcCallCount('contact.merge.scan_now'),
   )).toBe(0);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('contact.merge.reject'))).toBe(1);
 
   const receipt = page.locator(`[${DATA_MERGE_RESULT}]`);
   await expect(receipt).toContainText('Marked as different');
@@ -1498,6 +1585,72 @@ test('Data keeps a merge decision owned through queue reconciliation', async ({ 
   await expect(receipt).toHaveAttribute('tabindex', '-1');
   await expect(receipt).toBeFocused();
   await expect(review.getByText('No pending merge candidates')).toBeVisible();
+});
+
+test('desktop duplicate pairs keep the reviewed contact and own one merge through reconciliation', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  const writes: Array<Parameters<typeof handleContactMergeConfirm>[1]> = [];
+  await page.exposeFunction('__desktopMergeFixture', (method: string, args: Parameters<typeof handleContactMergeConfirm>[1]) => {
+    if (method === 'contact.merge.confirm') {
+      writes.push(args);
+      return { result: { survivor: { email: args.survivor_email }, losers: [] } };
+    }
+    if (method === 'contact.merge.list' && writes.length > 0) return { result: { candidates: [] } };
+    return undefined;
+  });
+  await page.addInitScript(() => {
+    const fixture = window as Window & { __desktopMergeFixture?(method: string, args: unknown): Promise<unknown> };
+    Object.assign(window, { __connectionsFixture: (method: string, args: unknown) => fixture.__desktopMergeFixture?.(method, args) });
+  });
+  await page.setViewportSize(desktop);
+  await page.goto(`${HARNESS_URL}?data=contact-merge&hold_rpc=contact.merge.confirm#data/contact/scan`);
+  await page.waitForFunction(() => window.__app?.ready === true);
+
+  const review = page.getByRole('dialog', { name: 'Contact merge review' });
+  const decision = review.getByRole('group', { name: 'Merge decision', exact: true });
+  const merge = decision.getByRole('button', { name: 'Merge', exact: true });
+  const different = decision.getByRole('button', { name: 'Mark as different', exact: true });
+  const choice = (email: string) => review.locator(`button[data-action="contact-merge-set-survivor"][data-email="${email}"]`);
+  const alternative = choice('alice.a@example.test');
+  const original = choice('alice.b@example.test');
+
+  await expect(decision).toContainText('alice.b@example.test');
+  await expect(original).toHaveAttribute('aria-pressed', 'true');
+  await expect(alternative).toBeInViewport({ ratio: 1 });
+  await expect(original).toBeInViewport({ ratio: 1 });
+  await expect(merge).toBeInViewport({ ratio: 1 });
+  await expect(different).toBeInViewport({ ratio: 1 });
+  await alternative.press('Enter');
+  await expect(alternative).toBeFocused();
+  await expect(alternative).toHaveAttribute('aria-pressed', 'true');
+  await expect(decision).toContainText('Alice Archer');
+  await expect(decision).toContainText('alice.a@example.test');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(decision.getByText('Contact to keep', { exact: true })).toBeHidden();
+  await expect(alternative).toBeFocused();
+  await expect(alternative).toHaveAttribute('aria-pressed', 'true');
+  await page.setViewportSize(desktop);
+  await expect(decision.getByText('alice.a@example.test', { exact: true })).toBeVisible();
+  await expect(alternative).toBeFocused();
+
+  await merge.press('Enter');
+  const pending = decision.getByRole('button', { name: 'Merging…', exact: true });
+  await expect(pending).toHaveAttribute('aria-busy', 'true');
+  await expect(pending).toBeFocused();
+  await expect(original).toBeDisabled();
+  await expect(different).toBeDisabled();
+  await original.dispatchEvent('click');
+  await page.keyboard.press('Enter');
+  await expect(decision).toContainText('alice.a@example.test');
+  await expect.poll(() => writes).toEqual([{ candidate_ids: ['cand-alice'], survivor_email: 'alice.a@example.test' }]);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('contact.merge.confirm'))).toBe(1);
+
+  const receipt = page.locator(`[${DATA_MERGE_RESULT}]`);
+  await expect(receipt).toContainText('The list is up to date');
+  await expect(receipt).toBeFocused();
+  await expect(review.getByText('No pending merge candidates')).toBeVisible();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('contact.merge.confirm'))).toBe(1);
 });
 
 test('Data task search accepts continuous keyboard input', async ({ page }) => {
@@ -2002,7 +2155,7 @@ test('Data moves keyboard focus into the editable Contact field', async ({ page 
   await expect(edit).toBeFocused();
 });
 
-test('Data protects an unfinished contact edit from Cancel', async ({ page }) => {
+test('Data preserves an unfinished contact edit through resize and Cancel', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${HARNESS_URL}?data=contacts`);
   await page.waitForFunction(() => window.__app?.ready === true);
@@ -2015,8 +2168,21 @@ test('Data protects an unfinished contact edit from Cancel', async ({ page }) =>
   await edit.click();
   const dialog = page.getByRole('dialog', { name: 'Edit contact' });
   const name = dialog.getByLabel('Name');
+  const relationship = dialog.getByRole('combobox', { name: 'Relationship' });
+  const hidden = dialog.getByRole('checkbox', { name: 'Hidden', exact: true });
   const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
   await name.fill('Unfinished Mary');
+  await name.evaluate((input: HTMLInputElement) => input.setSelectionRange(0, 10));
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await expect(name).toBeFocused();
+  expect(await name.evaluate((input: HTMLInputElement) =>
+    input.value.slice(input.selectionStart ?? 0, input.selectionEnd ?? 0))).toBe('Unfinished');
+  await expect(relationship).toBeInViewport({ ratio: 0.95 });
+  await expect(hidden).toBeInViewport({ ratio: 0.95 });
+  await relationship.selectOption('friend');
+  await hidden.check();
+
+  await page.setViewportSize({ width: 390, height: 844 });
   await cancel.focus();
   await page.keyboard.press('Enter');
 
@@ -2025,6 +2191,8 @@ test('Data protects an unfinished contact edit from Cancel', async ({ page }) =>
   await page.locator(`[${DATA_CONTACT_DISCARD_KEEP}]`).click();
   await expect(guard).toHaveCount(0);
   await expect(name).toHaveValue('Unfinished Mary');
+  await expect(relationship).toHaveValue('friend');
+  await expect(hidden).toBeChecked();
   await expect(cancel).toBeFocused();
 
   await page.keyboard.press('Enter');
@@ -6837,6 +7005,9 @@ test('projects review task moves and link existing notes without losing their ot
   await page.screenshot({ path: testInfo.outputPath('project-existing-links-desktop.png'), fullPage: true });
 });
 
+const projectWorkButton = (page: Page, name: 'Tasks' | 'Notes') =>
+  page.getByRole('group', { name: 'Project work', exact: true }).getByRole('button', { name, exact: true });
+
 test('desktop project linking keeps the destination and filters in reach and returns to the exact result', async ({ page }) => {
   const desktop = { width: 1280, height: 620 };
   await page.setViewportSize(desktop);
@@ -6857,6 +7028,7 @@ test('desktop project linking keeps the destination and filters in reach and ret
     await page.goto(`${HARNESS_URL}?journey=verification&server_profiles=multiple&settle_reads=1#data/project/project-one`);
     const overview = page.locator('[data-project-overview="project-one"]');
     for (const kind of ['task', 'note', 'commitment'] as const) {
+      if (kind === 'note') await projectWorkButton(page, 'Notes').click();
       const opener = overview.locator(`[data-project-section="${kind}"]`).getByRole('button', { name: 'Link existing', exact: true });
       await opener.click();
       const header = page.getByLabel(`Link existing ${kind}s`, { exact: true });
@@ -6896,7 +7068,9 @@ test('desktop project linking keeps the destination and filters in reach and ret
       const chosenId = await candidates.last().getAttribute('data-entity-id');
       expect(chosenId).toMatch(new RegExp(`^candidate-${kind}-`));
       const chosen = page.locator(`.work-entity-list-row-button[data-entity-id="${chosenId}"]`);
-      await chosen.scrollIntoViewIfNeeded();
+      // The picker can repaint results during a search or a layout change.
+      await page.locator('[data-recued-webclient-content]').evaluate(host => { host.scrollTop = host.scrollHeight; });
+      await expect(chosen).toBeInViewport({ ratio: 1 });
       await expectHeaderInView();
       await chosen.press('Enter');
       const review = page.locator(kind === 'commitment' ? '.work-entity-commitment-reader' : '[data-project-link-review]');
@@ -6945,6 +7119,7 @@ test('project linking rechecks task moves and source permissions and requires co
   await review.getByRole('button', { name: 'Back to tasks', exact: true }).click();
   await page.getByRole('button', { name: 'Back to project', exact: true }).click();
 
+  await projectWorkButton(page, 'Notes').click();
   await overview.locator('[data-project-section="note"]').getByRole('button', { name: 'Link existing', exact: true }).click();
   await page.getByRole('searchbox', { name: 'Search notes', exact: true }).fill('Independent launch note');
   await page.locator('[data-entity-id="standalone"]').click();
@@ -7006,11 +7181,12 @@ test('project overview pages linked work and returns from editing and creating t
   await expect(overview.getByRole('heading', { name: 'Kestrel launch', exact: true })).toBeVisible();
   await expect(overview).toContainText('12 open · 2 completed tasks');
   await expect(tasks.locator('[data-project-item-id]')).toHaveCount(10);
+  await tasks.getByRole('button', { name: 'More tasks', exact: true }).click();
+  await expect(tasks.locator('[data-project-item-id]')).toHaveCount(14);
+  await projectWorkButton(page, 'Notes').click();
   await expect(notes.locator('[data-project-item-id]')).toHaveCount(10);
   await expect(overview.getByText('Independent launch note', { exact: true })).toHaveCount(0);
-  await tasks.getByRole('button', { name: 'More tasks', exact: true }).click();
   await notes.getByRole('button', { name: 'More notes', exact: true }).click();
-  await expect(tasks.locator('[data-project-item-id]')).toHaveCount(14);
   await expect(notes.locator('[data-project-item-id]')).toHaveCount(12);
   const lastNote = notes.locator('[data-project-item-id="note-11"]');
   await lastNote.scrollIntoViewIfNeeded();
@@ -7022,6 +7198,8 @@ test('project overview pages linked work and returns from editing and creating t
   await expect(lastNote).toBeFocused();
   expect(await page.locator('[data-recued-webclient-content]').evaluate(node => node.scrollTop)).toBe(scroll);
   await expect(notes.locator('[data-project-item-id]')).toHaveCount(12);
+  await projectWorkButton(page, 'Tasks').click();
+  await expect(tasks.locator('[data-project-item-id]')).toHaveCount(14);
   await tasks.locator('[data-project-item-id="task-00"]').click();
   const taskView = page.locator('.work-entity-task-reader');
   await taskView.getByRole('button', { name: 'Edit', exact: true }).click();
@@ -7040,6 +7218,7 @@ test('project overview pages linked work and returns from editing and creating t
   await newTask.getByRole('textbox', { name: /^Title/ }).fill('Another launch task');
   await newTask.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(overview).toContainText('Another launch task');
+  await projectWorkButton(page, 'Notes').click();
   await notes.getByRole('button', { name: 'New note', exact: true }).click();
   const newNote = page.getByRole('dialog', { name: 'New Note', exact: true });
   await newNote.getByRole('textbox', { name: /^Title/ }).fill('Decisions');
@@ -7074,11 +7253,13 @@ test('project section retry preserves other work and late pages cannot replace a
   const tasks = overview.locator('[data-project-section="task"]');
   const notes = overview.locator('[data-project-section="note"]');
   await expect(tasks.locator('[data-project-item-id]')).toHaveCount(10);
+  await projectWorkButton(page, 'Notes').click();
   await expect(notes.getByRole('alert')).toContainText('Notes read interrupted');
   await page.evaluate(() => window.__projectOverview.failNotes(false));
   await notes.getByRole('button', { name: 'Try notes again', exact: true }).click();
   await expect(notes.locator('[data-project-item-id]')).toHaveCount(10);
   await expect(notes.getByRole('alert')).toHaveCount(0);
+  await projectWorkButton(page, 'Tasks').click();
   await page.evaluate(() => window.__projectOverview.holdTaskPage());
   await tasks.getByRole('button', { name: 'More tasks', exact: true }).focus();
   await page.evaluate(() => { for (let i = 0; i < 2; i++) document.querySelector<HTMLButtonElement>('[data-action="project-work-more"][data-project-kind="task"]')!.click(); });
@@ -7119,6 +7300,8 @@ test('project live refresh preserves focus and drafts, and editing rechecks sour
   await page.locator('[data-entity-id="launch"]').click();
   const overview = page.locator('[data-project-overview="launch"]');
   await expect(overview).toContainText('12 open · 2 completed tasks');
+  const notesView = projectWorkButton(page, 'Notes');
+  await notesView.click();
   const owner = overview.getByRole('button', { name: 'New note', exact: true });
   await owner.focus();
   await page.evaluate(() => {
@@ -7127,6 +7310,7 @@ test('project live refresh preserves focus and drafts, and editing rechecks sour
   });
   await expect(overview.getByRole('heading', { name: 'Refreshed launch', exact: true })).toBeVisible();
   await expect(overview).toContainText('11 open · 3 completed tasks');
+  await expect(notesView).toHaveAttribute('aria-pressed', 'true');
   await expect(owner).toBeFocused();
   await overview.locator('[data-project-item-id="note-00"]').click();
   const reader = page.locator('.work-entity-note-reader');
@@ -7269,7 +7453,10 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
   const history = createProactiveHistoryStore(db, createProactiveProposalStore(db));
   const deps = { store, history, transaction: <T>(work: () => T): T => db.transaction(work)() };
   let failApply = true;
+  const desktop = { width: 1280, height: 620 };
+  const phone = { width: 390, height: 844 };
   try {
+    store.upsertManual({ email: 'pat@example.test', name: 'Pat', company: 'Current Company' });
     const fixtureRpc = async (method: string, raw: unknown) => {
       if (method === 'contact.get') return { result: await handleContactGet({ store }, raw as { email: string }) };
       if (method === 'contact.list') return { result: { contacts: store.list(), total: store.list().length } };
@@ -7305,14 +7492,37 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
       const response = await fetch('/__vcf-import-fixture', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method, args }) });
       return await response.json();
     } }));
-    await page.setViewportSize({ width: 390, height: 844 });
+    await page.setViewportSize(desktop);
     await page.goto(`${HARNESS_URL}?data=contact-import&vcf_import=1&settle_reads=1#data/contact/import`);
     await page.waitForFunction(() => window.__app?.ready === true);
     const upload = { name: 'alex.vcf', mimeType: 'text/vcard',
       buffer: Buffer.from(['BEGIN:VCARD', 'VERSION:4.0', 'FN:Alex', 'EMAIL;PREF=2:work@example.test', 'EMAIL;PREF=1:home@example.test',
         'TEL;PREF=1:+15550101', 'TEL:+15550102', 'item1.X-ABDATE:2030-06-01', 'item1.X-ABLabel:Graduation',
-        'item2.X-ABDATE:--04-15', 'item2.X-ABLabel:First met', 'END:VCARD'].join('\n')) };
-    await page.getByLabel('Choose a vCard or CSV file').setInputFiles(upload);
+        'item2.X-ABDATE:--04-15', 'item2.X-ABLabel:First met',
+        'item3.X-ABDATE:2030-06-02', 'item3.X-ABLabel:Start date',
+        'item4.X-ABDATE:2030-06-03', 'item4.X-ABLabel:Certification',
+        'item5.X-ABDATE:2030-06-04', 'item5.X-ABLabel:Milestone',
+        'item6.X-ABDATE:2030-06-05', 'item6.X-ABLabel:Move-in date',
+        'END:VCARD', 'BEGIN:VCARD', 'VERSION:4.0', 'FN:Pat', 'EMAIL:pat@example.test', 'ORG:Imported Company', 'END:VCARD'].join('\n')) };
+    const picker = page.getByLabel('Choose a vCard or CSV file');
+    const decision = page.getByRole('complementary', { name: 'Import decision', exact: true });
+    const apply = decision.locator('[data-recued-data-action="contact-import-file-apply"]');
+    const cancel = decision.getByRole('button', { name: 'Cancel', exact: true });
+    await picker.setInputFiles(upload);
+    await expect(decision.getByText('alex.vcf · VCARD · 1 new · 1 change · 0 already up to date')).toBeVisible();
+    await expect(apply).toBeInViewport({ ratio: 1 });
+    await expect(cancel).toBeInViewport({ ratio: 1 });
+    const lastDate = page.getByLabel('Remind Move-in date for Alex', { exact: true });
+    await lastDate.scrollIntoViewIfNeeded();
+    await expect(lastDate).toBeInViewport({ ratio: 1 });
+    await expect(apply).toBeInViewport({ ratio: 1 });
+    await expect(cancel).toBeInViewport({ ratio: 1 });
+    await cancel.click();
+    await expect(decision).toHaveCount(0);
+    expect(await page.evaluate(() => window.__app.rpcCallCount('contact.import.file_apply'))).toBe(0);
+    await picker.setInputFiles(upload);
+
+    const changes = page.getByRole('checkbox', { name: 'Also change 1 contact you already have', exact: true });
     const graduation = page.getByRole('group', { name: 'Alex · Graduation', exact: true });
     const firstMet = page.getByRole('group', { name: 'Alex · First met', exact: true });
     await expect(graduation.getByRole('checkbox')).not.toBeChecked();
@@ -7326,16 +7536,24 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
     await graduation.getByRole('checkbox').check();
     await graduation.getByLabel('Repeat Graduation for Alex').selectOption('once');
     await graduation.getByLabel('Remind Graduation for Alex').selectOption('1');
+    await changes.check();
+    await page.setViewportSize(phone);
+    await expect(graduation.getByRole('checkbox')).toBeChecked();
+    await expect(changes).toBeChecked();
+    await page.setViewportSize(desktop);
+    await expect(apply).toHaveText('Import 1 new and 1 change · 1 occasion');
     await page.screenshot({ path: testInfo.outputPath('vcf-import-review.png'), fullPage: true });
-    const apply = page.locator('[data-recued-data-action="contact-import-file-apply"]');
     await apply.click();
     await expect(page.getByText('The import was interrupted. Try again.', { exact: true })).toBeVisible();
     await expect(graduation.getByRole('checkbox')).toBeChecked();
     await expect(graduation.getByLabel('Repeat Graduation for Alex')).toHaveValue('once');
     await expect(graduation.getByLabel('Remind Graduation for Alex')).toHaveValue('1');
+    await expect(changes).toBeChecked();
     expect(store.get('home@example.test')).toBeNull();
+    expect(store.get('pat@example.test')?.company).toBe('Current Company');
     await apply.click();
-    await expect(page.locator(`[${DATA_CONTACT_IMPORT_RESULT}]`)).toContainText('1 added · 0 changed · 1 occasion saved');
+    await expect(page.locator(`[${DATA_CONTACT_IMPORT_RESULT}]`)).toContainText('1 added · 1 changed · 1 occasion saved');
+    expect(store.get('pat@example.test')?.company).toBe('Imported Company');
     const contact = store.get('home@example.test')!;
     expect(contact.phone).toBe('+15550101');
     expect(store.resolveCanonicalEmail('work@example.test').canonical_email).toBe(contact.email);
@@ -7348,6 +7566,7 @@ test('VCF import selects contact-linked dates, retains a failed review, and edit
     const identifiers = page.getByRole('region', { name: 'Additional contact details' });
     await expect(identifiers).toContainText('work@example.test');
     await expect(identifiers).toContainText('+15550102');
+    await page.setViewportSize(phone);
     await page.goto(`${HARNESS_URL}?yours=demo&vcf_import=2&settle_reads=1#yours/occasions`);
     await page.waitForFunction(() => window.__app?.ready === true);
     await page.getByRole('button', { name: 'Edit occasion', exact: true }).click();
@@ -7419,6 +7638,7 @@ test.describe('Commitment workspace', () => {
   });
 
   test('Commitment workspace searches the complete set and restores saved direction and status filters', async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 620 });
     const f = await installCommitmentWorkspaceFixture(page);
     try {
       await page.goto(`${HARNESS_URL}?data=contacts#data/commitment`);
@@ -7440,8 +7660,10 @@ test.describe('Commitment workspace', () => {
       await page.screenshot({ path: testInfo.outputPath('commitments-desktop.png'), fullPage: true });
       const views = page.locator('[data-saved-data-views]');
       await views.getByRole('button', { name: 'Save current view', exact: true }).click();
-      await views.getByLabel('View name', { exact: true }).fill('Waiting on Maya');
-      await views.getByRole('button', { name: 'Save view', exact: true }).click();
+      const dialog = views.getByRole('dialog', { name: 'Save current view', exact: true });
+      await expect(dialog.locator('[data-view-create-settings]')).toContainText('Promises to you · Overdue');
+      await dialog.getByLabel('View name', { exact: true }).fill('Waiting on Maya');
+      await dialog.getByRole('button', { name: 'Save view', exact: true }).click();
       await expect(views.locator('[data-view-notice]')).toContainText('Saved “Waiting on Maya”');
       await selectView(page, 'outbound', 'open');
       await expect(listRows(page).filter({ hasText: 'Send Maya the revised proposal' })).toHaveCount(1);
@@ -7622,9 +7844,13 @@ test('Data recovers a merged contact from current state without repeating an unc
   let finishWrite: (() => void) | undefined;
   let writes = 0;
   let changeOwnershipAfterWrite = false;
+  const desktop = { width: 1280, height: 620 };
+  const phone = { width: 390, height: 844 };
   try {
     for (const [email, name] of [['alice.work@example.test', 'Alice Work'], ['alice.personal@example.test', 'Alice Personal'], ['carol@example.test', 'Carol'], ['dave@example.test', 'Dave']]) store.upsertManual({ email: email!, name: name! });
-    store.linkPlatformId({ canonical_email: 'alice.personal@example.test', vendor: 'hubspot', platform_id: 'person-42', state: 'auto', linked_at: 1, linked_by: 'sync', connection_name: 'work' });
+    for (const id of [42, 44, 45, 46, 47, 48]) {
+      store.linkPlatformId({ canonical_email: 'alice.personal@example.test', vendor: 'hubspot', platform_id: `person-${id}`, state: 'auto', linked_at: 1, linked_by: 'sync', connection_name: 'work' });
+    }
     store.linkPlatformId({ canonical_email: 'carol@example.test', vendor: 'hubspot', platform_id: 'person-43', state: 'auto', linked_at: 1, linked_by: 'sync', connection_name: 'work' });
     for (const [id, email_a, email_b] of [['alice', 'alice.personal@example.test', 'alice.work@example.test'], ['other', 'carol@example.test', 'dave@example.test']]) {
       store.enqueueMergeCandidate({ id: id!, email_a: email_a!, email_b: email_b!, matched_fields: ['name', 'company'], detected_at: id === 'alice' ? 2 : 1, detected_by: 'housekeeping' });
@@ -7658,7 +7884,7 @@ test('Data recovers a merged contact from current state without repeating an unc
         return result ?? undefined;
       } });
     });
-    await page.setViewportSize({ width: 390, height: 844 });
+    await page.setViewportSize(phone);
     await page.goto(`${HARNESS_URL}?data=contacts#data/contact/scan`);
     await page.waitForFunction(() => window.__app?.ready === true);
     await page.evaluate(() => window.__app.setHash('#data/contact/scan'));
@@ -7668,34 +7894,47 @@ test('Data recovers a merged contact from current state without repeating an unc
     await expect(recovery.getByRole('button', { name: 'Load more merges' })).toBeVisible();
     await recovery.getByRole('button', { name: 'Load more merges' }).click();
     const review = () => recovery.locator('.contact-merge-history li').filter({ hasText: 'alice.personal@example.test' }).getByRole('button', { name: 'Review separation' });
+    const decision = recovery.getByRole('complementary', { name: 'Separation decision', exact: true });
+    const keep = decision.getByRole('button', { name: 'Keep merged', exact: true });
+    const separate = decision.getByRole('button', { name: 'Separate contacts', exact: true });
+    const owner = (id: number) => recovery.getByRole('combobox', { name: `HubSpot · work · person-${id}`, exact: true });
     await review().click();
     await expect(recovery.getByRole('heading', { name: 'Review separation' })).toBeFocused();
-    await expect(recovery.getByText('HubSpot · work · person-42')).toBeVisible();
+    await expect(owner(42)).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath('contact-merge-recovery-phone.png'), fullPage: true });
-    await recovery.getByRole('button', { name: 'Separate contacts', exact: true }).scrollIntoViewIfNeeded();
+    await separate.scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath('contact-merge-recovery-phone-actions.png'), fullPage: true });
-    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.setViewportSize(desktop);
     await recovery.getByRole('heading', { name: 'Review separation' }).scrollIntoViewIfNeeded();
+    await expect(keep).toBeInViewport({ ratio: 1 });
+    await expect(separate).toBeInViewport({ ratio: 1 });
     await page.screenshot({ path: testInfo.outputPath('contact-merge-recovery-desktop.png'), fullPage: true });
-    await recovery.getByRole('button', { name: 'Separate contacts', exact: true }).scrollIntoViewIfNeeded();
+    await owner(48).scrollIntoViewIfNeeded();
+    await expect(owner(48)).toBeInViewport({ ratio: 1 });
+    await expect(keep).toBeInViewport({ ratio: 1 });
+    await expect(separate).toBeInViewport({ ratio: 1 });
     await page.screenshot({ path: testInfo.outputPath('contact-merge-recovery-desktop-actions.png'), fullPage: true });
-    await recovery.getByRole('button', { name: 'Keep merged' }).click();
+    await keep.click();
     expect(writes).toBe(0);
     await review().click();
     store.upsertManual({ email: 'alice.work@example.test', name: 'Alice corrected after preview' });
-    await recovery.getByRole('button', { name: 'Separate contacts', exact: true }).click();
+    await separate.click();
     await expect(recovery.getByRole('alert')).toContainText('changed since the preview');
     expect(store.get('alice.personal@example.test')!.merged_into).toBe('alice.work@example.test');
     await review().click();
-    await recovery.getByRole('combobox').selectOption('alice.personal@example.test');
-    const separate = recovery.getByRole('button', { name: 'Separate contacts', exact: true });
+    await owner(42).selectOption('alice.personal@example.test');
+    await owner(48).selectOption('alice.personal@example.test');
+    await page.setViewportSize(phone);
+    await expect(owner(42)).toHaveValue('alice.personal@example.test');
+    await expect(owner(48)).toHaveValue('alice.personal@example.test');
+    await page.setViewportSize(desktop);
     await separate.click();
     await expect(recovery.getByRole('button', { name: 'Separating…' })).toBeDisabled();
-    await page.setViewportSize({ width: 390, height: 844 });
+    await page.setViewportSize(phone);
     await expect(page.getByRole('combobox', { name: 'Collection', exact: true })).toBeDisabled();
     await page.getByRole('combobox', { name: 'Collection', exact: true }).evaluate(select => { (select as HTMLSelectElement).value = 'task'; select.dispatchEvent(new Event('change', { bubbles: true })); });
     await expect(page.getByRole('combobox', { name: 'Collection', exact: true })).toHaveValue('contact');
-    await recovery.getByRole('button', { name: 'Keep merged' }).dispatchEvent('click');
+    await keep.dispatchEvent('click');
     await page.locator(`[${DATA_TAB}="task"]`).dispatchEvent('click');
     await expect(page.getByRole('heading', { name: 'Merged contacts', exact: true })).toBeVisible();
     await recovery.getByRole('button', { name: 'Separating…' }).dispatchEvent('click');
@@ -7705,6 +7944,8 @@ test('Data recovers a merged contact from current state without repeating an unc
     await expect(recovery.getByRole('alert')).toHaveCount(0);
     expect(writes).toBe(2); // One stale refusal, then one committed write; no automatic retry.
     expect(store.lookupPlatformLink('hubspot', 'person-42')).toBe('alice.personal@example.test');
+    expect(store.lookupPlatformLink('hubspot', 'person-48')).toBe('alice.personal@example.test');
+    expect(store.lookupPlatformLink('hubspot', 'person-44')).toBe('alice.work@example.test');
     expect(store.isPairRejected('alice.personal@example.test', 'alice.work@example.test')).toBe(true);
     expect(store.get('alice.work@example.test')!.name).toBe('Alice corrected after preview');
     await expect(recovery.getByRole('link', { name: 'Alice corrected after preview' })).toBeVisible();

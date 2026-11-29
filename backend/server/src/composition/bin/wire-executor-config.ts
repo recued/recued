@@ -804,8 +804,10 @@ export const composeExecutorConfig = async (
             const { decodeAuthFromStorage, encodeAuthForStorage } = await import('../../connection-handler.js');
             const { createWsConnect } = await import('../../mcp-ws-connector.js');
             const { createStdioSpawn } = await import('../../mcp-stdio-spawner.js');
+            const { mcpConnectionFetch } = await import('../../mcp-connection-trust.js');
             const keyProvider = deps.keys ? deps.keys.keyProvider('connection') : undefined;
             return {
+              fetchForConnection: mcpConnectionFetch,
               decodeAuth: (row) =>
                 decodeAuthFromStorage(
                   row.auth_ciphertext,

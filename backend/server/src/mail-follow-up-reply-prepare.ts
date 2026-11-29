@@ -3,7 +3,8 @@
  *  The owner turns it on per watch (`prepare_in_chat`). When a recipient replies, one read-only turn runs in that
  *  thread's Chat with the reply attached: it reads the thread and proposes an answer, which the owner can save as a
  *  reply draft. It cannot save, send or change anything (the owner's ruling: read and propose only), and the reply's
- *  text reaches the model only as the email it reads. Then an alert links to that Chat.
+ *  text reaches the model only as the email it reads. Then an alert links to that Chat and names that reply by its ids,
+ *  so the owner's Telegram or Slack reply to the alert reads the same email (slice 7b), as slice 8's alert does.
  *
  *  Each watch is prepared once, claimed before the turn is sent. Nothing runs while the server is paused or locked, or
  *  once the paired owner who turned it on is revoked. The alert waits out quiet hours; the preparation does not. */
@@ -20,6 +21,8 @@ type PreparationState = 'claimed' | 'sent' | 'answered' | 'notified' | 'skipped'
 interface Preparation {
   watch_id: string; reply_key: string; state: PreparationState; chat_session_id: string | null; turn_id: string | null;
   created_at: number; updated_at: number;
+  /** The reply the turn reads, kept when it is claimed, for the alert. Null on one claimed by 26.11.28, which kept none. */
+  reply_slug: string | null; reply_record_id: string | null;
 }
 /** A turn still unanswered after this is given up: the owner was told about the reply by its own alert, if wanted. */
 export const MAIL_REPLY_PREPARE_ANSWER_MAX_MS = 60 * 60 * 1000;
@@ -44,8 +47,14 @@ export const createMailFollowUpReplyPrepareStore = (db: Database.Database) => {
   db.exec(`CREATE TABLE IF NOT EXISTS mail_follow_up_reply_preparations (
     watch_id TEXT PRIMARY KEY REFERENCES mail_follow_ups(id) ON DELETE CASCADE,
     reply_key TEXT NOT NULL, state TEXT NOT NULL, chat_session_id TEXT, turn_id TEXT,
-    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, reply_slug TEXT, reply_record_id TEXT
   )`);
+  // 26.11.28 made the table without the reply's ids. Added last, as above, so an upgraded table is a new one's.
+  const columns = new Set((db.prepare('PRAGMA table_info(mail_follow_up_reply_preparations)').all() as { name: string }[])
+    .map(column => column.name));
+  for (const column of ['reply_slug', 'reply_record_id']) {
+    if (!columns.has(column)) db.exec(`ALTER TABLE mail_follow_up_reply_preparations ADD COLUMN ${column} TEXT`);
+  }
   const get = (id: string) => db.prepare('SELECT * FROM mail_follow_up_reply_preparations WHERE watch_id=?').get(id) as Preparation | undefined;
   return {
     get,
@@ -59,10 +68,11 @@ export const createMailFollowUpReplyPrepareStore = (db: Database.Database) => {
       return db.prepare(`SELECT * FROM mail_follow_up_reply_preparations WHERE state IN ('sent','answered') ORDER BY updated_at,watch_id`)
         .all() as Preparation[];
     },
-    /** Once per watch: false when another pass already claimed it. */
-    claim(watchId: string, replyKey: string, at: number): boolean {
-      return db.prepare(`INSERT OR IGNORE INTO mail_follow_up_reply_preparations (watch_id,reply_key,state,created_at,updated_at)
-        VALUES (?,?,'claimed',?,?)`).run(watchId, replyKey, at, at).changes === 1;
+    /** Once per watch: false when another pass already claimed it. Keeps the reply the turn will read, for its alert. */
+    claim(watchId: string, replyKey: string, at: number, reply: Pick<ReminderMailReference, 'slug' | 'record_id'>): boolean {
+      return db.prepare(`INSERT OR IGNORE INTO mail_follow_up_reply_preparations
+        (watch_id,reply_key,state,created_at,updated_at,reply_slug,reply_record_id) VALUES (?,?,'claimed',?,?,?,?)`)
+        .run(watchId, replyKey, at, at, reply.slug, reply.record_id).changes === 1;
     },
     set(watchId: string, state: PreparationState, at: number, fields: { chat_session_id?: string; turn_id?: string } = {}): void {
       db.prepare(`UPDATE mail_follow_up_reply_preparations SET state=?, updated_at=?,
@@ -76,11 +86,13 @@ export type MailFollowUpReplyPrepareStore = ReturnType<typeof createMailFollowUp
 export const replyPreparationKey = (watch: MailFollowUp): string =>
   createHash('sha256').update(JSON.stringify([watch.id, watch.reply_ref ?? null])).digest('hex');
 
-const alert = (chatSessionId: string, base?: string | null): NotificationMessage => {
+const alert = (chatSessionId: string, reply: { slug: string; record_id: string } | null, base?: string | null): NotificationMessage => {
   const hash = `#chat/session/${encodeURIComponent(chatSessionId)}`;
   return { title: 'Reply ready to review',
     text: 'A recipient replied to your watched email. Chat read the reply and proposed an answer. Nothing was sent.',
-    ...(base ? { link_url: base.replace(/\/+$/, '') + '/' + hash } : {}) };
+    ...(base ? { link_url: base.replace(/\/+$/, '') + '/' + hash } : {}),
+    // Slice 7b: the owner's Telegram or Slack reply to this alert reads that email.
+    ...(reply ? { mail_ref: { slug: reply.slug, record_id: reply.record_id } } : {}) };
 };
 
 export const createMailFollowUpReplyPrepareRuntime = (deps: {
@@ -110,7 +122,7 @@ export const createMailFollowUpReplyPrepareRuntime = (deps: {
     let reply: ReminderMailReference;
     try { const guard = await deps.service.replyGuard(id); ({ watch, mail_ref: reply } = guard()); }
     catch { return false; } // A reply that cannot be confirmed is never handed to a model.
-    if (!available() || !deps.store.claim(id, replyPreparationKey(watch), now())) return false;
+    if (!available() || !deps.store.claim(id, replyPreparationKey(watch), now(), reply)) return false;
     try {
       const chat = await deps.threadChat(reply);
       if (!chat) { deps.store.set(id, 'skipped', now()); return false; }
@@ -134,7 +146,8 @@ export const createMailFollowUpReplyPrepareRuntime = (deps: {
       else return;
     }
     if (deps.isQuiet(now()) || !available()) return;
-    const body = alert(row.chat_session_id, deps.getPublicBaseUrl?.());
+    const reply = row.reply_slug && row.reply_record_id ? { slug: row.reply_slug, record_id: row.reply_record_id } : null;
+    const body = alert(row.chat_session_id, reply, deps.getPublicBaseUrl?.());
     const activity_id = 'mail-reply-prepared:' + createHash('sha256').update(JSON.stringify([row.watch_id, row.reply_key])).digest('hex');
     deps.store.set(row.watch_id, 'notified', now());
     await deps.auditLog.logActivity({ activity_id, timestamp: now(), action: 'notification_fired', target: row.watch_id,

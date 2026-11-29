@@ -117,6 +117,7 @@ const EXTERNAL = [
   // backend/server/package.json — keep both sides in step, or the release
   // artifact resolves an external it does not ship.
   'nodemailer',
+  'undici',
   // Node built-ins — always external.
   'node:*',
 ];

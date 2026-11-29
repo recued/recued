@@ -1323,6 +1323,9 @@ export interface ConnectionMcpHandlerDeps {
    *  construction + auth injection + JSON-RPC envelope handling. */
   fetchImpl?: typeof fetch;
 
+  /** Server capability for using a CA confined to one enrolled HTTP origin. */
+  fetchForConnection?: (record: ConnectionRow, fetchImpl: typeof fetch) => typeof fetch;
+
   /** Wall-clock source. Defaults to `Date.now`. Tests inject a
    *  deterministic stub to pin idle-teardown semantics + per-call
    *  duration math. */
@@ -1384,6 +1387,19 @@ const readEndpoint = (row: ConnectionRow, transport: McpTransport): string => {
     );
   }
   return endpoint;
+};
+
+const resolveMcpConnectionFetch = (
+  deps: Pick<ConnectionMcpHandlerDeps, 'fetchForConnection'>,
+  row: ConnectionRow,
+  fetchImpl: typeof fetch,
+): typeof fetch => {
+  if (deps.fetchForConnection) return deps.fetchForConnection(row, fetchImpl);
+  const config = JSON.parse(row.config_json) as Record<string, unknown> | null;
+  if (config?.mcp_tls != null) {
+    throw new IngredientError('MCP_TRANSPORT_NOT_IMPLEMENTED', 'This runtime cannot use the imported MCP certificate authority.', {});
+  }
+  return fetchImpl;
 };
 
 const STDIO_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -1770,7 +1786,7 @@ let nextRequestId = 1;
 export const createConnectionMcpHandler = (
   deps: ConnectionMcpHandlerDeps,
 ): ConnectionKindHandler => {
-  const fetchImpl = deps.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const defaultFetch = deps.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const now = deps.now ?? (() => Date.now());
   const idleTimeoutMs = deps.idleTimeoutMs ?? MCP_CLIENT_IDLE_TIMEOUT_MS;
   // Shared OAuth2 refresh gate (same single-flight impl as connection.api).
@@ -1780,7 +1796,7 @@ export const createConnectionMcpHandler = (
   // persistAuth, so the no-op never runs on a live refresh path.
   const ensureFreshAuth = createEnsureFreshAuth({
     persistAuth: deps.persistAuth ?? (async () => {}),
-    fetchImpl,
+    fetchImpl: defaultFetch,
     now,
     ...(deps.onPersistFailure ? { onPersistFailure: deps.onPersistFailure } : {}),
   });
@@ -2120,6 +2136,7 @@ export const createConnectionMcpHandler = (
     url: URL,
     baseHeaders: Record<string, string>,
     timeoutMs: number,
+    fetchImpl: typeof fetch,
   ): Promise<RecuedMcpProtocolVersion> => {
     if (client.protocolVersion !== undefined) return client.protocolVersion;
 
@@ -2327,7 +2344,7 @@ export const createConnectionMcpHandler = (
 
   const negotiateHttpProtocol = async (
     client: McpClient, record: ConnectionRow, url: URL,
-    headers: Record<string, string>, timeoutMs: number,
+    headers: Record<string, string>, timeoutMs: number, fetchImpl: typeof fetch,
   ): Promise<RecuedMcpProtocolVersion> => {
     if (client.protocolVersion !== undefined) return client.protocolVersion;
     const waiting = client.protocolFlight;
@@ -2339,10 +2356,10 @@ export const createConnectionMcpHandler = (
         if (client.protocolFlight === waiting) delete client.protocolFlight;
         // No tool/resource request has been sent. Retry only negotiation,
         // with the waiting caller's transport fence and credentials.
-        return negotiateHttpProtocol(client, record, url, headers, timeoutMs);
+        return negotiateHttpProtocol(client, record, url, headers, timeoutMs, fetchImpl);
       }
     }
-    const flight = negotiateHttpProtocolOnce(client, record, url, headers, timeoutMs);
+    const flight = negotiateHttpProtocolOnce(client, record, url, headers, timeoutMs, fetchImpl);
     client.protocolFlight = flight;
     try { return await flight; }
     finally { if (client.protocolFlight === flight) delete client.protocolFlight; }
@@ -2405,6 +2422,7 @@ export const createConnectionMcpHandler = (
     }
 
     const endpoint = readEndpoint(record, transport);
+    const fetchImpl = resolveMcpConnectionFetch(deps, record, defaultFetch);
     const targetKey = JSON.stringify([endpoint, sessionAccountKey(record)]);
 
     // ────────────── pool entry ──────────────
@@ -2445,6 +2463,7 @@ export const createConnectionMcpHandler = (
       url,
       headers,
       timeoutMs,
+      fetchImpl,
     );
     if (clientPool.get(record.pk) !== client) {
       client.session?.close();
@@ -3203,7 +3222,7 @@ export const MCP_LISTEN_OPEN_TIMEOUT_MS = 15_000;
  *  boundary of what a standing stream can do without a renegotiation verb the
  *  2026-07-28 revision does not have. */
 export const createMcpListenOpener = (
-  deps: Pick<ConnectionMcpHandlerDeps, 'decodeAuth' | 'fetchImpl'>,
+  deps: Pick<ConnectionMcpHandlerDeps, 'decodeAuth' | 'fetchImpl' | 'fetchForConnection'>,
 ) => async (input: {
   row: ConnectionRow;
   uris: string[];
@@ -3219,9 +3238,11 @@ export const createMcpListenOpener = (
   if (transport !== 'sse') return { ok: false, reason: 'listen_method_unsupported' };
 
   let url: URL;
+  let fetchImpl: typeof fetch;
   const headers: Record<string, string> = {};
   try {
     url = new URL(readEndpoint(input.row, transport));
+    fetchImpl = resolveMcpConnectionFetch(deps, input.row, deps.fetchImpl ?? globalThis.fetch.bind(globalThis));
     injectAuthHeaders(await deps.decodeAuth(input.row), headers, url);
   } catch {
     // A malformed endpoint or an undecryptable credential is not a push
@@ -3230,7 +3251,7 @@ export const createMcpListenOpener = (
   }
 
   return openMcpListenStream(
-    deps.fetchImpl ?? globalThis.fetch,
+    fetchImpl,
     url.toString(),
     headers,
     { resourceSubscriptions: input.uris },

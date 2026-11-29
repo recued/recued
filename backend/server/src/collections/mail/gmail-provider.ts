@@ -621,6 +621,13 @@ export const gmailQuotaWaitMs = (n: number, jitter: number = Math.random()): num
   Math.min(60_000, 2_000 * 2 ** n) + Math.floor(jitter * 1_000);
 /** A read stops waiting once it has waited this long in all, and fails as it did before. */
 export const GMAIL_QUOTA_WAIT_BUDGET_MS = 5 * 60_000;
+/** 2026-11-28 — the same, for one sent-mail lookup (all its reads together). Short, unlike a sync read's: each lookup
+ *  answers a person or holds a loop (pre-approval's 15 s check, the email chat door's tick, an ask's delivery), and
+ *  each of those asks again later on `unavailable`. Two waits fit, about 2 s and then 4 s; a third, 8 s, would not. */
+export const GMAIL_LOOKUP_QUOTA_WAIT_BUDGET_MS = 10_000;
+/** One sent-mail lookup's quota waits, shared by its reads: they grow across them and stop at the lookup's budget,
+ *  so a lookup of many reads waits no longer in all than a lookup of one. */
+interface LookupQuotaWaits { refusals: number; waited: number; readonly signal: AbortSignal }
 /** Wait `ms`, or end at once with `CollectionStoppedError` when `signal` stops: a stop gives each drain step 5 s. */
 export const waitUnlessStopped = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolve, reject) => {
   if (signal?.aborted) { reject(new CollectionStoppedError()); return; }
@@ -759,20 +766,34 @@ export const createGmailProvider = (
   };
 
   /** Reconciliation cannot collapse transport/auth failures into an empty
-   * result, so it uses a strict sibling of the sync helper. */
-  const getReconciliationSource = async <T>(url: string): Promise<T> => {
-    const first = await gmailGet<T>(url, { accessToken: await ensureToken(false), fetcher });
-    if (first.ok) return first.data;
-    if (first.status === 401 && !opts.managedFetcher) {
-      const second = await gmailGet<T>(url, {
-        accessToken: await ensureToken(true),
-        fetcher,
-      });
-      if (second.ok) return second.data;
-      throw new Error(`gmail reconciliation source read failed (${second.status})`);
+   * result, so it uses a strict sibling of the sync helper. 2026-11-28 — it waits out a quota refusal and reads
+   * again, as a sync read does, but within its lookup's short budget (`waits`); past it, it fails as before. A
+   * close ends a wait at once. */
+  const getReconciliationSource = async <T>(url: string, waits: LookupQuotaWaits): Promise<T> => {
+    for (;;) {
+      let res = await gmailGet<T>(url, { accessToken: await ensureToken(false), fetcher });
+      if (!res.ok && res.status === 401 && !opts.managedFetcher) {
+        res = await gmailGet<T>(url, { accessToken: await ensureToken(true), fetcher });
+      }
+      if (res.ok) return res.data;
+      if (isGmailQuotaRefusal(res.status, res.text)) {
+        const wait = gmailQuotaWaitMs(waits.refusals);
+        if (waits.waited + wait <= GMAIL_LOOKUP_QUOTA_WAIT_BUDGET_MS) {
+          opts.log?.('warn', 'gmail quota refused a sent-mail lookup; waiting before trying it again', {
+            status: res.status, wait_ms: wait, waited_ms: waits.waited,
+          });
+          await (opts.sleep ?? waitUnlessStopped)(wait, waits.signal);
+          throwIfStopped(waits.signal);
+          waits.refusals++;
+          waits.waited += wait;
+          continue;
+        }
+      }
+      throw new Error(`gmail reconciliation source read failed (${res.status})`);
     }
-    throw new Error(`gmail reconciliation source read failed (${first.status})`);
   };
+  /** A lookup's waits start at none, and end with the provider's close. */
+  const lookupQuotaWaits = (): LookupQuotaWaits => ({ refusals: 0, waited: 0, signal: lifecycle.signal });
 
   const fetchMessageRaw = async (id: string, signal?: AbortSignal): Promise<GmailMessagePayload | null> => {
     let failureStatus: number | undefined;
@@ -1599,7 +1620,8 @@ export const createGmailProvider = (
       url.searchParams.set('q', `rfc822msgid:${query.rfc_message_id}`);
       url.searchParams.append('labelIds', 'SENT');
       url.searchParams.set('maxResults', String(MAIL_SENT_BY_MESSAGE_ID_MAX_MATCHES));
-      const page = await getReconciliationSource<GmailMessageList>(url.toString());
+      const waits = lookupQuotaWaits();
+      const page = await getReconciliationSource<GmailMessageList>(url.toString(), waits);
       const matches: MailSentByMessageIdMatch[] = [];
       for (const ref of (page.messages ?? []).slice(0, MAIL_SENT_BY_MESSAGE_ID_MAX_MATCHES)) {
         const metadataUrl = new URL(`${GMAIL_API_BASE}/messages/${encodeURIComponent(ref.id)}`);
@@ -1607,7 +1629,7 @@ export const createGmailProvider = (
         for (const header of ['Message-ID', 'To', 'Subject']) {
           metadataUrl.searchParams.append('metadataHeaders', header);
         }
-        const metadata = await getReconciliationSource<GmailMessageMetadataPayload>(metadataUrl.toString());
+        const metadata = await getReconciliationSource<GmailMessageMetadataPayload>(metadataUrl.toString(), waits);
         if (!(metadata.labelIds ?? []).includes('SENT')) continue;
         const headerOf = (name: string): string => (metadata.payload?.headers ?? [])
           .find((header) => header.name?.toLowerCase() === name)?.value?.replace(/[\r\n]+/g, ' ') ?? '';
@@ -1641,7 +1663,8 @@ export const createGmailProvider = (
       const url = new URL(`${GMAIL_API_BASE}/messages`);
       url.searchParams.set('q', `rfc822msgid:${query.rfc_message_id}`);
       url.searchParams.set('maxResults', '5');
-      const page = await getReconciliationSource<GmailMessageList>(url.toString());
+      const waits = lookupQuotaWaits();
+      const page = await getReconciliationSource<GmailMessageList>(url.toString(), waits);
       const threads = [...new Set((page.messages ?? []).map((ref) => ref.threadId).filter((id) => typeof id === 'string' && id.length > 0))];
       const matches: MailSentReplyMatch[] = [];
       for (const threadId of threads.slice(0, 2)) {
@@ -1650,7 +1673,7 @@ export const createGmailProvider = (
         for (const header of ['In-Reply-To', MAIL_RECONCILIATION_ID_HEADER]) {
           threadUrl.searchParams.append('metadataHeaders', header);
         }
-        const thread = await getReconciliationSource<{ messages?: GmailMessageMetadataPayload[] }>(threadUrl.toString());
+        const thread = await getReconciliationSource<{ messages?: GmailMessageMetadataPayload[] }>(threadUrl.toString(), waits);
         for (const message of thread.messages ?? []) {
           if (matches.length >= MAIL_SENT_REPLIES_MAX_MATCHES) break;
           if (!(message.labelIds ?? []).includes('SENT')) continue;
@@ -1680,6 +1703,7 @@ export const createGmailProvider = (
     const pagination = new ProviderPaginationGuard('gmail sent reconciliation', {
       trustedBaseUrl: GMAIL_API_BASE,
     });
+    const waits = lookupQuotaWaits();
     try {
       do {
         const remaining = MAIL_SENT_RECONCILIATION_MAX_SCAN - candidates.length;
@@ -1697,6 +1721,7 @@ export const createGmailProvider = (
         if (pageToken) url.searchParams.set('pageToken', pageToken);
         const page = await getReconciliationSource<GmailMessageList>(
           pagination.claim(url.toString()),
+          waits,
         );
         for (const ref of page.messages ?? []) {
           if (candidates.length >= MAIL_SENT_RECONCILIATION_MAX_SCAN) {
@@ -1716,6 +1741,7 @@ export const createGmailProvider = (
           }
           const metadata = await getReconciliationSource<GmailMessageMetadataPayload>(
             metadataUrl.toString(),
+            waits,
           );
           const headerValues = gmailMetadataReconciliationHeaderValues(metadata);
           if (!headerValues.some((value) => value.trim() === query.reconciliation_id)) {
@@ -1752,6 +1778,7 @@ export const createGmailProvider = (
           }
           const raw = await getReconciliationSource<GmailMessagePayload>(
             `${GMAIL_API_BASE}/messages/${encodeURIComponent(ref.id)}?format=raw`,
+            waits,
           );
           candidates.push(await gmailReconciliationCandidate(raw));
         }

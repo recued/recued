@@ -1941,7 +1941,7 @@ test('Settings Account Connect owns its pending command and refreshed binding', 
     () => page.evaluate(() => window.__app.rpcCallCount('account.bind')),
   ).toBe(1);
 
-  expect(await page.evaluate(() => window.__app.releaseRpcResponses('account.bind'))).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('account.bind'))).toBe(1);
   await expect(connect).toHaveText('Check the connection again');
   await expect(connect).not.toHaveAttribute('aria-disabled');
   await expect(connect).not.toHaveAttribute('aria-busy');
@@ -2851,7 +2851,7 @@ test('Settings Devices Retry owns recovery and advances into the roster', async 
     () => page.evaluate(() => window.__app.rpcCallCount('pair.list')),
   ).toBe(2);
 
-  expect(await page.evaluate(() => window.__app.releaseRpcResponses('pair.list'))).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('pair.list'))).toBe(1);
   await expect(retry).toHaveCount(0);
   await expect(page.locator(
     '[data-action="revoke-device"][data-instance-id="device-laptop"]',
@@ -3107,7 +3107,7 @@ test('Settings notification phrase Save retains mutation ownership', async ({ pa
     )),
   ).toBe(1);
 
-  expect(await page.evaluate(() => window.__app.releaseRpcResponses('notifications.set_verification_phrase'))).toBe(1);
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('notifications.set_verification_phrase'))).toBe(1);
   await expect(input).toHaveValue('green fox');
   await expect(input).not.toBeDisabled();
   await expect(save).toHaveText('Save');

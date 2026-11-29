@@ -17,6 +17,7 @@ export const createProjectWork = (project: Extract<WorkEntity, { _kind: 'project
   const offsets = { task: 0, note: 0, commitment: 0 };
   const loadedGoals = { task: 0, note: 0, commitment: 0 };
   let query = '', draftQuery = '', searchError = '';
+  let workSection: 'task' | 'note' = 'task';
   let commitmentStatus: 'open' | 'all' = 'open';
   let taskCompletion: 'all' | 'open' | 'completed' = 'all';
   let currentProject = project;
@@ -109,17 +110,20 @@ export const createProjectWork = (project: Extract<WorkEntity, { _kind: 'project
   });
   return { get project() { return currentProject; }, set project(value: typeof project) { currentProject = value; },
     taskActions, attention, communication, freshness: undefined as WorkEntityGetRpcResponse['source_freshness'], sections, load,
-    viewState(): ProjectWorkViewState { const state = attention?.view(); return { query, draft: draftQuery, error: searchError, tasks: taskCompletion, commitments: commitmentStatus,
+    viewState(): ProjectWorkViewState { const state = attention?.view(); return { query, draft: draftQuery, error: searchError, workSection, tasks: taskCompletion, commitments: commitmentStatus,
       loaded: { task: sections.task.items.length, note: sections.note.items.length, commitment: sections.commitment.items.length },
       ...(state?.scope ? { attention: { scope: state.scope, loaded: state.snapshot?.items.length ?? 0 } } : {}) }; },
     restore(state: ProjectWorkViewState): Promise<void> {
       if (disposed) return Promise.resolve();
       query = state.query; draftQuery = state.draft; searchError = state.error; taskCompletion = state.tasks; commitmentStatus = state.commitments;
+      workSection = state.workSection ?? 'task';
       for (const kind of ['task', 'note', 'commitment'] as const) loadedGoals[kind] = Math.max(10, Math.min(500, state.loaded[kind]));
       return Promise.all([load('task', true), load('note', true), load('commitment', true),
         state.attention ? attention?.restore(state.attention.scope, state.attention.loaded) : attention?.refresh()]).then(() => {});
     },
     retry: (kind: ProjectWorkKind) => load(kind, !sections[kind].retry_append),
+    get workSection() { return workSection; },
+    setWorkSection(kind: typeof workSection) { if (!disposed) workSection = kind; },
     get query() { return query; }, get draftQuery() { return draftQuery; }, get searchError() { return searchError; },
     setDraftQuery(value: string) { if (!disposed && !taskActions.busy()) draftQuery = value; },
     applyQuery(): Promise<void> {

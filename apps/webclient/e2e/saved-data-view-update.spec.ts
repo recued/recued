@@ -34,7 +34,7 @@ const releaseUpdate = async (page: Page): Promise<void> => {
 const peerUpdate = async (page: Page, queryText: string): Promise<void> => {
   await page.evaluate(({ key, text }) => {
     const views = JSON.parse(sessionStorage.getItem(key)!);
-    views[0].definition = { tab: 'contact', query: text };
+    views[0].definition = { ...views[0].definition, query: text };
     views[0].name = 'Other browser'; views[0].revision += 1;
     sessionStorage.setItem(key, JSON.stringify(views));
   }, { key: KEY, text: queryText });
@@ -88,23 +88,68 @@ test('Saved view updates replace Overdue with Next seven days at the same task b
   await page.screenshot({ path: test.info().outputPath('recued-saved-view-update.png'), fullPage: true });
 });
 
-test('Saved view updates offer Save as new without changing the original settings or bookmark', async ({ page }) => {
-  await boot(page);
-  await query(page).fill('Copy settings');
-  await tools(page).getByRole('button', { name: 'Save as new', exact: true }).click();
-  await tools(page).getByLabel('View name', { exact: true }).fill('A separate view');
-  await page.keyboard.press('Enter');
+test('desktop Save as new keeps the reader in place and saves the reviewed settings as a separate bookmark', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  const definition: SavedDataViewDefinition = { tab: 'task', query: '', source_id: null, booking_lifecycle: 'all',
+    task_filters: { completion: 'open', due: 'all', sort: 'due_asc' } };
+  await page.setViewportSize(desktop);
+  await page.clock.setFixedTime(new Date('2026-09-07T14:00:00-07:00'));
+  await boot(page, definition);
+  const draft = page.getByRole('searchbox', { name: 'Search tasks' });
+  const copy = tools(page).getByRole('button', { name: 'Save as new', exact: true });
+  const dialog = tools(page).getByRole('dialog', { name: 'Save as new', exact: true });
+  const settings = dialog.getByRole('region', { name: 'View settings' });
+  const name = tools(page).getByLabel('View name', { exact: true });
+  const firstTask = page.locator('.work-entity-list-row-button[data-kind="task"]').first();
+  const scrollTop = () => page.locator('[data-recued-webclient-content]').evaluate(node => node.scrollTop);
+
+  await draft.fill('Task');
+  await expect(firstTask).toBeInViewport({ ratio: 0.95 });
+  const initialScroll = await scrollTop();
+  await expect(copy).toHaveAttribute('aria-haspopup', 'dialog');
+  await copy.press('Enter');
+  await expect(settings).toContainText('Search: “Task”');
+  await expect(name).toBeFocused();
+  await expect(firstTask).toBeInViewport({ ratio: 0.95 });
+  expect(await scrollTop()).toBe(initialScroll);
+  await name.fill('Unused name');
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(copy).toBeFocused();
+  await copy.press('Enter');
+  await expect(name).toHaveValue('');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(copy).toBeFocused();
+  expect(await scrollTop()).toBe(initialScroll);
+  await expect(draft).toHaveValue('Task');
+  expect(await stored(page)).toHaveLength(1);
+
+  await copy.press('Enter');
+  await name.fill('A separate view');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(dialog).toHaveCount(0);
+  await expect(name).toBeFocused();
+  await expect(name).toHaveValue('A separate view');
+  await draft.fill('Task 0');
+  await page.setViewportSize(desktop);
+  await expect(page).toHaveURL(/#data\/task$/);
+  const readerAddress = page.url();
+  await expect(settings).toContainText('Search: “Task”');
+  await name.press('Enter');
   await expect(tools(page).locator('[data-view-notice]')).toContainText('Saved “A separate view”');
   const views = await stored(page);
   expect(views).toHaveLength(2);
-  expect(views[0]).toMatchObject({ id: ID, revision: 1, definition: { tab: 'contact', query: 'Acme' } });
-  expect(views[1]).toMatchObject({ name: 'A separate view', revision: 1, definition: { tab: 'contact', query: 'Copy settings' } });
+  expect(views[0]).toMatchObject({ id: ID, revision: 1, definition });
+  expect(views[1]).toMatchObject({ name: 'A separate view', revision: 1, definition: { ...definition, query: 'Task' } });
   expect(views[1]!.id).not.toBe(ID);
-  await expect(query(page)).toHaveValue('Copy settings');
+  await expect(page).toHaveURL(readerAddress);
+  await expect(copy).toBeFocused();
+  await expect(draft).toHaveValue('Task 0');
   await expect(tools(page).locator('[data-view-modified]')).toBeVisible();
   await openSavedViewList(page);
   await tools(page).locator('details').getByRole('link', { name: 'A separate view', exact: true }).click();
-  await expect(query(page)).toHaveValue('Copy settings');
+  await expect(draft).toHaveValue('Task');
   await expect(page).toHaveURL(new RegExp(`#views/${views[1]!.id}$`));
   await expect(tools(page).locator('[data-view-modified]')).toHaveCount(0);
 });
@@ -134,6 +179,123 @@ test('Saved view updates require review after each competing revision and preser
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test('desktop conflict review preserves the task list and closes when a newer Refresh arrives', async ({ page }) => {
+  const desktop = { width: 1280, height: 620 };
+  await page.setViewportSize(desktop);
+  await page.clock.setFixedTime(new Date('2026-09-07T14:00:00-07:00'));
+  await boot(page, { tab: 'task', query: '', source_id: null, booking_lifecycle: 'all',
+    task_filters: { completion: 'open', due: 'all', sort: 'due_asc' } });
+  const draft = page.getByRole('searchbox', { name: 'Search tasks' });
+  const refresh = tools(page).getByRole('button', { name: 'Refresh saved views', exact: true });
+  const review = tools(page).getByRole('button', { name: 'Review changes', exact: true });
+  const dialog = page.getByRole('dialog', { name: 'Review saved view changes', exact: true });
+  const current = dialog.getByRole('region', { name: 'Currently saved', exact: true });
+  const firstTask = page.locator('.work-entity-list-row-button[data-kind="task"]').first();
+  const scrollTop = () => page.locator('[data-recued-webclient-content]').evaluate(node => node.scrollTop);
+
+  await draft.fill('Task');
+  await expect(tools(page).getByText('Modified', { exact: true })).toBeVisible();
+  await peerUpdate(page, 'Their <first> filters');
+  await refresh.press('Enter');
+  await expect(review).toBeEnabled();
+  await expect(dialog).toHaveCount(0);
+  await expect(tools(page).getByText(/Your unsaved filter changes are not monitored/)).toBeVisible();
+  await expect(firstTask).toBeInViewport({ ratio: 0.95 });
+  const initialScroll = await scrollTop();
+  await review.press('Enter');
+  await expect(current).toContainText('Their <first> filters');
+  await expect(dialog.getByRole('region', { name: 'Your changes', exact: true })).toContainText('Search: “Task”');
+  await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
+  expect(await scrollTop()).toBe(initialScroll);
+  await page.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(review).toBeFocused();
+  expect(await scrollTop()).toBe(initialScroll);
+
+  await page.evaluate(() => window.__app.holdRpcResponses?.('data_views.list'));
+  await peerUpdate(page, 'Their second filters');
+  await refresh.press('Enter');
+  await expect(refresh).toHaveAttribute('aria-busy', 'true');
+  await review.press('Enter');
+  await expect(current).toContainText('Their <first> filters');
+  expect(await page.evaluate(() => window.__app.releaseRpcResponses?.('data_views.list'))).toBe(1);
+  await expect(dialog).toHaveCount(0);
+  await expect(review).toBeFocused();
+  await expect(draft).toHaveValue('Task');
+  await review.press('Enter');
+  await expect(current).toContainText('Their second filters');
+
+  await page.setViewportSize({ width: 1100, height: 620 });
+  const inline = tools(page).getByRole('group', { name: 'Review saved view changes', exact: true });
+  await expect(dialog).toHaveCount(0);
+  await expect(inline).toBeFocused();
+  await expect(inline).toContainText('Their second filters');
+  await page.setViewportSize(desktop);
+  await expect(review).toBeFocused();
+  await expect(dialog).toHaveCount(0);
+  await expect(draft).toHaveValue('Task');
+  await review.press('Enter');
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(review).toBeFocused();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('data_views.update'))).toBe(0);
+});
+
+test('desktop replacement retries only after a fresh read and another explicit review', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 });
+  await boot(page);
+  await query(page).fill('My settings');
+  await peerUpdate(page, 'Their first settings');
+  const refresh = tools(page).getByRole('button', { name: 'Refresh saved views', exact: true });
+  const review = tools(page).getByRole('button', { name: 'Review changes', exact: true });
+  const dialog = page.getByRole('dialog', { name: 'Review saved view changes', exact: true });
+  const replace = dialog.getByRole('button', { name: 'Replace saved settings', exact: true });
+  await tools(page).getByRole('button', { name: 'Update view', exact: true }).press('Enter');
+  await expect(review).toBeFocused();
+  await expect(dialog).toHaveCount(0);
+  await review.press('Enter');
+  await expect(dialog).toContainText('Their first settings');
+  await peerUpdate(page, 'Their newer settings');
+  await page.evaluate(() => {
+    let fail = true;
+    Object.assign(window, { __connectionsFixture: async (method: string) => {
+      if (method !== 'data_views.list' || !fail) return undefined;
+      fail = false;
+      return { error: { code: 'unavailable', message: 'Saved views are temporarily unavailable.' } };
+    } });
+  });
+  await replace.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(tools(page).getByText('Saved views are temporarily unavailable.', { exact: true })).toBeVisible();
+  await expect(review).toBeDisabled();
+  await review.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  expect((await stored(page))[0]).toMatchObject({ revision: 3, definition: { query: 'Their newer settings' } });
+  expect(await page.evaluate(() => window.__app.rpcCallCount('data_views.update'))).toBe(2);
+
+  await refresh.press('Enter');
+  await expect(review).toBeEnabled();
+  await review.press('Enter');
+  await expect(dialog.getByRole('region', { name: 'Currently saved', exact: true })).toContainText('Their newer settings');
+  await expect(dialog.getByRole('region', { name: 'Your changes', exact: true })).toContainText('My settings');
+  await page.evaluate(() => window.__app.holdRpcResponses?.('data_views.update'));
+  await replace.press('Enter');
+  const replacing = dialog.getByRole('button', { name: 'Replacing…', exact: true });
+  await expect(replacing).toBeFocused();
+  await expect(replacing).toBeDisabled();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeVisible();
+  expect(await page.evaluate(() => window.__app.rpcCallCount('data_views.update'))).toBe(3);
+  await releaseUpdate(page);
+  await expect(dialog).toHaveCount(0);
+  await expect(tools(page).locator('[data-view-notice]')).toContainText('bookmark stays the same');
+  expect((await stored(page))[0]).toMatchObject({ id: ID, revision: 4, definition: { tab: 'contact', query: 'My settings' } });
+  await expect(query(page)).toHaveValue('My settings');
+  await expect(page).toHaveURL(new RegExp(`#views/${ID}$`));
+});
+
 test('Saved view updates do not silently adopt a newer revision after list refresh or rename', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 900 });
   await boot(page);
@@ -144,7 +306,7 @@ test('Saved view updates do not silently adopt a newer revision after list refre
   const review = tools(page).getByRole('group', { name: 'Review saved view changes' });
   await expect(review).toContainText('Their settings');
   await expect(tools(page).getByRole('button', { name: 'Update view', exact: true })).toBeDisabled();
-  await tools(page).getByRole('button', { name: 'Rename Other browser', exact: true }).click();
+  await tools(page).getByRole('button', { name: 'Rename Other browser', exact: true }).press('Enter');
   await tools(page).getByLabel('View name', { exact: true }).fill('Renamed here');
   await page.keyboard.press('Enter');
   await expect(tools(page).locator('[data-view-notice]')).toContainText('Saved “Renamed here”');

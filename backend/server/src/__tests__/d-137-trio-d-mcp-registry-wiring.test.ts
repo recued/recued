@@ -74,8 +74,6 @@ const mkAuditLog = () => {
       listRecent: async () => [],
       listByRecipe: async () => [],
       get: async () => null,
-      clearOlderThan: async () => 0,
-      clearByRecipe: async () => 0,
       exportAll: async () => [],
       size: async () => 0,
       clearAll: async () => {},

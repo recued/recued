@@ -13,6 +13,7 @@ import { createCalendarOverlapPreview, CALENDAR_OVERLAP_STYLES, type CalendarOve
 import { classifyRpcError, humanizeRpcError } from '../shell/rpc-error-copy.js';
 import { copyText } from '../shell/copy-text.js';
 import { selectedCalendarEventContext, type SelectedCalendarEventContext } from '../calendar/event-context.js';
+import { calendarEventChatRecord, createRecordChatContinuation, type RecordChatStatusCaller } from '../chat/record-chat-continues.js';
 import { calendarMeetingHref, calendarEventCopyText, calendarTimeLabel as timeLabel, calendarDayLabel as dayLabel } from './calendar-event-actions.js';
 import { calendarEmailLinks } from './calendar-email-links.js';
 import type { TaskNoteSource } from './task-note-source.js';
@@ -84,6 +85,8 @@ export const createCalendarEventSurface = (deps: {
   recovery?: CalendarEditRecoveryStore;
   copyBlocked?: () => boolean;
   onAsk?: (context: SelectedCalendarEventContext, question: string) => void;
+  /** D-408 — whether the event's Chat has history (`record_chat.status`): "Chat about this" then reads "Continue in Chat". */
+  chatStatus?: RecordChatStatusCaller;
   onCreateTask?: (ref: CalendarEventRef, snapshot: CalendarEventSnapshot, isCurrent: () => boolean) => Promise<void>;
   onCreateNote?: (ref: CalendarEventRef, snapshot: CalendarEventSnapshot, isCurrent: () => boolean) => Promise<void>;
   onDuplicate?: (ref: CalendarEventRef, snapshot: CalendarEventSnapshot, isCurrent: () => boolean) => void;
@@ -132,6 +135,8 @@ export const createCalendarEventSurface = (deps: {
   /** A server before 26.10.28 has no event read: the event's listed fields and Reschedule stand alone. */
   let unsupported = false;
   let generation = 0; let disposed = false;
+  /** D-408 — asked once for each event opened; only a yes repaints. */
+  const chatContinuation = createRecordChatContinuation({ status: deps.chatStatus, changed: () => { if (!disposed) repaint(); } });
   let pendingLeave: { discard(): void; keep(): void } | null = null;
   let pendingFocus: (CalendarEventFocus & { onlyIfOwned?: true }) | null = null;
   let editorFocus: CalendarEventFocus = { key: 'summary' };
@@ -416,6 +421,7 @@ export const createCalendarEventSurface = (deps: {
     } }
   };
   const reset = () => {
+    chatContinuation.reset();
     occasionOpen = false; occasionChoice = ''; occasionPrivate = true; occasionBusy = false; occasionNotice = ''; occasionError = '';
     captureDraft(); checkpoint.suspend(); comparison = null; recoveredUncertain = false; recoveryNotice = ''; recoveryDiscard = null; generation++; clearCopy(); workOpening = null; expectedRead = null; verifyRead = undefined; ref = null; recordId = ''; snapshot = null; draft = null; overlaps.reset(); timeFinder.reset(); busy = null; deleteReview = false; deleteNeedsCheck = false; saveNeedsCheck = false; responseNeedsCheck = false; pendingResponse = null; pendingQuiet = false; removed = false; error = ''; notice = ''; unsupported = false; pendingLeave = null; pendingFocus = null; editorFocus = { key: 'summary' }; };
   const finishDeletion = () => {
@@ -616,7 +622,7 @@ export const createCalendarEventSurface = (deps: {
     flush: () => { captureDraft(); return checkpoint.flush(); },
     renderRecoveries: () => recoveryMarkup(),
     notify: (text: string, focus: 'create-task' | 'create-note' = 'create-task') => { notice = text; repaint({ key: focus, preventScroll: true }); },
-    dispose: () => { disposed = true; reset(); },
+    dispose: () => { disposed = true; reset(); chatContinuation.dispose(); },
     async open(next: CalendarEventRef, id: string, expected?: CalendarEventSnapshot, verify?: (value: CalendarEventSnapshot) => void): Promise<void> {
       reset(); if (disposed || !deps.callers.get) return;
       verifyRead = verify;
@@ -692,10 +698,11 @@ ${e(draft.description)}</textarea></label>
         <ul>${event.attendees.map(guest => `<li><span>${guest.display_name ? `<strong>${e(guest.display_name)}</strong><br>` : ''}${e(guest.email)}</span><span class="calendar-event-hint">${e(responseLabel(guest.response_status))}</span></li>`).join('')}</ul>
         ${(event.attendee_count ?? 0) > event.attendees.length ? '<p class="calendar-event-hint">Open the provider calendar to see the complete guest list.</p>' : ''}</section>` : '';
       const meeting = !removed && event.status !== 'cancelled' ? calendarMeetingHref(event.conference_url) : null;
+      const chatContext = deps.onAsk && ref ? selectedCalendarEventContext(ref, snapshot) : null;
       const emails = deps.onOpenEmail && deps.document && deps.callers.get ? calendarEmailLinks(snapshot, deps.document.defaultView?.location.href ?? deps.document.URL) : [];
       const quickActions = !draft && !removed && !deleteReview && !deleteNeedsCheck ? `<div class="calendar-event-actions calendar-event-quick-actions" role="group" aria-label="Event quick actions">
         ${meeting ? `<a class="data-button data-button--primary" href="${e(meeting)}" target="_blank" rel="noopener noreferrer" ${FOCUS}="join">${renderActionLabel('external-link', 'Join meeting')}</a>` : ''}
-        ${deps.onAsk && ref && selectedCalendarEventContext(ref, snapshot) ? button('chat', 'Chat about this') : ''}
+        ${chatContext ? button('chat', chatContinuation.continues(calendarEventChatRecord(chatContext)) ? 'Continue in Chat' : 'Chat about this') : ''}
         ${emails.map((source, index) => button('email-' + index, workOpening === 'email' ? 'Checking email…' : emails.length === 1 ? 'Open original email' : 'Open email ' + (index + 1) + ' in ' + source.collectionSlug)).join('')}
         ${deps.onCreateTask && ref && selectedCalendarEventContext(ref, snapshot) ? button('create-task', workOpening === 'task' ? 'Opening task…' : 'Create follow-up task') : ''}
         ${deps.onCreateNote && ref && selectedCalendarEventContext(ref, snapshot) ? button('create-note', workOpening === 'note' ? 'Opening note…' : 'Add note') : ''}

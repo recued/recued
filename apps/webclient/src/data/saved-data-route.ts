@@ -61,8 +61,11 @@ export interface SavedDataRouteOptions extends BootstrapDataRouteOptions {
 const e = (text: string): string => text.replace(/&/g, '&amp;').replace(/</g, '&lt;')
   .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 export const savedDataViewHref = (id: string): string => serializeShellRoute('views', id);
-const VIEW_SWITCHER_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
+const DESKTOP_SAVED_VIEW_MEDIA = '(min-width: 1280px) and (hover: hover) and (pointer: fine)';
 const VIEW_SWITCHER = '[data-view-switcher]';
+const ALERT_DETAILS = '[data-view-alert-details]';
+const ALERT_DETAILS_PANEL = '[data-view-alert-details-panel]';
+const READER_DISCLOSURES = `${VIEW_SWITCHER}, ${ALERT_DETAILS}`;
 const VIEW_LIBRARY = '[data-view-library]';
 
 const renderViewSwitcher = (
@@ -75,9 +78,9 @@ const renderViewSwitcher = (
       <span>${e(view.name)}</span>
       ${view.pack === undefined ? '' : `<small>From ${e(view.pack.slug)}</small>`}
     </a></li>`).join('')}</ul>`;
-  return `<details class="saved-data-switcher" data-view-switcher ${open ? 'open' : ''}>
+  return `<details class="saved-data-reader-disclosure" data-view-switcher ${open ? 'open' : ''}>
     <summary aria-label="Switch saved view: ${e(current.name)}" title="${e(current.name)}"><span>${e(current.name)}</span></summary>
-    <div class="saved-data-switcher-panel" data-view-switcher-panel>
+    <div class="saved-data-reader-popover" data-view-switcher-panel>
       ${ownViews.length ? links(ownViews) : ''}
       ${visiblePackViews.length ? `<p>From packs</p>${links(visiblePackViews)}` : ''}
       ${ownViews.length || visiblePackViews.length ? '' : '<p>No views to switch to.</p>'}
@@ -85,26 +88,167 @@ const renderViewSwitcher = (
   </details>`;
 };
 
-const alertControls = (view: SavedDataView, disabled: boolean, pendingId: string | null, explain = false): string => {
+const ALERT_GUIDANCE = 'Checks run every minute while this server is running. Turning alerts on or resuming starts from the current matches.';
+const ALERT_UNSAVED = 'Your unsaved filter changes are not monitored. Update view to use them for alerts.';
+const alertUnavailable = (view: SavedDataView): string => view.alert?.enabled && view.alert.status === 'unavailable'
+  ? `<p class="saved-data-alert-help">Open this view to check its ${view.definition.tab === 'records' ? 'pack and filters' : 'source and filters'}. Alerts resume when the data is available.</p>`
+  : '';
+
+const alertControls = (
+  view: SavedDataView, disabled: boolean, pendingId: string | null,
+  placement: 'library' | 'inline' | 'toolbar' = 'library', expanded = false,
+): string => {
   if (!savedDataViewSupportsAlerts(view.definition)) return '';
   const action = !view.alert ? 'Notify me' : view.alert.enabled ? 'Pause alerts' : 'Resume alerts';
   const pending = pendingId === view.id;
   const label = pending ? !view.alert ? 'Turning on alerts…' : view.alert.enabled ? 'Pausing alerts…' : 'Resuming alerts…' : action;
   const state = !view.alert ? 'off' : !view.alert.enabled ? 'paused' : view.alert.status === 'unavailable' ? 'waiting' : 'on';
-  const summary = alertSummary(view).split(' · ');
-  return `<div class="saved-data-alert" data-view-alert="${e(view.id)}" aria-busy="${pending}">
-    <span class="saved-data-alert-state" data-alert-state="${state}">${e(summary[0]!)}</span>
-    <button type="button" data-view-action="alert" data-view-id="${e(view.id)}"
-      aria-label="${e(label)} for ${e(view.name)}" ${disabled ? 'disabled' : ''}>${label}</button>
-    ${summary.length > 1 ? `<span class="saved-data-alert-detail">${e(summary.slice(1).join(' · '))}</span>` : ''}
-    ${explain && state === 'waiting' ? `<p class="saved-data-alert-help">Open this view to check its ${view.definition.tab === 'records' ? 'pack and filters' : 'source and filters'}. Alerts resume when the data is available.</p>` : ''}
+  const [status, ...activity] = alertSummary(view).split(' · ');
+  const badge = `<span class="saved-data-alert-state" data-alert-state="${state}">${e(status!)}</span>`;
+  const detail = activity.length ? `<span class="saved-data-alert-detail">${e(activity.join(' · '))}</span>` : '';
+  const toolbar = placement === 'toolbar';
+  const statusControl = toolbar ? `<details class="saved-data-reader-disclosure" data-view-alert-details${expanded ? ' open' : ''}>
+    <summary aria-label="Alert details: ${e(status!)}">${badge}</summary>
+    <div class="saved-data-reader-popover" data-view-alert-details-panel role="region" aria-label="Alert details" tabindex="0">
+      ${detail}<p>${ALERT_GUIDANCE}</p>
+    </div>
+  </details>` : badge;
+  return `<div class="saved-data-alert" data-view-alert="${e(view.id)}"${placement !== 'library' ? ` data-opened-view-alert="${placement}"` : ''} aria-busy="${pending}">
+    ${statusControl}
+    <button type="button"${toolbar ? ' class="wc-button"' : ''} data-view-action="alert" data-view-id="${e(view.id)}"
+      aria-label="${e(label)} for ${e(view.name)}"${placement !== 'library' && pending ? ' aria-disabled="true"' : disabled ? ' disabled' : ''}>${label}</button>
+    ${toolbar ? '' : detail}
+    ${placement === 'inline' ? alertUnavailable(view) : ''}
   </div>`;
 };
+const renderRouteTitle = (title: 'Data' | 'Saved views'): string =>
+  `<h1 class="data-title" data-recued-data-route-heading tabindex="-1">${title}</h1>`;
+
+const createDataHeader = (doc: Document, tools: HTMLElement) => {
+  const header = doc.createElement('header');
+  header.className = 'saved-data-header';
+  header.innerHTML = renderRouteTitle('Data');
+  const lens = doc.createElement('div');
+  lens.className = 'saved-data-header-lens';
+  const actions = doc.createElement('div');
+  actions.className = 'saved-data-header-actions';
+  const rail = doc.createElement('div');
+  rail.className = 'saved-data-header-rail';
+  const panels = doc.createElement('div');
+  panels.className = 'saved-data-tools-panels';
+  header.append(lens, actions, rail);
+  tools.append(header, panels);
+  return { lens, actions, rail, panels };
+};
+
+type ViewEdit = { kind: 'create'; view: null; name: string; title: 'Save current view' | 'Save as new'; reviewed?: SavedDataViewDefinition }
+  | { kind: 'rename'; view: SavedDataView; name: string };
+type ViewCreateRecovery = { input: SavedViewCreateAttempt; phase: 'retryable' | 'uncertain'; message: string };
+type ViewConflictReview = { saved: SavedDataView; changes: SavedDataViewDefinition };
+type ViewDialogKind = ViewEdit['kind'] | 'delete' | 'conflict';
+const VIEW_DIALOG = '[data-saved-view-dialog]';
+const CONFLICT_DIALOG = '[data-saved-view-dialog="conflict"]';
+const CONFLICT_BODY = '[data-view-conflict-body]';
+
+const matchesConflictReview = (
+  review: ViewConflictReview | null, saved: SavedDataView | null, definition: SavedDataViewDefinition | null | undefined,
+): review is ViewConflictReview =>
+  review !== null && saved !== null && definition != null
+  && review.saved.id === saved.id && review.saved.revision === saved.revision
+  && sameSavedDataViewDefinition(review.changes, definition);
+
+const renderViewDialog = (kind: ViewDialogKind, title: string, content: string, description?: string): string =>
+  `<dialog class="saved-data-dialog" data-saved-view-dialog="${kind}" aria-labelledby="saved-view-dialog-title"${description ? ` aria-describedby="${description}"` : ''}>
+    <h2 id="saved-view-dialog-title" tabindex="-1">${title}</h2>
+    ${content}
+  </dialog>`;
+
+const renderViewEditor = (edit: ViewEdit, attempt: ViewCreateRecovery | null, busy: boolean, modal: boolean, error: string, refresh = ''): string => {
+  const recovery = edit.kind === 'create' ? attempt : null;
+  const preview = edit.kind === 'create' ? (recovery?.input.request.definition ?? edit.reviewed) : undefined;
+  const name = `<label>View name<input data-view-name name="view-name" maxlength="${SAVED_DATA_VIEW_NAME_LIMIT}" value="${e(edit.name)}"
+    required${busy && !modal ? ' disabled' : ''}${recovery || (modal && busy) ? ' readonly' : ''}${modal && edit.kind === 'rename' ? ' autofocus' : ''}></label>`;
+  const actions = `
+    ${refresh}
+    ${!recovery || recovery.phase === 'retryable'
+      ? `<button type="submit" data-view-action="save"${busy || refresh ? ' disabled' : ''}>${busy ? 'Saving…' : recovery ? 'Try saving again' : 'Save view'}</button>` : ''}
+    ${recovery ? `<button type="button" data-view-action="check-create"${busy ? ' disabled' : ''}>${busy ? 'Checking…' : recovery.input.safe ? 'Check saved view' : 'Check saved views'}</button>` : ''}
+    <button type="button" data-view-action="cancel"${busy ? ' disabled' : ''}>${recovery ? 'Close' : 'Cancel'}</button>`;
+  const details = `${preview ? `<p data-view-create-settings${modal ? ' id="saved-view-create-preview"' : ''}>${modal ? '' : 'Settings in this save: '}${e(settingsSummary(preview))}</p>` : ''}
+    ${recovery ? `<p data-view-create-status role="status">${e(recovery.message)}</p>
+      ${recovery.input.safe ? '' : `<p><a href="${e(serializeShellRoute('views'))}">Open Saved views</a> to inspect your views. This server cannot safely repeat an unconfirmed save.</p>`}` : ''}`;
+  if (!modal) return `<form class="saved-data-editor" data-view-editor="${e(edit.view?.id ?? 'new')}">${name}${actions}${details}</form>`;
+  const context = edit.kind === 'create'
+    ? `<div class="saved-data-dialog-details" role="region" aria-label="View settings" tabindex="0">${details}${error}</div>`
+    : error ? `<div class="saved-data-dialog-details">${error}</div>` : '';
+  const form = `<form class="saved-data-editor" data-view-editor="${e(edit.view?.id ?? 'new')}" aria-busy="${busy}">
+    ${context}${name}<footer class="saved-data-dialog-actions">${actions}</footer>
+  </form>`;
+  return edit.kind === 'create' ? renderViewDialog('create', edit.title, form, 'saved-view-create-preview')
+    : renderViewDialog('rename', 'Rename saved view', form);
+};
+
+const renderViewDelete = (view: SavedDataView, busy: boolean, modal: boolean, error: string, refresh: string): string => {
+  const message = `<p${modal ? ' id="saved-view-delete-description"' : ''}>Delete “${e(view.name)}”? Its records will stay.</p>`;
+  const confirm = `<button type="button" data-view-action="confirm-delete"${busy && modal ? ' aria-disabled="true"' : busy || refresh ? ' disabled' : ''}>${busy ? 'Deleting…' : 'Delete view'}</button>`;
+  const cancel = `<button type="button" data-view-action="cancel"${modal ? ' autofocus' : ''}${busy ? ' disabled' : ''}>Cancel</button>`;
+  if (!modal) {
+    return `<div class="saved-data-confirm" role="group" aria-label="Delete saved view">${message}${confirm}${cancel}</div>`;
+  }
+  return renderViewDialog('delete', 'Delete saved view', `<div class="saved-data-confirm" aria-busy="${busy}">
+    <div class="saved-data-dialog-details">${message}${error}</div>
+    <footer class="saved-data-dialog-actions">${refresh}${cancel}${confirm}</footer>
+  </div>`, 'saved-view-delete-description');
+};
+
+const renderConflictReview = ({ saved, changes }: ViewConflictReview, busy: boolean, error: string): string =>
+  renderViewDialog('conflict', 'Review saved view changes', `
+    <div class="saved-data-dialog-details" data-view-conflict-body role="region" aria-label="Settings comparison" tabindex="0">
+      ${error}
+      <div class="saved-data-conflict-columns">
+        <section aria-labelledby="saved-view-current-title">
+          <h3 id="saved-view-current-title">Currently saved</h3>
+          <p><strong>${e(saved.name)}</strong></p>
+          <p>${e(settingsSummary(saved.definition))}</p>
+          ${savedDataViewSupportsAlerts(saved.definition) ? `<p>${e(alertSummary(saved))}</p>` : ''}
+        </section>
+        <section aria-labelledby="saved-view-changes-title">
+          <h3 id="saved-view-changes-title">Your changes</h3>
+          <p>${e(settingsSummary(changes))}</p>
+        </section>
+      </div>
+    </div>
+    <footer class="saved-data-dialog-actions">
+      <button type="button" data-view-action="cancel-conflict" autofocus${busy ? ' disabled' : ''}>Cancel</button>
+      <button type="button" data-view-action="replace"${busy ? ' aria-disabled="true" aria-busy="true"' : ''}>${busy ? 'Replacing…' : 'Replace saved settings'}</button>
+    </footer>`);
+
+const updateAround = (parent: Element, next: Element, retained: Element, nextRetained: Element): void => {
+  for (const node of Array.from(parent.childNodes)) if (node !== retained) parent.removeChild(node);
+  let following = false;
+  for (const node of Array.from(next.childNodes)) {
+    if (node === nextRetained) following = true;
+    else parent.insertBefore(node, following ? null : retained);
+  }
+};
+
+const siblingMarkup = (parent: Element, retained: Element): string => Array.from(parent.childNodes)
+  .filter(node => node !== retained)
+  .map(node => node.nodeType === 1 ? (node as Element).outerHTML : node.textContent ?? '').join('');
+
 const STYLES = `
   .saved-data-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; }
   .saved-data-header h1 { flex:1 0 auto; margin:0; font-size:20px; font-weight:650; }
   .saved-data-header-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; max-width:100%; }
   .saved-data-tools { min-width:0; max-width:var(--wc-content-max, 1080px); margin:0 auto; padding:16px 16px 0; color:var(--fg); }
+  .saved-data-tools-panels { display:contents; }
+  .saved-data-header > :is(.saved-data-header-lens, .saved-data-header-rail):empty { display:none; }
+  .saved-data-tools:has(> .saved-data-header > .saved-data-header-lens:not(:empty)) { padding-inline:var(--wc-page-pad, 24px); }
+  .saved-data-header:has(> .saved-data-header-lens:not(:empty)) { justify-content:flex-start; margin-bottom:0; }
+  .saved-data-header:has(> .saved-data-header-lens:not(:empty)) > h1 { flex:none; }
+  .saved-data-header:has(> .saved-data-header-lens:not(:empty)) > .saved-data-header-actions { margin-inline-start:auto; }
+  .saved-data-header-lens .data-lens-switch { margin:0; padding-block:0; }
+  .saved-data-header-lens .data-lens-btn { min-height:var(--wc-control-h, 40px); padding-block:0; }
   .saved-data-tools details { border:1px solid var(--border); border-radius:8px; padding:8px 12px; background:var(--surface-subtle); }
   .saved-data-tools a { color:var(--accent); overflow-wrap:anywhere; }
   /* Keep navigation beside the view actions, with the same control height. */
@@ -117,15 +261,44 @@ const STYLES = `
   .saved-data-tools summary { cursor:pointer; min-height:44px; display:list-item; align-content:center; }
   .saved-data-tools ul { list-style:none; padding:0; margin:8px 0; }
   .saved-data-tools li, .saved-data-editor { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:8px 0; }
+  .saved-data-dialog {
+    box-sizing:border-box; width:min(30rem,calc(100% - 32px)); max-height:calc(100dvh - 32px); padding:16px 20px;
+    border:1px solid var(--border); border-radius:var(--wc-radius-lg,12px); background:var(--surface); color:var(--fg);
+    box-shadow:var(--wc-shadow-panel,0 8px 28px rgb(15 23 42 / 16%)); overflow:hidden;
+  }
+  .saved-data-dialog[open] { display:flex; flex-direction:column; gap:12px; }
+  .saved-data-dialog::backdrop { background:rgb(15 23 42 / 40%); }
+  .saved-data-dialog h2 { margin:0; flex:none; font-size:20px; line-height:1.25; }
+  .saved-data-dialog :is(.saved-data-editor,.saved-data-confirm) {
+    display:flex; flex-flow:column nowrap; align-items:stretch; gap:12px; margin:0; min-height:0;
+  }
+  .saved-data-dialog[data-saved-view-dialog="create"] .saved-data-editor {
+    display:grid; grid-template-rows:minmax(0,auto) auto auto;
+  }
+  .saved-data-dialog label { flex:none; gap:4px; font-size:13px; font-weight:600; }
+  .saved-data-dialog-details { display:grid; align-content:start; gap:8px; min-height:0; padding:4px; overflow:auto; overflow-wrap:anywhere; overscroll-behavior:contain; }
+  .saved-data-dialog-details p { margin:0; font-size:13px; }
+  .saved-data-dialog-details [data-view-create-settings] { color:var(--fg-muted); }
+  .saved-data-dialog-actions { display:flex; flex:none; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+  .saved-data-dialog-actions button[type="submit"] { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
+  .saved-data-dialog-actions button[data-view-action="confirm-delete"] { background:var(--danger); border-color:var(--danger); color:var(--on-danger); }
+  .saved-data-dialog[data-saved-view-dialog="conflict"] { width:min(54rem,calc(100% - 32px)); }
+  .saved-data-conflict-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+  .saved-data-conflict-columns section {
+    min-width:0; padding:12px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface-subtle);
+  }
+  .saved-data-conflict-columns h3 { margin:0 0 8px; font-size:15px; }
+  .saved-data-conflict-columns p + p { margin-top:6px; }
+  .saved-data-dialog-actions button[data-view-action="replace"] { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
   .saved-data-tools li a { flex:1; min-width:120px; overflow-wrap:anywhere; padding:10px 0; }
-  .saved-data-tools button, .saved-data-header button, .saved-data-tools input { min-height:44px; font:inherit; }
-  .saved-data-tools button, .saved-data-header button { padding:8px 12px; border:1px solid var(--border); border-radius:6px; color:inherit; background:var(--surface); cursor:pointer; }
+  .saved-data-tools button:where(:not(.data-lens-btn)), .saved-data-tools input { min-height:44px; font:inherit; }
+  .saved-data-tools button:where(:not(.data-lens-btn)) { padding:8px 12px; border:1px solid var(--border); border-radius:6px; color:inherit; background:var(--surface); cursor:pointer; }
   .saved-data-tools button:disabled, .saved-data-header button:disabled,
   .saved-data-tools button[aria-disabled="true"] { opacity:.6; cursor:default; }
   .saved-data-tools input { max-width:100%; min-width:0; box-sizing:border-box; padding:8px; border:1px solid var(--border); border-radius:6px; color:var(--fg); background:var(--bg); }
   .saved-data-tools label { display:grid; gap:4px; min-width:0; }
   .saved-data-tools [role=alert], .saved-data-tools [role=status] { overflow-wrap:anywhere; }
-  .saved-data-tools .saved-data-confirm { flex-basis:100%; }
+  .saved-data-tools .saved-data-confirm[role="group"] { flex-basis:100%; }
   /* D-289 — the pack group. Sized from the panel's own scale, not fresh
      literals: an unstyled class inside a styled panel is the defect
      bootstrap-stats-route records, where markup rendered flush and as
@@ -135,6 +308,20 @@ const STYLES = `
   .saved-data-pack-views li[data-view-hidden] { opacity:.62; }
   .saved-data-pack-name { flex:1; min-width:120px; overflow-wrap:anywhere; padding:10px 0; }
   .saved-data-pack-origin { color:var(--muted, #667085); font-size:12px; white-space:nowrap; }
+  .saved-data-library-groups, .saved-data-library-group { display:contents; }
+  .saved-data-own-heading { display:none; }
+  @media ${DESKTOP_SAVED_VIEW_MEDIA} {
+    [data-view-directory] .saved-data-library-groups {
+      display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr)); align-items:start; gap:16px;
+    }
+    [data-view-directory] .saved-data-library-group {
+      display:block; min-width:0; padding:12px; border:1px solid var(--border); border-radius:var(--wc-radius,9px); background:var(--surface);
+    }
+    [data-view-directory] :is(.saved-data-own-heading,.saved-data-pack-heading) {
+      display:block; margin:0 0 8px; font-size:16px; line-height:1.35;
+    }
+    [data-view-directory] .saved-data-pack-origin { min-width:0; max-width:100%; white-space:normal; overflow-wrap:anywhere; }
+  }
   /* D-300 — a pack update replaced a view the owner had set up. */
   .saved-data-retired { display:flex; flex-direction:column; gap:8px; margin:12px 0; }
   .saved-data-retired-item { padding:10px 12px; border:1px solid var(--warn, #b54708); border-left-width:3px;
@@ -154,27 +341,34 @@ const STYLES = `
   .saved-data-reader-title { display:flex; align-items:center; gap:12px; flex:1 1 260px; min-width:0; }
   .saved-data-reader-title h1 { flex:none; }
   .saved-data-reader-header .saved-data-header-actions { margin-inline-start:auto; }
-  .saved-data-tools .saved-data-switcher { position:relative; flex:0 1 auto; min-width:0; max-width:280px;
+  .saved-data-tools .saved-data-reader-disclosure { position:relative; flex:0 1 auto; min-width:0; max-width:280px;
     padding:0; border:0; background:transparent; }
-  .saved-data-switcher > summary { display:flex; align-items:center; gap:12px; padding:0 12px; box-sizing:border-box; min-height:var(--wc-control-h, 44px);
+  .saved-data-reader-disclosure > summary { display:flex; align-items:center; gap:12px; padding:0 12px; box-sizing:border-box; min-height:var(--wc-control-h, 44px);
     border:1px solid var(--border); border-radius:var(--wc-radius, 9px); background:var(--surface); font-size:13px; font-weight:650; }
-  .saved-data-switcher > summary::-webkit-details-marker { display:none; }
-  .saved-data-switcher > summary span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .saved-data-switcher > summary::after { content:''; width:6px; height:6px; flex:none;
+  .saved-data-reader-disclosure > summary::-webkit-details-marker { display:none; }
+  .saved-data-reader-disclosure > summary span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .saved-data-reader-disclosure > summary::after { content:''; width:6px; height:6px; flex:none;
     border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:translateY(-2px) rotate(45deg); }
-  .saved-data-switcher[open] > summary, .saved-data-switcher > summary:hover { background:var(--surface-subtle); }
-  .saved-data-switcher-panel { position:absolute; z-index:5; inset-block-start:calc(100% + 6px); inset-inline-start:0;
+  .saved-data-reader-disclosure[open] > summary, .saved-data-reader-disclosure > summary:hover { background:var(--surface-subtle); }
+  .saved-data-reader-popover { position:absolute; z-index:5; inset-block-start:calc(100% + 6px); inset-inline-start:0;
     box-sizing:border-box; width:clamp(240px, 26vw, 360px); max-height:min(360px, 50vh); overflow:auto;
     overscroll-behavior:contain; padding:6px; border:1px solid var(--border); border-radius:var(--wc-radius, 9px);
     background:var(--surface); box-shadow:var(--wc-shadow-panel, 0 8px 28px rgb(15 23 42 / 16%)); }
-  .saved-data-switcher-panel ul, .saved-data-switcher-panel li { margin:0; }
-  .saved-data-switcher-panel p { margin:8px 10px 4px; color:var(--muted); font-size:12px; }
-  .saved-data-switcher-panel li a { display:grid; align-content:center; gap:2px; min-width:0; min-height:38px;
+  .saved-data-reader-popover ul, .saved-data-reader-popover li { margin:0; }
+  .saved-data-reader-popover p { margin:8px 10px 4px; color:var(--muted); font-size:12px; }
+  .saved-data-reader-popover li a { display:grid; align-content:center; gap:2px; min-width:0; min-height:38px;
     box-sizing:border-box; padding:6px 10px; border-radius:6px; color:var(--fg); font-size:13px; text-decoration:none; }
-  .saved-data-switcher-panel a small { color:var(--muted); }
-  .saved-data-switcher-panel a:focus-visible { outline-offset:-2px; }
-  .saved-data-switcher-panel a:hover { background:var(--surface-subtle); }
-  .saved-data-switcher-panel a[aria-current] { background:var(--accent-soft, var(--surface-subtle)); color:var(--accent); font-weight:650; }
+  .saved-data-reader-popover a small { color:var(--muted); }
+  .saved-data-reader-popover a:focus-visible { outline-offset:-2px; }
+  .saved-data-reader-popover a:hover { background:var(--surface-subtle); }
+  .saved-data-reader-popover a[aria-current] { background:var(--accent-soft, var(--surface-subtle)); color:var(--accent); font-weight:650; }
+  .saved-data-alert[data-opened-view-alert="toolbar"] { flex:0 1 auto; flex-wrap:nowrap; gap:6px; }
+  .saved-data-alert[data-opened-view-alert="toolbar"] > button { white-space:nowrap; }
+  [data-view-alert-details] .saved-data-alert-state { border:0; padding:0; background:transparent; }
+  .saved-data-reader-popover[data-view-alert-details-panel] {
+    inset-inline-start:auto; inset-inline-end:0; display:grid; gap:8px; padding:12px; overflow-wrap:anywhere;
+  }
+  .saved-data-reader-popover[data-view-alert-details-panel] p { margin:0; font-size:13px; }
   @media (max-width:640px) { .saved-data-header-actions { justify-content:flex-start; } }
   @media (max-width:600px) { .saved-data-tools li a { flex-basis:100%; } }
 `;
@@ -196,6 +390,13 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   frame.appendChild(tools);
   frame.appendChild(content);
   opts.root.appendChild(frame);
+  const chrome = opts.chrome ?? 'data';
+  const isDirectory = chrome === 'views' && opts.savedViewId === undefined;
+  // The header slots stay connected while the saved-view editor and messages repaint.
+  const dataHeader = chrome === 'data' && opts.savedViewId === undefined && opts.viewSearchReturn === undefined
+    && doc.defaultView?.matchMedia ? createDataHeader(doc, tools) : undefined;
+  const panels = dataHeader?.panels ?? tools;
+  let lastHeaderActions = '';
   let child: DataRoute | null = null;
   let viewSearchReturn = opts.viewSearchReturn;
   let disposed = false;
@@ -208,10 +409,13 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   let notice: string | null = null;
   let busy = false;
   let pendingAlertId: string | null = null;
-  let edit: { kind: 'create' | 'rename'; view: SavedDataView | null; name: string } | null = null;
+  let pendingHiddenId: string | null = null;
+  let edit: ViewEdit | null = null;
   let deleting: SavedDataView | null = null;
+  // Require a new read after a failed review. A reply already in flight may be stale.
+  let managementRefreshAfter: number | null = null;
   let createMode: 'unknown' | 'safe' | 'legacy' = opts.savedViews.createOnce && opts.savedViews.getCreation ? 'unknown' : 'legacy';
-  let createAttempt: { input: SavedViewCreateAttempt; phase: 'retryable' | 'uncertain'; message: string } | null = null;
+  let createAttempt: ViewCreateRecovery | null = null;
   let listOpen = opts.savedViewId === undefined;
   let listSeq = 0;
   let loadSeq = 0;
@@ -219,6 +423,8 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   let selectedView: SavedDataView | null = null;
   // A newer revision stays separate until the owner explicitly reviews/replaces it.
   let conflictView: SavedDataView | null = null;
+  let conflictReview: ViewConflictReview | null = null;
+  let conflictRefreshAfter: number | null = null;
   let lastDefinition: SavedDataViewDefinition | null = null;
   let pending: Promise<void> = Promise.resolve();
   type ViewFocus = { action: string; id: string | null; order: string[] };
@@ -249,11 +455,23 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
   // A completed view write must not pull focus out of a Data action started
   // while it was settling. Removed controls may leave native focus on body
   // or, in Safari, the focusable content root.
-  const canFocusCompletion = (): boolean => doc.activeElement == null
-    || doc.activeElement === doc.body || doc.activeElement === opts.root || tools.contains?.(doc.activeElement) === true;
-  const chrome = opts.chrome ?? 'data';
+  const canFocusCompletion = (): boolean => {
+    const active = doc.activeElement;
+    return active == null || active === doc.body || active === opts.root
+      || (tools.contains?.(active) === true && !dataHeader?.lens.contains(active) && !dataHeader?.rail.contains(active));
+  };
   const switcherBreakpoint = chrome === 'views' && opts.savedViewId !== undefined
-    ? doc.defaultView?.matchMedia?.(VIEW_SWITCHER_MEDIA) : undefined;
+    ? doc.defaultView?.matchMedia?.(DESKTOP_SAVED_VIEW_MEDIA) : undefined;
+  const supportsDialog = typeof doc.defaultView?.HTMLDialogElement?.prototype.showModal === 'function';
+  const dialogBreakpoint = (dataHeader || isDirectory) && supportsDialog
+    ? doc.defaultView?.matchMedia?.(DESKTOP_SAVED_VIEW_MEDIA) : undefined;
+  const createTitle = () => selectedView === null ? 'Save current view' : 'Save as new';
+  const canReviewInDialog = (settings: SavedDataViewDefinition | null): boolean =>
+    supportsDialog && (dataHeader ? dialogBreakpoint : switcherBreakpoint)?.matches === true
+    && settings !== null && settings.tab !== 'search';
+  const canManageInDialog = (): boolean => isDirectory && dialogBreakpoint?.matches === true;
+  const canReviewConflictOnDesktop = (): boolean => supportsDialog && switcherBreakpoint?.matches === true
+    && selectedView !== null && conflictView !== null;
   /** ⛔ THE SAVE CONTROL FOLLOWS THE CHILD, NOT THE CHROME. It is hidden only
    *  when there is no data surface mounted to save — bare `#views`, which is a
    *  list and nothing else. Keying it on `selectedView === null` instead looked
@@ -266,22 +484,66 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     const active = doc.activeElement as HTMLInputElement | null;
     const searchBackFocused = active?.hasAttribute('data-search-saved-view-return') === true;
     const nameFocused = active?.hasAttribute('data-view-name') === true;
-    const selection = nameFocused ? [active.selectionStart, active.selectionEnd] : null;
+    const selection = nameFocused ? [active.selectionStart, active.selectionEnd, active.selectionDirection] as const : null;
     const action = active?.getAttribute('data-view-action');
     const id = active?.getAttribute('data-view-id');
     const priorOrder = viewOrder();
     const formFocused = active?.closest?.('[data-view-editor], .saved-data-confirm') != null;
+    const inlineConflictFocused = active?.closest?.('[data-view-conflict-inline]') != null;
     const listFocused = active != null && active === tools.querySelector('details > summary');
     const previousSwitcher = tools.querySelector<HTMLDetailsElement>(VIEW_SWITCHER);
     const switcherScroll = previousSwitcher?.querySelector('[data-view-switcher-panel]')?.scrollTop ?? 0;
+    const previousAlertDetails = tools.querySelector<HTMLDetailsElement>(ALERT_DETAILS);
+    const previousAlertPanel = previousAlertDetails?.querySelector<HTMLElement>(ALERT_DETAILS_PANEL);
+    const alertPanelScroll = previousAlertPanel?.scrollTop ?? 0;
+    const alertDetailsFocused = previousAlertDetails?.contains(active) === true;
     const desktopView = switcherBreakpoint?.matches === true ? selectedView : null;
     const definition = child?.currentView() ?? null;
+    const desktopConflict = canReviewConflictOnDesktop();
+    if (conflictReview && (!desktopConflict || (!busy && !matchesConflictReview(conflictReview, conflictView, definition)))) {
+      conflictReview = null;
+    }
+    const candidate = createAttempt?.input.request.definition ?? (edit?.kind === 'create' ? edit.reviewed : undefined) ?? definition;
+    const desktopManagement = canManageInDialog();
+    const managePopup = desktopManagement ? ' aria-haspopup="dialog"' : '';
+    const dialogKind: ViewDialogKind | null = edit?.kind === 'create' && canReviewInDialog(candidate) ? 'create'
+      : desktopManagement && edit?.kind === 'rename' ? 'rename'
+      : desktopManagement && deleting !== null ? 'delete'
+      : conflictReview !== null ? 'conflict' : null;
+    const modal = dialogKind !== null;
+    const managementDialog = dialogKind === 'rename' || dialogKind === 'delete';
+    const conflictDialog = dialogKind === 'conflict';
+    const manageTarget = edit?.view ?? deleting;
+    const refreshState = `${listing || busy ? ' aria-disabled="true"' : ''}${listing ? ' aria-busy="true"' : ''}`;
+    const reviewRefresh = managementDialog && managementRefreshAfter !== null && manageTarget
+      ? `<button type="button" data-view-action="refresh" data-view-id="${e(manageTarget.id)}" aria-label="Refresh saved views"${refreshState}>${listing ? 'Refreshing…' : 'Refresh saved views'}</button>`
+      : '';
+    if (dialogKind === 'create' && edit?.kind === 'create' && !createAttempt && !edit.reviewed && candidate !== null) {
+      edit.reviewed = structuredClone(candidate);
+    }
+    const feedback = managementDialog || conflictDialog ? listError ?? actionError : actionError;
+    const error = feedback === null ? '' : `<p role="alert" tabindex="-1" data-view-error>${e(feedback)}</p>`;
     const canSave = !busy && definition !== null;
     const modified = selectedView !== null && lastDefinition !== null
       && !sameSavedDataViewDefinition(lastDefinition, selectedView.definition);
     const modifiedLabel = modified ? '<span class="saved-data-modified" data-view-modified>Modified</span>' : '';
     const updateButton = `<button type="button"${desktopView ? ' class="wc-button"' : ''} data-view-action="update" ${canSave && modified && conflictView === null ? '' : 'disabled'}>Update view</button>`;
+    const desktopUpdate = desktopConflict
+      ? `<span class="saved-data-modified" data-view-conflict-status role="status">View changed</span>
+        <button type="button" class="wc-button" data-view-action="review-conflict" aria-haspopup="dialog"${!canSave || conflictRefreshAfter !== null ? ' aria-disabled="true"' : ''}>Review changes</button>`
+      : modifiedLabel + updateButton;
     const supportsAlerts = selectedView !== null && savedDataViewSupportsAlerts(selectedView.definition);
+    const alertDisabled = busy || conflictView !== null;
+    const desktopAlertHelp = desktopConflict
+      ? 'Your unsaved filter changes are not monitored. Review changes to replace the saved filters.'
+      : ALERT_UNSAVED;
+    const desktopWarnings = desktopView && supportsAlerts
+      ? `${alertUnavailable(desktopView)}${modified ? `<p class="saved-data-alert-help">${desktopAlertHelp}</p>` : ''}` : '';
+    const openedContext = selectedView && !desktopView
+      ? `<p>Opened from <a href="${e(savedDataViewHref(selectedView.id))}" data-view-action="open" data-view-id="${e(selectedView.id)}">${e(selectedView.name)}</a></p>
+        ${modifiedLabel}${updateButton}
+        ${alertControls(selectedView, alertDisabled, pendingAlertId, 'inline')}
+        ${supportsAlerts ? `<p class="saved-data-alert-help">${modified ? ALERT_UNSAVED : ALERT_GUIDANCE}</p>` : ''}` : desktopWarnings;
     // D-289 — two groups, because they answer to different people: the owner
     // owns their own views outright, and a pack owns its views' name and
     // settings. Mixing them would put Rename/Delete beside rows where those
@@ -291,22 +553,30 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     const packViews = views.filter((view) => view.pack !== undefined)
       .sort((a, b) => Number(a.hidden ?? false) - Number(b.hidden ?? false));
     listOpen = tools.querySelector<HTMLDetailsElement>(VIEW_LIBRARY)?.open ?? listOpen;
-    const title = `<h1 class="data-title" data-recued-data-route-heading tabindex="-1">${chrome === 'views' ? 'Saved views' : 'Data'}</h1>`;
-    const html = `
+    const title = renderRouteTitle(chrome === 'views' ? 'Saved views' : 'Data');
+    const actions = `
+      ${desktopView ? alertControls(desktopView, alertDisabled, pendingAlertId, 'toolbar', previousAlertDetails?.open === true) : ''}
+      ${desktopView ? desktopUpdate : ''}
+      ${(child === null && !createAttempt) || (createAttempt && edit?.kind === 'create') ? '' : `<button type="button" class="wc-button" data-view-action="new"${canReviewInDialog(candidate) ? ' aria-haspopup="dialog"' : ''} ${!busy && (createAttempt || canSave) ? '' : 'disabled'}>${createAttempt ? 'Check saved view' : createTitle()}</button>`}
+      ${chrome === 'views' ? `<button type="button" class="wc-button" data-view-action="refresh" aria-label="Refresh saved views"${refreshState}>${listing ? 'Refreshing…' : desktopView ? 'Refresh' : 'Refresh saved views'}</button>` : ''}
+      ${desktopView ? `<a class="saved-data-views-link" data-view-action="manage" href="${e(serializeShellRoute('views'))}">Manage views</a>` : ''}
+      ${chrome === 'data' ? `<a class="saved-data-views-link" href="${e(serializeShellRoute('views'))}">Saved views</a>` : ''}`;
+    if (dataHeader && actions !== lastHeaderActions) {
+      const viewsLinkFocused = dataHeader.actions.querySelector('.saved-data-views-link') === active && active !== null;
+      dataHeader.actions.innerHTML = actions;
+      lastHeaderActions = actions;
+      if (viewsLinkFocused) dataHeader.actions.querySelector<HTMLElement>('.saved-data-views-link')?.focus({ preventScroll: true });
+    }
+    const header = dataHeader ? '' : `
       <header class="saved-data-header${desktopView ? ' saved-data-reader-header' : ''}">${desktopView === null ? title : `
         <div class="saved-data-reader-title">
           ${title}${renderViewSwitcher(desktopView, ownViews, packViews, previousSwitcher?.open === true)}
         </div>`}
       ${viewSearchReturn ? `<a class="rx-btn rx-btn-outline" data-search-saved-view-return href="${e(viewSearchReturn.hash)}">Back to search</a>` : ''}
-        <div class="saved-data-header-actions">
-          ${desktopView ? modifiedLabel + updateButton : ''}
-          ${(child === null && !createAttempt) || (createAttempt && edit?.kind === 'create') ? '' : `<button type="button" class="wc-button" data-view-action="new" ${!busy && (createAttempt || canSave) ? '' : 'disabled'}>${createAttempt ? 'Check saved view' : selectedView === null ? 'Save current view' : 'Save as new'}</button>`}
-          ${chrome === 'views' ? `<button type="button" class="wc-button" data-view-action="refresh" aria-label="Refresh saved views" ${listing || busy ? 'aria-disabled="true"' : ''} ${listing ? 'aria-busy="true"' : ''}>${listing ? 'Refreshing…' : desktopView ? 'Refresh' : 'Refresh saved views'}</button>` : ''}
-          ${desktopView ? `<a class="saved-data-views-link" data-view-action="manage" href="${e(serializeShellRoute('views'))}">Manage views</a>` : ''}
-          ${chrome === 'data' ? `<a class="saved-data-views-link" href="${e(serializeShellRoute('views'))}">Saved views</a>` : ''}
-        </div></header>
+        <div class="saved-data-header-actions">${actions}</div></header>`;
+    const html = `${header}
       ${chrome !== 'views' ? '' : `${listing ? '<p role="status">Loading saved views…</p>' : ''}
-        ${listError === null ? '' : `<p role="alert">${e(listError)}</p>`}
+        ${listError === null || managementDialog || conflictDialog ? '' : `<p role="alert">${e(listError)}</p>`}
         ${views.length === 0 && !listing && listError === null ? `<p>No saved views yet. Open Data, choose your records and filters, then select “Save current view”.</p>
           <a href="${e(serializeShellRoute('data'))}">Browse Data to save a view</a>` : ''}`}
       ${chrome === 'views' && retired.length > 0 && opts.savedViews.resolveRetired !== undefined
@@ -318,111 +588,136 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
           <button type="button" data-view-action="retired-dismiss" data-view-id="${e(view.id)}" ${busy ? 'disabled' : ''}>Dismiss</button>
         </div>`).join('')}
       </section>` : ''}
-      ${chrome === 'data' || desktopView !== null ? '' : `<details data-view-library ${listOpen ? 'open' : ''}><summary>Saved views${views.length ? ` (${views.length})` : ''}</summary>
+      ${chrome === 'data' || desktopView !== null ? '' : `<details data-view-library${isDirectory ? ' data-view-directory' : ''} ${listOpen ? 'open' : ''}><summary>Saved views${views.length ? ` (${views.length})` : ''}</summary>
         <p>Open a view to reload its current records on this server.</p>
         ${views.some(view => savedDataViewSupportsAlerts(view.definition)) ? '<p>Alerts notify you when additional tasks or records match the saved filters. Checks run every minute while this server runs. Enabling or resuming starts from the current matches.</p>' : ''}
-        <ul>${ownViews.map((view) => `<li>
-          <a href="${e(savedDataViewHref(view.id))}" data-view-action="open" data-view-id="${e(view.id)}">${e(view.name)}</a>
-          <button type="button" data-view-action="rename" data-view-id="${e(view.id)}" aria-label="Rename ${e(view.name)}" ${busy ? 'disabled' : ''}>Rename</button>
-          <button type="button" data-view-action="delete" data-view-id="${e(view.id)}" aria-label="Delete ${e(view.name)}" ${busy ? 'disabled' : ''}>Delete</button>
-          ${alertControls(view, busy, pendingAlertId)}
-        </li>`).join('')}</ul>
-        ${packViews.length === 0 ? '' : `<h3 class="saved-data-pack-heading">From packs</h3>
-        <p class="saved-data-pack-help">A pack sets these names and settings, and resets them when it updates. Hide one to drop it from your list — hiding is yours and survives the update.</p>
-        <ul class="saved-data-pack-views">${packViews.map((view) => `<li ${view.hidden ? 'data-view-hidden=""' : ''}>
-          ${view.hidden
-            ? `<span class="saved-data-pack-name">${e(view.name)}</span>`
-            : `<a href="${e(savedDataViewHref(view.id))}" data-view-action="open" data-view-id="${e(view.id)}">${e(view.name)}</a>`}
-          <span class="saved-data-pack-origin">From ${e(view.pack!.slug)}</span>
-          ${view.hidden ? '<span class="saved-data-pack-origin">Hidden</span>' : ''}
-          <button type="button" data-view-action="hide" data-view-id="${e(view.id)}" aria-label="${view.hidden ? 'Show' : 'Hide'} ${e(view.name)}" ${busy ? 'disabled' : ''}>${pendingAlertId === view.id ? '…' : view.hidden ? 'Show' : 'Hide'}</button>
-          ${view.hidden ? '' : alertControls(view, busy, pendingAlertId)}
-        </li>`).join('')}</ul>`}
+        <div class="saved-data-library-groups">
+          ${ownViews.length ? `<section class="saved-data-library-group" aria-labelledby="saved-data-own-title">
+            <h3 class="saved-data-own-heading" id="saved-data-own-title">Your views</h3>
+            <ul>${ownViews.map((view) => `<li>
+              <a href="${e(savedDataViewHref(view.id))}" data-view-action="open" data-view-id="${e(view.id)}">${e(view.name)}</a>
+              <button type="button" data-view-action="rename" data-view-id="${e(view.id)}" aria-label="Rename ${e(view.name)}"${managePopup}${busy ? ' disabled' : ''}>Rename</button>
+              <button type="button" data-view-action="delete" data-view-id="${e(view.id)}" aria-label="Delete ${e(view.name)}"${managePopup}${busy ? ' disabled' : ''}>Delete</button>
+              ${alertControls(view, busy, pendingAlertId)}
+            </li>`).join('')}</ul>
+          </section>` : ''}
+          ${packViews.length ? `<section class="saved-data-library-group" aria-labelledby="saved-data-packs-title">
+            <h3 class="saved-data-pack-heading" id="saved-data-packs-title">From packs</h3>
+            <p class="saved-data-pack-help">A pack sets these names and settings, and resets them when it updates. Hide one to drop it from your list — hiding is yours and survives the update.</p>
+            <ul class="saved-data-pack-views">${packViews.map((view) => `<li ${view.hidden ? 'data-view-hidden=""' : ''}>
+              ${view.hidden
+                ? `<span class="saved-data-pack-name">${e(view.name)}</span>`
+                : `<a href="${e(savedDataViewHref(view.id))}" data-view-action="open" data-view-id="${e(view.id)}">${e(view.name)}</a>`}
+              <span class="saved-data-pack-origin">From ${e(view.pack!.slug)}</span>
+              ${view.hidden ? '<span class="saved-data-pack-origin">Hidden</span>' : ''}
+              <button type="button" data-view-action="hide" data-view-id="${e(view.id)}" aria-label="${view.hidden ? 'Show' : 'Hide'} ${e(view.name)}"
+                ${pendingHiddenId === view.id ? 'aria-disabled="true" aria-busy="true"' : busy ? 'disabled' : ''}>${pendingHiddenId === view.id ? '…' : view.hidden ? 'Show' : 'Hide'}</button>
+              ${view.hidden ? '' : alertControls(view, busy, pendingAlertId)}
+            </li>`).join('')}</ul>
+          </section>` : ''}
+        </div>
       </details>`}
-      ${selectedView === null || (desktopView !== null && !supportsAlerts) ? '' : `<div class="saved-data-opened">${desktopView ? '' : `
-        <p>Opened from <a href="${e(savedDataViewHref(selectedView.id))}" data-view-action="open" data-view-id="${e(selectedView.id)}">${e(selectedView.name)}</a></p>
-        ${modifiedLabel}${updateButton}`}
-        ${alertControls(selectedView, busy || conflictView !== null, pendingAlertId, true)}
-        ${supportsAlerts ? `<p class="saved-data-alert-help">${modified
-          ? 'Your unsaved filter changes are not monitored. Update view to use them for alerts.'
-          : 'Checks run every minute while this server is running. Turning alerts on or resuming starts from the current matches.'}</p>` : ''}</div>`}
-      ${conflictView === null ? '' : `<div class="saved-data-conflict" role="group" aria-label="Review saved view changes">
+      ${openedContext ? `<div class="saved-data-opened">${openedContext}</div>` : ''}
+      ${conflictView === null || desktopConflict ? '' : `<div class="saved-data-conflict" data-view-conflict-inline role="group" aria-label="Review saved view changes" tabindex="-1">
         <p>This view changed in another browser. Review its saved settings before replacing them, or save your settings as a new view.</p>
         <p><strong>Currently saved as “${e(conflictView.name)}”:</strong> ${e(settingsSummary(conflictView.definition))}</p>
         ${savedDataViewSupportsAlerts(conflictView.definition) ? `<p>${e(alertSummary(conflictView))}</p>` : ''}
         ${lastDefinition === null ? '' : `<p><strong>Your settings:</strong> ${e(settingsSummary(lastDefinition))}</p>`}
-        <button type="button" data-view-action="replace" ${canSave ? '' : 'disabled'}>Replace saved settings</button>
+        <button type="button" data-view-action="replace" ${canSave && conflictRefreshAfter === null ? '' : 'disabled'}>Replace saved settings</button>
       </div>`}
-      ${edit === null ? '' : `<form class="saved-data-editor" data-view-editor="${e(edit.view?.id ?? 'new')}">
-        <label>View name<input data-view-name name="view-name" maxlength="${SAVED_DATA_VIEW_NAME_LIMIT}" value="${e(edit.name)}" required ${busy ? 'disabled' : ''} ${edit.kind === 'create' && createAttempt ? 'readonly' : ''}></label>
-        ${edit.kind !== 'create' || !createAttempt || createAttempt.phase === 'retryable'
-          ? `<button type="submit" data-view-action="save" ${busy ? 'disabled' : ''}>${busy ? 'Saving…' : createAttempt && edit.kind === 'create' ? 'Try saving again' : 'Save view'}</button>` : ''}
-        ${edit.kind === 'create' && createAttempt ? `<button type="button" data-view-action="check-create" ${busy ? 'disabled' : ''}>${busy ? 'Checking…' : createAttempt.input.safe ? 'Check saved view' : 'Check saved views'}</button>` : ''}
-        <button type="button" data-view-action="cancel" ${busy ? 'disabled' : ''}>${edit.kind === 'create' && createAttempt ? 'Close' : 'Cancel'}</button>
-        ${edit.kind === 'create' && createAttempt ? `<p data-view-create-settings>Settings in this save: ${e(settingsSummary(createAttempt.input.request.definition))}</p>
-          <p data-view-create-status role="status">${e(createAttempt.message)}</p>
-          ${createAttempt.input.safe ? '' : `<p><a href="${e(serializeShellRoute('views'))}">Open Saved views</a> to inspect your views. This server cannot safely repeat an unconfirmed save.</p>`}` : ''}
-      </form>`}
-      ${deleting === null ? '' : `<div class="saved-data-confirm" role="group" aria-label="Delete saved view">
-        <p>Delete “${e(deleting.name)}”? Its records will stay.</p>
-        <button type="button" data-view-action="confirm-delete" ${busy ? 'disabled' : ''}>${busy ? 'Deleting…' : 'Delete view'}</button>
-        <button type="button" data-view-action="cancel" ${busy ? 'disabled' : ''}>Cancel</button>
-      </div>`}
-      ${actionError === null ? '' : `<p role="alert" tabindex="-1" data-view-error>${e(actionError)}</p>`}
+      ${edit === null ? '' : renderViewEditor(edit, createAttempt, busy, dialogKind === 'create' || dialogKind === 'rename', error, reviewRefresh)}
+      ${deleting === null ? '' : renderViewDelete(deleting, busy, dialogKind === 'delete', error, reviewRefresh)}
+      ${conflictDialog && conflictReview ? renderConflictReview(conflictReview, busy, error) : ''}
+      ${modal ? '' : error}
       ${notice === null ? '' : `<p role="status" tabindex="-1" data-view-notice>${e(notice)}</p>`}`;
-    const editor = tools.querySelector<HTMLFormElement>('[data-view-editor]');
+    const previousDialog = panels.querySelector<HTMLDialogElement>(VIEW_DIALOG);
+    const previousKind = previousDialog?.getAttribute('data-saved-view-dialog') ?? null;
+    const restoreConflictFocus = previousKind === 'conflict' && canFocusCompletion();
+    const previousConflictBody = previousDialog?.querySelector<HTMLElement>(CONFLICT_BODY);
+    const conflictScroll = previousConflictBody?.scrollTop ?? 0;
+    const editor = panels.querySelector<HTMLFormElement>('[data-view-editor]');
     const editorName = editor?.querySelector<HTMLInputElement>('[data-view-name]');
-    if (edit && editor && editorName && editorName.value === edit.name
-      && editor.getAttribute('data-view-editor') === (edit.view?.id ?? 'new')) {
-      // Keep the current field and its ancestry connected: rebuilding even the
-      // same value discards native Undo/Redo and active composition.
-      const next = doc.createElement('div'); next.innerHTML = html;
+    const currentEdit = edit;
+    const keepEditor = currentEdit && editor && editorName && editorName.value === currentEdit.name
+      && previousKind !== 'conflict' && previousKind === dialogKind && editor.getAttribute('data-view-editor') === (currentEdit.view?.id ?? 'new');
+    const keepDialog = (previousKind === 'delete' || previousKind === 'conflict') && previousKind === dialogKind;
+    if (keepEditor || keepDialog) {
+      const next = doc.createElement('div');
+      next.innerHTML = html;
+      const nextDialog = next.querySelector<HTMLDialogElement>(VIEW_DIALOG);
       const nextEditor = next.querySelector('[data-view-editor]');
-      for (const node of Array.from(tools.childNodes)) if (node !== editor) tools.removeChild(node);
-      let following = false;
-      for (const node of Array.from(next.childNodes)) {
-        if (node === nextEditor) { following = true; continue; }
-        tools.insertBefore(node, following ? null : editor);
+      updateAround(panels, next, (previousDialog ?? editor)!, (nextDialog ?? nextEditor)!);
+      if (keepEditor) {
+        // Keep the input connected for selection, composition and native Undo.
+        editorName.disabled = busy && !modal;
+        editorName.readOnly = (modal && busy) || (currentEdit.kind === 'create' && createAttempt !== null);
+        if (modal) editor.setAttribute('aria-busy', String(busy));
+        // Keep an unchanged button connected through pointer-down and pointer-up.
+        const label = editorName.closest('label')!;
+        const nextLabel = nextEditor!.querySelector('label')!;
+        if (siblingMarkup(editor, label) !== siblingMarkup(nextEditor!, nextLabel)) {
+          updateAround(editor, nextEditor!, label, nextLabel);
+        }
+      } else if (previousDialog && nextDialog && previousDialog.innerHTML !== nextDialog.innerHTML) {
+        previousDialog.innerHTML = nextDialog.innerHTML;
       }
-      editorName.disabled = busy;
-      editorName.readOnly = edit.kind === 'create' && createAttempt !== null;
-      // Keep the name input connected, but update the recovery controls and
-      // messages when a save changes phase.
-      const label = editorName.closest('label');
-      const nextLabel = nextEditor?.querySelector('[data-view-name]')?.closest('label');
-      const controls = Array.from(editor.childNodes).filter(node => node !== label);
-      const nextControls = Array.from(nextEditor?.childNodes ?? []).filter(node => node !== nextLabel);
-      const markup = (nodes: ChildNode[]): string => nodes.map(node => node.nodeType === 1
-        ? (node as Element).outerHTML : node.textContent ?? '').join('');
-      // A Data read can complete between pointer-down and pointer-up. Keep
-      // unchanged buttons connected so that gesture still delivers its click.
-      if (markup(controls) !== markup(nextControls)) {
-        for (const node of controls) editor.removeChild(node);
-        for (const node of nextControls) editor.appendChild(node);
-      }
-    } else tools.innerHTML = html;
+    } else {
+      if (previousDialog?.open) previousDialog.close();
+      panels.innerHTML = html;
+    }
+    const dialog = panels.querySelector<HTMLDialogElement>(VIEW_DIALOG);
+    if (dialog && !dialog.open) dialog.showModal();
+    const revealInline = (previousKind === 'rename' || previousKind === 'delete') && dialog === null
+      && (edit !== null || deleting !== null);
+    const focusOptions = revealInline ? undefined : { preventScroll: true };
     const switcherPanel = tools.querySelector<HTMLElement>('[data-view-switcher-panel]');
     if (switcherPanel && switcherScroll > 0) switcherPanel.scrollTop = switcherScroll;
-    if (returnTo) restoreViewFocus(returnTo, true);
+    const alertPanel = tools.querySelector<HTMLElement>(ALERT_DETAILS_PANEL);
+    if (alertPanel && alertPanelScroll > 0) alertPanel.scrollTop = alertPanelScroll;
+    const conflictBody = dialog?.querySelector<HTMLElement>(CONFLICT_BODY);
+    if (conflictBody && conflictScroll > 0) conflictBody.scrollTop = conflictScroll;
+    if (returnTo) restoreViewFocus(returnTo, previousKind !== 'create');
+    else if ((restoreConflictFocus && !conflictDialog) || (desktopConflict && inlineConflictFocused)) {
+      const target = tools.querySelector<HTMLElement>('[data-view-action="review-conflict"]')
+        ?? tools.querySelector<HTMLElement>('[data-view-conflict-inline]')
+        ?? tools.querySelector<HTMLElement>('[data-view-action="refresh"]');
+      target?.focus({ preventScroll: desktopView !== null });
+    } else if (conflictBody && active === previousConflictBody && active !== conflictBody) conflictBody.focus({ preventScroll: true });
+    else if (previousDialog && edit === null && deleting === null && formOrigin) restoreViewFocus(formOrigin, previousKind !== 'create');
+    else if (alertDetailsFocused) {
+      const wasPanelFocused = previousAlertDetails?.open && active === previousAlertPanel;
+      const target = (wasPanelFocused ? alertPanel : tools.querySelector<HTMLElement>(`${ALERT_DETAILS} > summary`))
+        ?? tools.querySelector<HTMLElement>('[data-opened-view-alert] button:enabled')
+        ?? tools.querySelector<HTMLElement>('[data-view-action="refresh"]');
+      target?.focus(alertPanel ? { preventScroll: true } : undefined);
+    }
     else if (listFocused || (desktopView === null && previousSwitcher?.contains(active))) {
       tools.querySelector<HTMLElement>('details > summary')?.focus({ preventScroll: true });
     } else if (nameFocused) {
       const input = tools.querySelector<HTMLInputElement>('[data-view-name]');
       if (input !== active) {
-        input?.focus({ preventScroll: true });
-        if (selection !== null) input?.setSelectionRange(selection[0] ?? 0, selection[1] ?? 0);
+        input?.focus(focusOptions);
+        if (selection !== null) input?.setSelectionRange(selection[0] ?? 0, selection[1] ?? 0, selection[2] ?? undefined);
       }
       if (!input && formOrigin) restoreViewFocus(formOrigin, false);
     } else if (action !== null && action !== undefined) {
       const target = viewControls().find(element => element.getAttribute('data-view-action') === action
         && element.getAttribute('data-view-id') === id);
-      if (target) target.focus({ preventScroll: true });
+      if (target) target.focus(focusOptions);
       else if (formFocused && formOrigin) restoreViewFocus(formOrigin, false);
       else if (id != null) restoreViewFocus({ action, id, order: priorOrder }, false);
       else if (action === 'manage') tools.querySelector<HTMLElement>('details > summary')?.focus({ preventScroll: true });
     }
+    if (previousDialog && previousKind !== 'conflict' && !dialog && (edit !== null || deleting !== null) && active?.closest('.saved-data-dialog-details')) {
+      tools.querySelector<HTMLElement>(edit ? '[data-view-name]' : '[data-view-error]')?.focus(focusOptions);
+    }
+    if (dialog && !dialog.contains(doc.activeElement)) {
+      const target = dialog.querySelector<HTMLElement>('[data-view-error], [data-view-name], [data-view-action="cancel"]:enabled, [data-view-action="cancel-conflict"]:enabled')
+        ?? dialog.querySelector<HTMLElement>('h2');
+      target?.focus({ preventScroll: true });
+    }
     if (searchBackFocused) tools.querySelector<HTMLElement>('[data-search-saved-view-return]')?.focus({ preventScroll: true });
-    if (edit === null && deleting === null) formOrigin = null;
+    if (edit === null && deleting === null) { formOrigin = null; managementRefreshAfter = null; }
   };
 
   const refreshViews = async (): Promise<void> => {
@@ -436,13 +731,15 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       createMode = result.create_once === true && opts.savedViews.createOnce && opts.savedViews.getCreation ? 'safe' : 'legacy';
       views = result.views;
       retired = result.retired ?? [];
+      if (managementRefreshAfter !== null && seq > managementRefreshAfter) managementRefreshAfter = null;
+      if (conflictRefreshAfter !== null && seq > conflictRefreshAfter) conflictRefreshAfter = null;
       if (selectedView !== null) {
         const latest = views.find((view) => view.id === selectedView?.id);
         if (latest === undefined) {
           notice = `“${selectedView.name}” was deleted in another browser. You can save your current settings as a new view.`;
           selectedView = null; conflictView = null;
           child?.detachSavedView();
-        } else if (latest.revision > selectedView.revision) conflictView = latest;
+        } else if (latest.revision > selectedView.revision && latest.revision >= (conflictView?.revision ?? 0)) conflictView = latest;
         else if (latest.revision === selectedView.revision) selectedView = latest;
       }
       if (edit?.view != null) {
@@ -453,7 +750,13 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
           actionError = `The current name is “${latest.name}”. Review your name and save again.`;
         }
       }
-      if (deleting !== null) deleting = views.find((view) => view.id === deleting?.id) ?? null;
+      if (deleting !== null) {
+        const latest = views.find(view => view.id === deleting?.id);
+        if (canManageInDialog() && latest && latest.revision !== deleting.revision) {
+          actionError = `This view changed in another browser. Review “${latest.name}” before deleting it.`;
+        }
+        deleting = latest ?? null;
+      }
     } catch (error) {
       if (disposed || seq !== listSeq) return;
       listError = humanizeRpcError(error);
@@ -474,8 +777,8 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     child = null;
     content.innerHTML = '';
     selectedView = view ?? null;
-    conflictView = null; lastDefinition = null;
-    const options: BootstrapDataRouteOptions = { ...opts, root: content, hideHeading: true,
+    conflictView = null; conflictReview = null; conflictRefreshAfter = null; lastDefinition = null;
+    const options: BootstrapDataRouteOptions = { ...opts, root: content, hideHeading: true, desktopToolbar: dataHeader,
       onHashSync: hash => {
         if (viewSearchReturn && hash !== viewSearchReturn.destinationHash) { viewSearchReturn = undefined; render(); }
         opts.onHashSync?.(hash);
@@ -555,7 +858,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     if (busy || edit?.kind !== 'create') return;
     if (createAttempt?.phase === 'uncertain' && !checking) return;
     const name = edit.name;
-    const definition = createAttempt?.input.request.definition ?? child?.currentView();
+    const definition = createAttempt?.input.request.definition ?? edit.reviewed ?? child?.currentView();
     if (!definition) { actionError = 'Go back to a list or a search before you save a view.'; render(); return; }
     if (!name.trim()) { actionError = 'Give this view a name.'; render(); return; }
     const captured = structuredClone(definition);
@@ -607,16 +910,30 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     finally { if (!disposed) { busy = false; render(); } }
   };
 
+  const showManagementError = (error: unknown): void => {
+    actionError = humanizeRpcError(error);
+    const { code } = classifyRpcError(error);
+    if (code === 'conflict' || code === 'not_found') managementRefreshAfter = listSeq;
+  };
+  const finishManagement = (completed: boolean, startedInDialog: boolean): void => {
+    const returnFocus = canFocusCompletion();
+    const focusRow = startedInDialog || panels.querySelector(VIEW_DIALOG) !== null;
+    busy = false;
+    render(completed && focusRow && returnFocus ? formOrigin ?? undefined : undefined);
+    if (completed && !focusRow && returnFocus) focus('[data-view-notice]');
+  };
   const save = async (): Promise<void> => {
     if (busy || edit === null) return;
     if (edit.kind === 'create') { await saveNewView(); return; }
+    const startedInDialog = canManageInDialog();
+    if (startedInDialog && managementRefreshAfter !== null) return;
     const editing = edit;
     if (!editing.name.trim()) { actionError = 'Give this view a name.'; render(); return; }
     busy = true;
     actionError = null;
     render();
     try {
-      const result = await opts.savedViews.rename({ id: editing.view!.id, expected_revision: editing.view!.revision, name: editing.name });
+      const result = await opts.savedViews.rename({ id: editing.view.id, expected_revision: editing.view.revision, name: editing.name });
       if (disposed) return;
       views = [...views.filter((view) => view.id !== result.view.id), result.view]
         .sort((a, b) => a.name.localeCompare(b.name));
@@ -624,25 +941,25 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       listing = false;
       edit = null;
       if (selectedView?.id === result.view.id) {
-        if (editing.view?.revision === selectedView.revision) {
+        if (editing.view.revision === selectedView.revision) {
           selectedView = result.view; conflictView = null;
           child?.bindSavedView(result.view);
         } else conflictView = result.view;
       }
       notice = `Saved “${result.view.name}”. Open it from Saved views.`;
     } catch (error) {
-      if (!disposed) actionError = humanizeRpcError(error);
+      if (!disposed) showManagementError(error);
     } finally {
-      if (!disposed) {
-        const returnFocus = canFocusCompletion();
-        busy = false; render();
-        if (edit === null && returnFocus) focus('[data-view-notice]');
-      }
+      if (!disposed) finishManagement(edit === null, startedInDialog);
     }
   };
-  const update = async (replace: boolean): Promise<void> => {
-    const base = replace ? conflictView : selectedView;
-    const definition = child?.currentView();
+  const update = async (replace: boolean, fromReview = false): Promise<void> => {
+    const draft = child?.currentView();
+    const review = fromReview ? conflictReview : null;
+    if (replace && (conflictRefreshAfter !== null || (canReviewConflictOnDesktop() && !fromReview))) return;
+    if (fromReview && !matchesConflictReview(review, conflictView, draft)) { render(); return; }
+    const base = review?.saved ?? (replace ? conflictView : selectedView);
+    const definition = review?.changes ?? draft;
     if (busy || base === null || definition == null
       || (!replace && (conflictView !== null || sameSavedDataViewDefinition(definition, base.definition)))) return;
     if (child?.hasInFlightWork()) {
@@ -653,27 +970,43 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     try {
       // Freeze both the reviewed revision and settings before awaiting the write.
       const { view } = await opts.savedViews.update({ id: base.id, expected_revision: base.revision, definition });
-      if (disposed) return;
-      views = [...views.filter((entry) => entry.id !== view.id), view].sort((a, b) => a.name.localeCompare(b.name));
+      if (disposed || selectedView?.id !== view.id) return;
+      const latest = conflictView && conflictView.revision > view.revision ? conflictView : null;
+      views = [...views.filter((entry) => entry.id !== view.id), latest ?? view].sort((a, b) => a.name.localeCompare(b.name));
       listSeq += 1; listing = false;
-      selectedView = view; conflictView = null;
+      selectedView = view; conflictView = latest; conflictReview = null;
       child?.bindSavedView(view);
       notice = `Updated “${view.name}”. Its bookmark stays the same.`;
     } catch (error) {
       if (disposed) return;
       actionError = humanizeRpcError(error);
       const code = classifyRpcError(error).code;
-      if (code === 'conflict' || code === 'not_found') await refreshViews();
+      if (code === 'conflict' || code === 'not_found') {
+        if (fromReview) {
+          conflictReview = null;
+          conflictRefreshAfter = listSeq;
+        }
+        await refreshViews();
+        if (!disposed && listError === null && canReviewConflictOnDesktop()) actionError = null;
+      }
     } finally {
       if (!disposed) {
         const returnFocus = canFocusCompletion();
+        const active = doc.activeElement;
+        const focusReview = !fromReview && (active == null || active === doc.body || active === opts.root
+          || active.getAttribute('data-view-action') === 'update');
         busy = false; render();
         if (notice !== null && returnFocus) focus('[data-view-notice]');
+        else if (focusReview && canReviewConflictOnDesktop()) {
+          tools.querySelector<HTMLElement>('[data-view-action="review-conflict"]')?.focus({ preventScroll: true });
+        }
       }
     }
   };
   const remove = async (): Promise<void> => {
     if (busy || deleting === null) return;
+    const startedInDialog = canManageInDialog();
+    if (startedInDialog && managementRefreshAfter !== null) return;
     const view = deleting;
     busy = true;
     actionError = null;
@@ -681,7 +1014,11 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     try {
       const result = await opts.savedViews.delete({ id: view.id, expected_revision: view.revision });
       if (disposed) return;
-      if (!result.deleted) throw new Error('The view was not deleted. Load your saved views again and try once more.');
+      if (!result.deleted) {
+        managementRefreshAfter = listSeq;
+        actionError = 'The view was not deleted. Load your saved views again and try once more.';
+        return;
+      }
       views = views.filter((entry) => entry.id !== view.id);
       listSeq += 1;
       listing = false;
@@ -692,13 +1029,9 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
         child?.detachSavedView();
       }
     } catch (error) {
-      if (!disposed) actionError = humanizeRpcError(error);
+      if (!disposed) showManagementError(error);
     } finally {
-      if (!disposed) {
-        const returnFocus = canFocusCompletion();
-        busy = false; render();
-        if (deleting === null && returnFocus) focus('[data-view-notice]');
-      }
+      if (!disposed) finishManagement(deleting === null, startedInDialog);
     }
   };
   /** D-289 — the owner's dismissal of a pack view.
@@ -710,20 +1043,27 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
    *  install path steps around it. */
   const toggleHidden = async (view: SavedDataView): Promise<void> => {
     if (busy || view.pack === undefined) return;
-    busy = true; pendingAlertId = view.id; actionError = null; notice = null; render();
+    busy = true; pendingHiddenId = view.id; actionError = null; notice = null; render();
     const hidden = view.hidden !== true;
     try {
       const { view: saved } = await opts.savedViews.update({
         id: view.id, expected_revision: view.revision, hidden,
       });
-      views = views.map((entry) => (entry.id === saved.id ? saved : entry));
+      if (disposed) return;
+      views = views.map(entry => entry.id === saved.id && entry.revision <= saved.revision ? saved : entry);
+      listSeq += 1; listing = false;
       notice = hidden
         ? `Hid “${saved.name}”. It stays hidden when ${view.pack.slug} updates.`
         : `Showing “${saved.name}” again.`;
     } catch (error) {
-      actionError = humanizeRpcError(error);
+      if (!disposed) actionError = humanizeRpcError(error);
     } finally {
-      busy = false; pendingAlertId = null; render();
+      if (!disposed) {
+        const active = doc.activeElement;
+        const returnTo = active?.getAttribute('data-view-action') === 'hide' && active.getAttribute('data-view-id') === view.id
+          ? { action: 'hide', id: view.id, order: viewOrder() } : undefined;
+        busy = false; pendingHiddenId = null; render(returnTo);
+      }
     }
   };
 
@@ -760,7 +1100,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     }
   };
 
-  const toggleAlert = async (view: SavedDataView): Promise<void> => {
+  const toggleAlert = async (view: SavedDataView, fromToolbar: boolean): Promise<void> => {
     if (busy || !savedDataViewSupportsAlerts(view.definition)) return;
     busy = true; pendingAlertId = view.id; actionError = null; notice = null; render();
     const enabled = !view.alert?.enabled;
@@ -790,19 +1130,43 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     } finally {
       if (!disposed) {
         const returnFocus = canFocusCompletion();
+        const active = doc.activeElement;
+        const keepFocus = fromToolbar && active?.closest('.saved-data-reader-header, [data-opened-view-alert]') != null
+          && (actionError === null || active.getAttribute('data-view-action') !== 'alert');
         busy = false; pendingAlertId = null; render();
-        if (notice !== null && returnFocus) focus('[data-view-notice]');
-        else if (actionError !== null && returnFocus) focus('[data-view-error]');
+        if (returnFocus && !keepFocus) {
+          if (notice !== null) focus('[data-view-notice]');
+          else if (actionError !== null) focus('[data-view-error]');
+        }
       }
     }
   };
-  const closeSwitcher = (switcher: HTMLDetailsElement, restoreFocus: boolean): void => {
-    switcher.open = false;
-    if (restoreFocus) switcher.querySelector('summary')?.focus({ preventScroll: true });
+  const closeDisclosure = (details: HTMLDetailsElement, restoreFocus: boolean): void => {
+    details.open = false;
+    if (restoreFocus) details.querySelector('summary')?.focus({ preventScroll: true });
   };
-  const dismissSwitcherOutside = (event: Event): void => {
-    const switcher = tools.querySelector<HTMLDetailsElement>(VIEW_SWITCHER);
-    if (switcher?.open && !switcher.contains(event.target as Node)) closeSwitcher(switcher, false);
+  const dismissReaderDisclosuresOutside = (event: Event): void => {
+    for (const details of Array.from(tools.querySelectorAll<HTMLDetailsElement>(READER_DISCLOSURES))) {
+      if (details.open && !details.contains(event.target as Node)) closeDisclosure(details, false);
+    }
+  };
+  const dismissEditor = (): void => {
+    const origin = formOrigin;
+    edit = null; deleting = null; actionError = null;
+    if (createAttempt) notice = 'An earlier save still needs confirmation. Choose Check saved view to continue.';
+    render(origin ?? undefined);
+  };
+  const dismissConflictReview = (): void => {
+    conflictReview = null; actionError = null;
+    render();
+  };
+  const cancelDialog = (event: Event): void => {
+    const kind = (event.target as Element | null)?.getAttribute('data-saved-view-dialog');
+    if (kind == null) return;
+    event.preventDefault();
+    if (busy) return;
+    if (kind === 'conflict') dismissConflictReview();
+    else dismissEditor();
   };
   const click = (event: Event): void => {
     const target = event.target as HTMLElement | null;
@@ -818,7 +1182,7 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       if (switcher) {
         const { altKey, ctrlKey, metaKey, shiftKey } = event as MouseEvent;
         if (altKey || ctrlKey || metaKey || shiftKey) return;
-        closeSwitcher(switcher, switcher.contains(doc.activeElement));
+        closeDisclosure(switcher, switcher.contains(doc.activeElement));
       }
       if (child !== null && (child.hasInFlightWork() || child.currentView() === null)) {
         event.preventDefault(); actionError = 'Finish or close what you are doing before you open a saved view.'; render();
@@ -832,8 +1196,22 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     notice = null;
     if (action === 'check-create') { pending = saveNewView(true); return; }
     if (action === 'refresh') { pending = refreshViews(); return; }
-    if (action === 'update' || action === 'replace') { pending = update(action === 'replace'); return; }
-    if (action === 'cancel') { const origin = formOrigin; edit = null; deleting = null; if (createAttempt) notice = 'An earlier save still needs confirmation. Choose Check saved view to continue.'; render(origin ?? undefined); return; }
+    if (action === 'review-conflict') {
+      const draft = child?.currentView();
+      if (conflictView && draft && canReviewConflictOnDesktop() && conflictRefreshAfter === null) {
+        conflictReview = { saved: structuredClone(conflictView), changes: structuredClone(draft) };
+        render();
+      }
+      return;
+    }
+    if (action === 'update' || action === 'replace') {
+      const fromReview = control.closest(CONFLICT_DIALOG) !== null;
+      if (fromReview) control.focus({ preventScroll: true });
+      pending = update(action === 'replace', fromReview);
+      return;
+    }
+    if (action === 'cancel-conflict') { dismissConflictReview(); return; }
+    if (action === 'cancel') { dismissEditor(); return; }
     if (action === 'confirm-delete') { pending = remove(); return; }
     if (action === 'retired-apply' || action === 'retired-keep' || action === 'retired-dismiss') {
       const replaced = retired.find((entry) => entry.id === control.getAttribute('data-view-id'));
@@ -842,59 +1220,76 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
     }
     const view = views.find((entry) => entry.id === control.getAttribute('data-view-id'));
     if (action === 'hide') {
-      if (view) pending = toggleHidden(view);
+      if (view) {
+        control.focus({ preventScroll: true });
+        pending = toggleHidden(view);
+      }
       return;
     }
     if (action === 'alert') {
-      const targetView = control.closest('.saved-data-opened') !== null ? selectedView : view;
-      if (targetView) pending = toggleAlert(targetView);
+      const openedAlert = control.closest('[data-opened-view-alert]');
+      const targetView = openedAlert ? selectedView : view;
+      if (targetView && (!openedAlert || conflictView === null)) {
+        const fromToolbar = openedAlert?.getAttribute('data-opened-view-alert') === 'toolbar';
+        if (fromToolbar) control.focus({ preventScroll: true });
+        pending = toggleAlert(targetView, fromToolbar);
+      }
       return;
     }
     if (action === 'new') {
-      if (createAttempt) { edit = { kind: 'create', view: null, name: createAttempt.input.request.name }; deleting = null; render(); return; }
-      if (child?.currentView() == null || child.hasInFlightWork()) {
+      if (!createAttempt && (child?.currentView() == null || child.hasInFlightWork())) {
         actionError = 'Go back to a list or a search before you save a view.'; render(); return;
       }
       formOrigin = { action: 'new', id: null, order: viewOrder() };
-      edit = { kind: 'create', view: null, name: '' }; deleting = null;
+      edit = { kind: 'create', view: null, name: createAttempt?.input.request.name ?? '', title: createTitle() }; deleting = null;
     } else if (view !== undefined && action === 'rename') {
       formOrigin = { action, id: view.id, order: viewOrder() };
+      managementRefreshAfter = null;
       edit = { kind: 'rename', view, name: view.name }; deleting = null;
     } else if (view !== undefined && action === 'delete') {
       formOrigin = { action, id: view.id, order: viewOrder() };
+      managementRefreshAfter = null;
       deleting = view; edit = null;
     }
     render();
-    focus(edit === null ? '[data-view-action="confirm-delete"]' : '[data-view-name]');
+    if (edit !== null) focus('[data-view-name]');
+    else if (!canManageInDialog()) focus('[data-view-action="confirm-delete"]');
   };
   const input = (event: Event): void => {
     const target = event.target as HTMLInputElement | null;
-    if (edit !== null && !(edit.kind === 'create' && createAttempt) && target?.hasAttribute('data-view-name')) edit.name = target.value;
+    if (!busy && edit !== null && !(edit.kind === 'create' && createAttempt) && target?.hasAttribute('data-view-name')) edit.name = target.value;
   };
   const submit = (event: Event): void => { event.preventDefault(); pending = save(); };
   const keydown = (event: KeyboardEvent): void => {
     if (event.key !== 'Escape') return;
-    const switcher = tools.querySelector<HTMLDetailsElement>(VIEW_SWITCHER);
-    if (switcher?.open) {
-      event.preventDefault(); event.stopPropagation(); closeSwitcher(switcher, true); return;
+    if ((event.target as HTMLElement | null)?.closest(VIEW_DIALOG)) {
+      event.stopPropagation();
+      return;
+    }
+    const disclosure = Array.from(tools.querySelectorAll<HTMLDetailsElement>(READER_DISCLOSURES)).find(details => details.open);
+    if (disclosure) {
+      event.preventDefault(); event.stopPropagation(); closeDisclosure(disclosure, true); return;
     }
     if (busy || (edit === null && deleting === null)) return;
-    event.preventDefault(); const origin = formOrigin; edit = null; deleting = null; actionError = null;
-    render(origin ?? undefined);
+    event.preventDefault();
+    dismissEditor();
   };
   const retry = (event: Event): void => {
     if ((event.target as HTMLElement | null)?.hasAttribute('data-view-load-retry')) pending = loadView();
   };
   const onSwitcherBreakpointChange = (): void => render();
   switcherBreakpoint?.addEventListener?.('change', onSwitcherBreakpointChange);
+  const onDialogBreakpointChange = (): void => render();
+  dialogBreakpoint?.addEventListener?.('change', onDialogBreakpointChange);
   if (switcherBreakpoint) {
-    doc.addEventListener('pointerdown', dismissSwitcherOutside);
-    doc.addEventListener('focusin', dismissSwitcherOutside);
+    doc.addEventListener('pointerdown', dismissReaderDisclosuresOutside);
+    doc.addEventListener('focusin', dismissReaderDisclosuresOutside);
   }
   tools.addEventListener('click', click);
   tools.addEventListener('input', input);
   tools.addEventListener('submit', submit);
   tools.addEventListener('keydown', keydown);
+  tools.addEventListener('cancel', cancelDialog, true);
   content.addEventListener('click', retry);
   pending = Promise.all([loadView(), refreshViews()]).then(() => {});
   return {
@@ -923,13 +1318,16 @@ export const bootstrapSavedDataRoute = (opts: SavedDataRouteOptions) => {
       disposed = true; listSeq += 1; loadSeq += 1;
       child?.dispose();
       switcherBreakpoint?.removeEventListener?.('change', onSwitcherBreakpointChange);
+      dialogBreakpoint?.removeEventListener?.('change', onDialogBreakpointChange);
+      panels.querySelector<HTMLDialogElement>(VIEW_DIALOG)?.close();
       if (switcherBreakpoint) {
-        doc.removeEventListener('pointerdown', dismissSwitcherOutside);
-        doc.removeEventListener('focusin', dismissSwitcherOutside);
+        doc.removeEventListener('pointerdown', dismissReaderDisclosuresOutside);
+        doc.removeEventListener('focusin', dismissReaderDisclosuresOutside);
       }
       tools.removeEventListener('click', click); tools.removeEventListener('input', input);
       tools.removeEventListener('submit', submit); content.removeEventListener('click', retry);
       tools.removeEventListener('keydown', keydown);
+      tools.removeEventListener('cancel', cancelDialog, true);
       frame.remove();
     },
   };

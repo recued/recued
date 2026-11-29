@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installNoteRelatedFixture } from './helpers/note-related-records-fixture.js';
 
@@ -7,6 +7,9 @@ const reader = (page: Page) => page.locator('.work-entity-note-reader');
 const related = (page: Page) => reader(page).locator('[data-note-section="related"]');
 const contactLink = (page: Page) => related(page).getByRole('button', { name: 'Open contact Riley <img src=x>', exact: true });
 const projectLink = (page: Page) => related(page).getByRole('button', { name: 'Open project Launch <img src=x> project', exact: true });
+/** A desktop project shows its tasks or its notes, switched in place (`f69c4a038b`). */
+const projectNotes = (project: Locator) =>
+  project.getByRole('group', { name: 'Project work', exact: true }).getByRole('button', { name: 'Notes', exact: true });
 const boot = async (page: Page, missing = false, hash = '#data/note/note-one', mail = false) => {
   const fixture = await installNoteRelatedFixture(page, missing);
   if (missing) { fixture.fail('contact.get', 'failed@example.test'); fixture.fail('work_entity.get', 'failed-project'); }
@@ -208,7 +211,7 @@ test('returns through the original project after visiting a different project fr
   const fixture = await boot(page, false, '#data/project/project-two');
   try {
     const originalProject = page.locator('[data-project-overview="project-two"]');
-    await originalProject.locator('[data-project-item-id="note-one"]').click(); await expand(page); await projectLink(page).click();
+    await projectNotes(originalProject).click(); await originalProject.locator('[data-project-item-id="note-one"]').click(); await expand(page); await projectLink(page).click();
     await page.locator('[data-project-overview="project-one"]').getByRole('button', { name: 'Back to note', exact: true }).click();
     await expect(projectLink(page)).toBeFocused(); await reader(page).getByRole('button', { name: 'Back to project', exact: true }).click();
     await expect(originalProject).toBeVisible(); await expect(originalProject.locator('[data-project-item-id="note-one"]')).toBeFocused();
@@ -246,7 +249,8 @@ test('keeps separate note returns when a related project leads to another note v
   const fixture = await boot(page);
   try {
     await expand(page); await projectLink(page).click();
-    const project = page.locator('[data-project-overview="project-one"]'); await project.locator('[data-project-item-id="note-one"]').click();
+    const project = page.locator('[data-project-overview="project-one"]');
+    await projectNotes(project).click(); await project.locator('[data-project-item-id="note-one"]').click();
     // This fresh visit to the same note resumes its expanded Related records section.
     await expect(related(page)).toHaveAttribute('open', '');
     await expect(contactLink(page)).toBeVisible();

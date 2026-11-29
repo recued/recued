@@ -20,6 +20,7 @@ import {
   type StartListenerExposureRuntimeOptions,
 } from './start-listener-exposure-runtime.js';
 import type { PassportExportRpcDeps } from '../passport/export-handler.js';
+import { openLocalMcpDoor } from '../local-mcp-door.js';
 
 type PreListenerStorageContext =
   ComposeIngressRpcContextOptions['storage']
@@ -202,6 +203,31 @@ export const startPreListenerRuntime = async (
   if (rpcContext.upstreamMergeRegistry) {
     upstreamMergeRegistry = rpcContext.upstreamMergeRegistry;
     options.publishUpstreamMergeRegistry(rpcContext.upstreamMergeRegistry);
+  }
+
+  // ⛔ D-411 — `recued --mcp`'s way to THIS server: the same MCP door as `/mcp`,
+  // on a socket only this account can open (`local-mcp-door.ts`). Opened before
+  // the listeners, so an app that starts while the server boots waits for it
+  // (the door answers 503 until the server runs) rather than starting its own
+  // copy. It closes at shutdown with the other emitters, after the HTTP server
+  // and before the database; a failed boot leaves a stale socket the next boot
+  // removes.
+  if (ingressRpcContext.mcpHttpDeps) {
+    const lifecycle = options.lifecycle;
+    const localMcpDoor = await openLocalMcpDoor({
+      dbPath: options.dbPath,
+      // The local set (D-411 slice 2) also serves keys saved for apps.
+      mcpHttpDeps: ingressRpcContext.localMcpDeps ?? ingressRpcContext.mcpHttpDeps,
+      ...(lifecycle ? { lifecycleState: () => lifecycle.machine.state } : {}),
+      ...(options.storage.db ? { db: options.storage.db } : {}),
+    });
+    if (localMcpDoor) {
+      options.backgroundServices.register({
+        name: 'local-mcp-door',
+        kind: 'emitter',
+        stop: () => localMcpDoor.close(),
+      });
+    }
   }
 
   return startListenerExposureRuntime({

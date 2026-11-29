@@ -63,38 +63,6 @@ describe('AuditLogStore — onBytesChanged hook', () => {
     expect(typeof bytesBefore).toBe('number');
   });
 
-  it('clearOlderThan reports freed bytes (reserve rows skipped)', async () => {
-    await store.append(mkEntry({ run_id: 'old', started_at: 100 }));
-    await store.append(mkEntry({ run_id: 'reserve', started_at: 100, reserve: true }));
-    await store.append(mkEntry({ run_id: 'new', started_at: 1_000 }));
-    deltas.length = 0;
-    await store.clearOlderThan(500);
-    // freed = bytes of 'old' row (reserve + new retained)
-    expect(deltas.length).toBe(1);
-    expect(deltas[0]).toBeLessThan(0);
-  });
-
-  it('clearOldestEntries reports sum of freed bytes', async () => {
-    for (let i = 0; i < 3; i++) {
-      await store.append(mkEntry({ run_id: `r${i}`, started_at: i * 100 }));
-    }
-    deltas.length = 0;
-    const n = await store.clearOldestEntries(2);
-    expect(n).toBe(2);
-    expect(deltas[0]).toBeLessThan(0);
-  });
-
-  it('clearOldestActivities reports freed bytes (reserve skipped)', async () => {
-    await store.logActivity({ activity_id: 'u1', timestamp: 1, action: 'install', target: 't' });
-    await store.logActivity({ activity_id: 'r1', timestamp: 2, action: 'crash_halt_toggle', target: 't' });
-    await store.logActivity({ activity_id: 'u2', timestamp: 3, action: 'install', target: 't' });
-    deltas.length = 0;
-    await store.clearOldestActivities(10);
-    // Sum of freed bytes should be negative (2 non-reserve rows freed)
-    const total = deltas.reduce((s, d) => s + d, 0);
-    expect(total).toBeLessThan(0);
-  });
-
   it('clearAll reports freed bytes across both tables', async () => {
     await store.append(mkEntry({ run_id: 'r' }));
     await store.logActivity({ activity_id: 'a', timestamp: 1, action: 'install', target: 't' });

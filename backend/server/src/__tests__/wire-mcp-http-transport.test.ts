@@ -493,3 +493,214 @@ describe('composeMcpHttpTransport vault-lock gate (tools/call refused while lock
     expect(dispatchSpies).toHaveLength(1);
   });
 });
+
+/** ⛔ D-411 slice 2 — the local door serves a key the owner SAVED for an app, of
+ *  which only the id is stored, so the local deps resolve a principal by id. The
+ *  network door's deps must never read that form. */
+describe('composeMcpHttpTransport local door deps (D-411 slice 2)', () => {
+  const storeWith = (record: McpInboundTokenRecord) => ({
+    verifyBearer: vi.fn(() => record),
+    getTokenById: vi.fn((token_id: string) => (token_id === record.token_id ? record : null)),
+  });
+
+  it('resolves a saved key by its principal on the local door, and never on the network door', async () => {
+    const record = makeInboundTokenRecord({ token_id: 'saved-1', concurrency_tier: 10 });
+    const bundle = composeDefined({ inboundTokenStore: storeWith(record) });
+    const principal = bundle.localMcpDeps.principalForSavedKey('saved-1');
+
+    expect(bundle.localMcpDeps.isSavedKeyPrincipal(principal)).toBe(true);
+    expect(await bundle.localMcpDeps.verifier(principal)).toBe(true);
+    expect(bundle.localMcpDeps.resolveConcurrencyLimit(principal)).toBe(10);
+    expect(await bundle.mcpHttpDeps.verifier(principal)).toBe(false);
+    expect(bundle.mcpHttpDeps.resolveConcurrencyLimit(principal)).toBeUndefined();
+  });
+
+  it('refuses another nonce, an unknown id, a revoked key, and another transport\'s principal', async () => {
+    const record = makeInboundTokenRecord({ token_id: 'saved-1' });
+    const bundle = composeDefined({ inboundTokenStore: storeWith(record) });
+    const principal = bundle.localMcpDeps.principalForSavedKey('saved-1');
+    const [prefix, nonce] = principal.split(':');
+    const forged = `${prefix}:${'x'.repeat(nonce!.length)}:saved-1`;
+
+    expect(await bundle.localMcpDeps.verifier(forged)).toBe(false);
+    expect(await bundle.localMcpDeps.verifier(bundle.localMcpDeps.principalForSavedKey('other'))).toBe(false);
+    const revoked = composeDefined({ inboundTokenStore: storeWith(makeInboundTokenRecord({ token_id: 'saved-1', revoked_at: 5 })) });
+    expect(await revoked.localMcpDeps.verifier(revoked.localMcpDeps.principalForSavedKey('saved-1'))).toBe(false);
+    // Each transport draws its own nonce at boot.
+    const other = composeDefined({ inboundTokenStore: storeWith(record) });
+    expect(await other.localMcpDeps.verifier(principal)).toBe(false);
+  });
+
+  it('dispatches a saved key as the inbound key it names, under its contract', async () => {
+    const record = makeInboundTokenRecord({ token_id: 'saved-1', contract_id: 'ct_saved' });
+    const bundle = composeDefined({
+      executeDeps: makeExecuteDeps({ contractOverlay: { isContractLive: vi.fn(() => true) } as any }),
+      inboundTokenStore: storeWith(record),
+    });
+
+    await bundle.localMcpDeps.dispatch(
+      { jsonrpc: '2.0', id: 'saved', method: 'tools/list' },
+      bundle.localMcpDeps.principalForSavedKey('saved-1'),
+    );
+
+    const captured = lastCapturedDeps();
+    expect(captured.mcpTokenId).toBe('saved-1');
+    expect(captured.boundContractId).toBe('ct_saved');
+    expect(captured.boundContractActive).toBe(true);
+    expect(typeof captured.inboundTokenAuthorize).toBe('function');
+    expect(captured).not.toHaveProperty('ownerAdmitAll');
+  });
+
+  it('serves bearers as the network door does, and no saved key without getTokenById', async () => {
+    const record = makeInboundTokenRecord();
+    const bundle = composeDefined({ inboundTokenStore: makeInboundTokenStore(record) });
+
+    expect(await bundle.localMcpDeps.verifier(INBOUND_BEARER)).toBe(true);
+    expect(await bundle.localMcpDeps.verifier(bundle.localMcpDeps.principalForSavedKey(record.token_id))).toBe(false);
+  });
+});
+
+/** ⛔ D-411 slice 3 — the door's 2025-era stream carries Recued's action-status and
+ *  recipe-callback notices, and a 2025-era call is told so. A 2026-07-28 call is
+ *  not: its feed's filter is closed, so the notices cannot reach it. */
+describe('composeMcpHttpTransport notices on the 2025-era stream (D-411 slice 3)', () => {
+  const GRANTED_TOOL = 'recued-core/mail-action-required-query';
+  const doorRecord = () => makeInboundTokenRecord({
+    token_id: '0123456789abcdef',
+    contract_id: 'ct_notices',
+    grants: { [GRANTED_TOOL]: true },
+  });
+  const storeWith = (record: McpInboundTokenRecord) => ({
+    verifyBearer: vi.fn(() => record),
+    getTokenById: vi.fn((token_id: string) => (token_id === record.token_id ? record : null)),
+  });
+  const modernParams = {
+    _meta: {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': {},
+    },
+  };
+
+  it('tells a 2025-era call of both notices, and a 2026-07-28 call of neither', async () => {
+    const record = doorRecord();
+    const live = { value: true };
+    const bundle = composeDefined({
+      executeDeps: makeExecuteDeps({ contractOverlay: { isContractLive: vi.fn(() => live.value) } as any }),
+      inboundTokenStore: storeWith(record),
+    });
+
+    await bundle.mcpHttpDeps.dispatch({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, INBOUND_BEARER);
+    const handshake = lastCapturedDeps();
+    expect(handshake.mcpActionNotifications).toBe(true);
+    expect(handshake.mcpRecipeCallbackNotifications).toBe(true);
+    const authorize = handshake.mcpRecipeCallbackAuthorize as (pointer: Record<string, unknown>) => boolean;
+    const pointer = { target_token_id: record.token_id, target_contract_id: 'ct_notices', query_tool: GRANTED_TOOL };
+    expect(authorize(pointer)).toBe(true);
+    expect(authorize({ ...pointer, target_token_id: 'fedcba9876543210' })).toBe(false);
+    expect(authorize({ ...pointer, target_contract_id: 'ct_other' })).toBe(false);
+    expect(authorize({ ...pointer, query_tool: 'recued-core/not-granted' })).toBe(false);
+    live.value = false;
+    expect(authorize(pointer)).toBe(false);
+
+    await bundle.mcpHttpDeps.dispatch({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: modernParams }, INBOUND_BEARER);
+    const modern = lastCapturedDeps();
+    expect(modern).not.toHaveProperty('mcpActionNotifications');
+    expect(modern).not.toHaveProperty('mcpRecipeCallbackNotifications');
+    expect(modern).not.toHaveProperty('mcpRecipeCallbackAuthorize');
+  });
+
+  it('tells an owner CLI key of action notices only', async () => {
+    const bundle = composeDefined({
+      clientTokens: makeClientTokens(vi.fn(async () => ({ ok: true, record: makeClientTokenRecord() }))),
+    });
+    await bundle.mcpHttpDeps.dispatch({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, STRUCTURED);
+    const owner = lastCapturedDeps();
+    expect(owner.mcpActionNotifications).toBe(true);
+    expect(owner).not.toHaveProperty('mcpRecipeCallbackNotifications');
+  });
+
+  it("carries a moved action of the key's on each door's 2025-era stream", async () => {
+    const record = doorRecord();
+    const listeners = new Set<(event: { kind: 'created' | 'updated'; record: Record<string, unknown> }) => void>();
+    const mcpActionStore = {
+      subscribe: vi.fn((listener: (event: { kind: 'created' | 'updated'; record: Record<string, unknown> }) => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      }),
+      listOwned: vi.fn(async () => []),
+    };
+    const bundle = composeDefined({
+      executeDeps: makeExecuteDeps({
+        contractOverlay: { isContractLive: vi.fn(() => true) } as any,
+        mcpActionStore: mcpActionStore as any,
+      }),
+      inboundTokenStore: storeWith(record),
+    });
+    const moved = {
+      schema_version: 1, action_ref: 'mcpact_moved', run_id: 'run-1', principal_id: record.token_id,
+      tool_name: 'work.create', kind: 'raw_op', status: 'completed', status_message: 'Done.',
+      approval_round: 1, created_at: 1, updated_at: 2, revision: 2,
+    };
+
+    for (const [door, token] of [
+      ['network', INBOUND_BEARER],
+      ['local', bundle.localMcpDeps.principalForSavedKey(record.token_id)],
+    ] as const) {
+      const frames: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      const deps = door === 'network' ? bundle.mcpHttpDeps : bundle.localMcpDeps;
+      const stream = deps.subscriptions.openLegacy({ token, send: (frame) => { frames.push(frame); } });
+      for (let i = 0; i < 50 && listeners.size === 0; i += 1) await new Promise((tick) => setTimeout(tick, 5));
+      expect(listeners.size, door).toBe(1);
+      for (const listener of listeners) listener({ kind: 'updated', record: moved });
+      for (let i = 0; i < 50 && frames.length === 0; i += 1) await new Promise((tick) => setTimeout(tick, 5));
+      expect(frames.find((frame) => frame.method === 'notifications/recued/action-status'), door).toMatchObject({
+        params: { action_ref: 'mcpact_moved', status: 'completed', query_tool: 'recued_actionStatus' },
+      });
+      stream.close();
+      expect(listeners.size, door).toBe(0);
+    }
+  });
+  /** ⛔ D-411 — a stream that comes back (`Last-Event-ID` this door wrote) is told
+   *  the tool list may have changed, then each action of its key that moved while
+   *  it was away, from the store: through either door. */
+  it("tells a resumed 2025-era stream what moved while it was away, on each door", async () => {
+    const record = doorRecord();
+    const moved = {
+      schema_version: 1, action_ref: 'mcpact_moved', run_id: 'run-1', principal_id: record.token_id,
+      tool_name: 'work.create', kind: 'raw_op', status: 'completed', status_message: 'Done.',
+      approval_round: 1, created_at: 1_000, updated_at: 2_000, revision: 3,
+    };
+    const mcpActionStore = {
+      subscribe: vi.fn(() => () => undefined),
+      listOwned: vi.fn(async (principal_id: string) => (principal_id === record.token_id ? [moved] : [])),
+    };
+    const bundle = composeDefined({
+      executeDeps: makeExecuteDeps({
+        contractOverlay: { isContractLive: vi.fn(() => true) } as any,
+        mcpActionStore: mcpActionStore as any,
+      }),
+      inboundTokenStore: storeWith(record),
+    });
+    for (const [door, token] of [
+      ['network', INBOUND_BEARER],
+      ['local', bundle.localMcpDeps.principalForSavedKey(record.token_id)],
+    ] as const) {
+      const frames: Array<{ frame: { method: string; params?: Record<string, unknown> }; id: string | undefined }> = [];
+      const deps = door === 'network' ? bundle.mcpHttpDeps : bundle.localMcpDeps;
+      const stream = deps.subscriptions.openLegacy({
+        token, lastEventId: 'r1.1500', send: (frame, id) => { frames.push({ frame, id }); },
+      });
+      expect(stream.cursor, door).toMatch(/^r1\.\d+$/);
+      for (let i = 0; i < 50 && frames.length < 2; i += 1) await new Promise((tick) => setTimeout(tick, 5));
+      expect(frames.map(({ frame, id }) => [frame.method, frame.params?.action_ref, id]), door).toEqual([
+        ['notifications/tools/list_changed', undefined, undefined],
+        ['notifications/recued/action-status', 'mcpact_moved', 'r1.2000.3.mcpact_moved'],
+      ]);
+      stream.close();
+    }
+    // A fresh stream is not told the list changed.
+    const fresh: string[] = [];
+    bundle.mcpHttpDeps.subscriptions.openLegacy({ token: INBOUND_BEARER, send: (frame) => { fresh.push(frame.method); } }).close();
+    expect(fresh).toEqual([]);
+  });
+});

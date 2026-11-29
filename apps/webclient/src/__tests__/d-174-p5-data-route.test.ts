@@ -681,6 +681,11 @@ const mountRoute = (overrides: {
   collectionGetCaller?: BootstrapDataRouteOptions['collectionGetCaller'];
   fileChatCallers?: BootstrapDataRouteOptions['fileChatCallers'];
   onUseFileInChat?: BootstrapDataRouteOptions['onUseFileInChat'];
+  onAskContact?: BootstrapDataRouteOptions['onAskContact'];
+  onAskBooking?: BootstrapDataRouteOptions['onAskBooking'];
+  onAskCommitment?: BootstrapDataRouteOptions['onAskCommitment'];
+  onAskProject?: BootstrapDataRouteOptions['onAskProject'];
+  recordChatStatus?: BootstrapDataRouteOptions['recordChatStatus'];
   annotationListCaller?: BootstrapDataRouteOptions['annotationListCaller'];
   linkListCaller?: BootstrapDataRouteOptions['linkListCaller'];
   sharedListCaller?: BootstrapDataRouteOptions['sharedListCaller'];
@@ -978,6 +983,11 @@ const mountRoute = (overrides: {
     ...(overrides.fileReadCaller !== undefined ? { fileReadCaller: overrides.fileReadCaller } : {}),
     ...(overrides.fileChatCallers !== undefined ? { fileChatCallers: overrides.fileChatCallers } : {}),
     ...(overrides.onUseFileInChat !== undefined ? { onUseFileInChat: overrides.onUseFileInChat } : {}),
+    ...(overrides.onAskContact !== undefined ? { onAskContact: overrides.onAskContact } : {}),
+    ...(overrides.onAskBooking !== undefined ? { onAskBooking: overrides.onAskBooking } : {}),
+    ...(overrides.onAskCommitment !== undefined ? { onAskCommitment: overrides.onAskCommitment } : {}),
+    ...(overrides.onAskProject !== undefined ? { onAskProject: overrides.onAskProject } : {}),
+    ...(overrides.recordChatStatus !== undefined ? { recordChatStatus: overrides.recordChatStatus } : {}),
     // ⚠ D-267 moved the ROUTE's bare-mount default from Contacts to Today. This
     // rig keeps pinning Contacts because ~44 cases below are about contacts,
     // import, and dialogs — not about which tab a tabless mount lands on. The
@@ -10564,4 +10574,110 @@ describe('contact task confirmation without draft recovery', () => {
       } finally { rig.route.dispose(); }
     });
   }
+});
+
+describe('D-408 slice 3 — a contact whose Chat has history says "Continue in Chat"', () => {
+  type Status = NonNullable<BootstrapDataRouteOptions['recordChatStatus']>;
+  const chatButton = (rig: ReturnType<typeof mountRoute>): string =>
+    rig.root.children[0]!.innerHTML.match(/<button[^>]*data-recued-data-action="chat-about-contact"[^>]*>([^<]*)<\/button>/u)?.[1] ?? '(none)';
+  const mount = (status?: Status) => {
+    const onAskContact = vi.fn();
+    const rig = mountRoute({ contactGetCaller: async () => ({ contact: contactRecord({ contact_id: 'contact-sam' }) }), onAskContact,
+      ...(status ? { recordChatStatus: status } : {}) });
+    return { rig, onAskContact };
+  };
+
+  it('reads the status once the page settles, asking about the contact the button opens', async () => {
+    const status = vi.fn<Status>(async () => ({ state: 'linked', chat_session_id: 'chat-sam', has_messages: true }));
+    const { rig, onAskContact } = mount(status);
+    try {
+      await rig.route.whenLoaded(); await rig.route.openContactDetail('sam@example.com');
+      await vi.waitFor(() => expect(chatButton(rig)).toBe('Continue in Chat'));
+      expect(status).toHaveBeenCalledExactlyOnceWith({ record: { kind: 'contact', id: 'contact-sam' } });
+      emitClick(rig.root.children[0]!, 'chat-about-contact');
+      expect(onAskContact).toHaveBeenCalledOnce();
+      expect(onAskContact.mock.calls[0]![0].id).toBe('contact-sam');
+      await rig.route.openContactDetail('sam@example.com');
+      expect(chatButton(rig)).toBe('Chat about this');
+      await vi.waitFor(() => expect(chatButton(rig)).toBe('Continue in Chat'));
+      expect(status).toHaveBeenCalledTimes(2);
+    } finally { rig.route.dispose(); }
+  });
+
+  for (const [name, status] of [
+    ['no Chat yet', vi.fn<Status>(async () => ({ state: 'none' }))],
+    ['a Chat with no conversation', vi.fn<Status>(async () => ({ state: 'linked', chat_session_id: 'chat-sam', has_messages: false }))],
+    ['an older server', vi.fn<Status>(async () => { throw Object.assign(new Error('Unknown method'), { code: 'unknown_method' }); })],
+  ] as const) {
+    it(`keeps "Chat about this" for ${name}`, async () => {
+      const { rig } = mount(status);
+      try {
+        await rig.route.whenLoaded(); await rig.route.openContactDetail('sam@example.com');
+        await vi.waitFor(() => expect(status).toHaveBeenCalled());
+        await Promise.resolve(); await Promise.resolve();
+        expect(chatButton(rig)).toBe('Chat about this');
+      } finally { rig.route.dispose(); }
+    });
+  }
+
+  it('an answer for an earlier opening of the page leaves the page open now as it is', async () => {
+    let resolve!: (value: Awaited<ReturnType<Status>>) => void;
+    const status = vi.fn<Status>(() => new Promise(done => { resolve = done; }));
+    const { rig } = mount(status);
+    try {
+      await rig.route.whenLoaded(); await rig.route.openContactDetail('sam@example.com');
+      await vi.waitFor(() => expect(status).toHaveBeenCalledOnce());
+      const first = resolve;
+      await rig.route.openContactDetail('sam@example.com');
+      await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(2));
+      first({ state: 'linked', chat_session_id: 'chat-sam', has_messages: true });
+      await Promise.resolve(); await Promise.resolve();
+      expect(chatButton(rig)).toBe('Chat about this');
+    } finally { rig.route.dispose(); }
+  });
+
+  // The route hands the same reader to a booking's, a commitment's and a project's button.
+  const label = (rig: ReturnType<typeof mountRoute>, action: string): string =>
+    rig.root.children[0]!.innerHTML.match(new RegExp(`<button[^>]*data-action="${action}"[^>]*>([^<]*)</button>`, 'u'))?.[1] ?? '(none)';
+  const yes = () => vi.fn<Status>(async () => ({ state: 'linked', chat_session_id: 'chat-1', has_messages: true }));
+
+  it('a booking', async () => {
+    const status = yes();
+    const rig = mountRoute({ workEntityListCaller: vi.fn(async () => ({ entities: [bookingEntity()], total: 1 })),
+      workEntityGetCaller: vi.fn(async () => ({ entity: bookingEntity() })), onAskBooking: vi.fn(), recordChatStatus: status });
+    try {
+      await rig.route.whenLoaded(); await rig.route.selectTab('booking');
+      emitClick(rig.root.children[0]!, 'open-work-entity-detail', { 'data-kind': 'booking', 'data-entity-id': 'booking-1' });
+      await vi.waitFor(() => expect(label(rig, 'chat-about-booking')).toBe('Continue in Chat'));
+      expect(status).toHaveBeenCalledWith({ record: { kind: 'booking', id: 'booking-1' } });
+    } finally { rig.route.dispose(); }
+  });
+
+  it('a commitment', async () => {
+    const commitment = { _kind: 'commitment', id: 'commitment-1', source_id: 'recued.commitment', statement: 'Send the proposal',
+      direction: 'outbound', promised_at: 1, lifecycle_state: 'pending', due_status: 'no_deadline', expiry_policy: 'indefinite',
+      derivation: 'user_declared', state_changed_at: 1, lifecycle_changed_at: 1, due_status_changed_at: 1, created_at: 1, updated_at: 2,
+      last_seen_at: 1, sync_state: 'live', conflict_policy: 'recued_wins', blocks_task_ids: [], blocks_project_ids: [] } as unknown as WorkEntity;
+    const status = yes();
+    const rig = mountRoute({ workEntityGetCaller: vi.fn<DataWorkEntityGetCaller>(async () => ({ entity: commitment })), onAskCommitment: vi.fn(), recordChatStatus: status });
+    try {
+      await rig.route.whenLoaded(); await rig.route.selectTab('commitment');
+      await rig.route.openEditWorkEntityDialog('commitment', 'commitment-1', 'read');
+      await vi.waitFor(() => expect(label(rig, 'chat-about-commitment')).toBe('Continue in Chat'));
+      expect(status).toHaveBeenCalledWith({ record: { kind: 'commitment', id: 'commitment-1' } });
+    } finally { rig.route.dispose(); }
+  });
+
+  it('a project', async () => {
+    const project = { _kind: 'project', id: 'project-1', title: 'Launch', state: 'active', source_id: 'recued.project', last_seen_at: 1,
+      sync_state: 'live', conflict_policy: 'recued_wins', created_at: 1, updated_at: 2, related_contact_ids: [] } as unknown as WorkEntity;
+    const status = yes();
+    const rig = mountRoute({ workEntityGetCaller: vi.fn<DataWorkEntityGetCaller>(async () => ({ entity: project })), onAskProject: vi.fn(), recordChatStatus: status });
+    try {
+      await rig.route.whenLoaded(); await rig.route.selectTab('project');
+      await rig.route.openEditWorkEntityDialog('project', 'project-1', 'read');
+      await vi.waitFor(() => expect(label(rig, 'project-communication-chat')).toBe('Continue in Chat'));
+      expect(status).toHaveBeenCalledWith({ record: { kind: 'project', id: 'project-1' } });
+    } finally { rig.route.dispose(); }
+  });
 });

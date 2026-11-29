@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { HARNESS_URL, installFullAppHooks } from './helpers/full-app.js';
 import { installWorkEntityDuplicateFixture, NOTE_BODY, type DuplicateKind } from './helpers/work-entity-duplicate-fixture.js';
 
@@ -6,6 +6,9 @@ installFullAppHooks();
 test.use({ timezoneId: 'America/Los_Angeles' });
 const editor = (page: Page, kind: DuplicateKind) => page.locator(`.work-entity-dialog[data-kind="${kind}"]`);
 const reader = (page: Page) => page.locator('.work-entity-note-reader');
+/** A desktop project shows its tasks or its notes, switched in place (`f69c4a038b`). */
+const projectNotes = (project: Locator) =>
+  project.getByRole('group', { name: 'Project work', exact: true }).getByRole('button', { name: 'Notes', exact: true });
 const recovery = (page: Page, kind: DuplicateKind) => page.getByRole('region', { name: `Unfinished ${kind === 'task' ? 'tasks' : 'notes'}`, exact: true });
 const boot = async (page: Page, kind: DuplicateKind, prepare?: (fixture: Awaited<ReturnType<typeof installWorkEntityDuplicateFixture>>) => void) => {
   const fixture = await installWorkEntityDuplicateFixture(page);
@@ -193,7 +196,7 @@ test('keeps the project return after duplicating a linked note and cancelling ed
   try {
     await page.evaluate(() => window.__app.setHash('#data/project/project-one'));
     const project = page.locator('[data-project-overview="project-one"]');
-    await project.locator('[data-project-item-id="note-original"]').click();
+    await projectNotes(project).click(); await project.locator('[data-project-item-id="note-original"]').click();
     await expect(reader(page).getByRole('button', { name: 'Back to project', exact: true })).toBeVisible();
     await duplicate(page, 'note'); await editor(page, 'note').getByRole('button', { name: 'Save', exact: true }).click();
     await reader(page).getByRole('button', { name: 'Edit', exact: true }).click();
@@ -203,7 +206,9 @@ test('keeps the project return after duplicating a linked note and cancelling ed
     await reader(page).getByRole('button', { name: 'Back to original note', exact: true }).click();
     await expect(page).toHaveURL(/#data\/note\/note-original$/);
     await reader(page).getByRole('button', { name: 'Back to project', exact: true }).click();
-    await expect(project).toBeVisible(); await expect(project.locator('[data-project-item-id]')).toHaveCount(3);
+    // The return keeps the Notes view: the original note and the saved copy.
+    await expect(project).toBeVisible(); await expect(projectNotes(project)).toHaveAttribute('aria-pressed', 'true');
+    await expect(project.locator('[data-project-item-id]')).toHaveCount(2);
     expect(fixture.writes).toHaveLength(1); expect(fixture.read('note')).toEqual(fixture.originals.note);
   } finally { fixture.dispose(); }
 });
